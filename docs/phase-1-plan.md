@@ -69,6 +69,7 @@ daemon ends within a second with a client connected.
 ### 2. Worker, protocol, and supervisor
 
 **Result:** a library that starts a worker, asks it, and can always end it. There is no 9P in it yet.
+Messages, states and threads are in [a document of their own](phase-1-step-2.md).
 
 | File | Content |
 | --- | --- |

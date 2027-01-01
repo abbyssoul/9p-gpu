@@ -289,7 +289,7 @@ Text commands for shells and tests. Replies work as for [`ctl`](#35-ctxcidctl-06
 
 | Command | Effect |
 | --- | --- |
-| `dispatch <pid> <kernel> <gx> [gy gz] [--offset <ox> <oy> <oz>] [--local <lx> <ly> <lz>] --args <spec...>` | Submits a batch with one kernel (arguments: `buf:<bid>`, `u32:<v>`, `u64:<v>`, `f32:<v>`, `f64:<v>`, `local:<bytes>`). Replies `ok <batch_seq>\n`. |
+| `dispatch <pid> <kernel> <gx> [gy gz] [--offset <ox> <oy> <oz>] [--local <lx> <ly> <lz>] --args <spec...>` | Submits a batch with one kernel (arguments: `buf:<bid>`, `u32:<v>`, `u64:<v>`, `f32:<v>`, `f64:<v>`, `local:<bytes>`). Replies `ok <batch_seq>\n`. `EBUSY` if 64 commands of the context are not done yet. |
 | `cancel` | Ends all requests that wait for this queue with `ECANCELED`. The work goes on. |
 | `reset` | Makes a broken queue usable again. Replies `ok <batch_seq>\n` with the number that the next batch must have. |
 
@@ -491,4 +491,5 @@ exec 3<&-
 | A time limit, a GPU fault, or the end of the worker | `EIO` | The context is `lost`, `status` has the reason |
 | Wait ended by `cancel`, `destroy`, or the end of the context | `ECANCELED` | `events` returns 0 bytes |
 | Too many requests wait for the GPU | `EBUSY` | More than 64 of a session |
+| Too many commands are not done yet | `EBUSY` | More than 64 of a context |
 | The client has given up a parked request with `Tflush` | `EINTR` | — |

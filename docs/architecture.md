@@ -94,7 +94,11 @@ driver takes, and one more copy of bulk data. Phase 0 of the [roadmap](roadmap.m
 At start-up, and for `--check`, the daemon starts a worker once per share to read the device's properties for `info`.
 
 **Where the program is:** `../libexec/9p-gpu/9p-gpu-worker`, relative to the daemon's own program. The build directory has the same
-layout. There is no setting and no environment variable for it, as either could name another program.
+layout. There is no setting and no environment variable for it, as either could name another program. The daemon opens the file once,
+when it starts, and always runs that one. So an update that replaces the file does no harm to a daemon that still runs.
+
+**Its output** goes to `/dev/null`, as it runs code of clients, which could write anything into the log. The daemon logs how each process
+ended.
 
 ### 3.3 Protocol between daemon and worker
 
@@ -103,6 +107,8 @@ layout. There is no setting and no environment variable for it, as either could 
   and any difference is an error.
 - **Only the supervisor reads the sockets.** It checks each reply, gives it to the request with that number, and wakes the thread
   that waits for it. So a context that is cancelled can wake its waiters even if its process is stuck in the kernel.
+- **A context has at most 128 requests and 64 commands under way.** So the socket always has room, and to send never waits. More
+  requests wait for a place, and more commands fail with `EBUSY`.
 - The `memfd` is sealed against shrinking, so that a worker can not cause `SIGBUS` in the daemon.
 - **The daemon does not trust the worker.** It checks each size, id and state in a reply, and copies what it checks out of
   the shared memory first. An invalid reply ends the context.
@@ -117,9 +123,10 @@ There is one way to end a worker, whatever the reason: `SIGKILL`, sent with `pid
 lease is closed, for `destroy`, for a time limit, an invalid reply, and shutdown. The kernel driver gives back the GPU
 resources of a process that has ended. So the path that matters after a crash is the one that is used and tested each time.
 
-1. On the server's thread, closing the lease marks the context as cancelled, wakes its waiters, sends the signal, and links
-   the context into the supervisor's list. **None of this waits or allocates:** the list node is part of the context.
-2. The supervisor polls the `pidfd`s. When a process has ended, it reaps it and gives its VRAM and place back to the quota.
+1. On the server's thread, closing the lease marks the context as cancelled, sends the signal, and links the context into the
+   supervisor's list. **None of this waits or allocates:** the list node is part of the context.
+2. The supervisor wakes those who wait for the context. Nobody else finishes a request, so none can be finished twice. It polls the
+   `pidfd`s: when a process has ended, it reaps it and gives its VRAM and place back to the quota.
 3. A process can be stuck in the kernel driver and survive for a while. Its quota **stays charged** until it is gone. After
    5 s, this is logged and `stats` counts it in `workers-stuck`.
 
@@ -137,7 +144,11 @@ it stop the server. The supervisor goes on to kill and reap the others until the
 | --- | --- | --- |
 | `kernel-timeout-ms` | Each command of a queue, from when it could start | The worker is killed, and the context is `lost` |
 | `build-timeout-ms` | Each build | The same |
-| 10 s | Start of a worker, allocation, and each transfer request | The same |
+| `kernel-timeout-ms` + 10 s | Each allocation and transfer | The same |
+| 10 s | Start of a worker | The same |
+
+**Transfers get the time of a kernel on top,** as on Intel and AMD a kernel of *another* client can stop them for that long. With 10 s
+alone, clients that did nothing wrong would lose their contexts.
 
 A queue can not be rescued after a time limit, as the kernel still runs. The client has to open a new context. Contexts
 share the GPU, so a command can also be slow because of others: the limit must leave room for that.
