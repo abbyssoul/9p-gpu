@@ -1,7 +1,7 @@
 # Architecture: `9p-gpud`, `GpuFS`, and OpenCL ICD
 
-`9p-gpud` is modeled on [apsiod](../../apsiod/README.md): a thin, hardened daemon around
-[libapsio](../../libapsio/docs/design.md) and [libkasofs](../../libkasofs/docs/desing.md). Where `apsiod` mounts
+`9p-gpud` is modeled on [apsiod](https://github.com/abbyssoul/apsiod/blob/master/README.md): a thin, hardened daemon around
+[libapsio](https://github.com/abbyssoul/libapsio/blob/master/docs/design.md) and [libkasofs](https://github.com/abbyssoul/libkasofs/blob/master/docs/desing.md). Where `apsiod` mounts
 `kasofs::HostFS` to export host directories, `9p-gpud` mounts `GpuFS`, a `kasofs::TreeFilesystem` of its own, to export
 GPUs as synthetic trees.
 
@@ -129,6 +129,11 @@ share the GPU, so a command can also be slow because of others: the limit must l
 Some drivers reset the whole GPU if they can not stop a kernel. Then other contexts are lost too, but the daemon and its
 connections survive. Phase 0 finds out which drivers do this.
 
+**Until the limit, a kernel that hangs can stop all contexts on the GPU.** On Intel, [another process waited until it was
+killed](gpu-process-spike.md#11-sigkill-with-a-buffer-of-256-mib-beside-a-neighbour). So where clients do not trust each other,
+`kernel-timeout-ms` should be as short as their longest command allows. And a kernel that accesses invalid memory need not
+fail: there, it goes on with zeros, and the client gets no error.
+
 ### 3.6 Confinement
 
 The worker runs as the same user as the daemon, so a separate address space alone does not protect the key *file*. Before
@@ -136,7 +141,10 @@ it loads the driver, the worker:
 
 - sets `no_new_privs`, and limits for its memory and descriptors;
 - uses Landlock to allow only the driver's libraries, the GPU's device nodes, `/sys` and `/proc` as far as the driver needs
-  them, and an empty directory for caches. Key files are not among them.
+  them, and an empty directory for caches. Key files are not among them. [Intel's driver](gpu-process-spike.md#16-landlock)
+  needs neither `/sys` nor `/proc`;
+- also uses it to deny TCP (ABI v4), and abstract sockets and signals to other processes (ABI v6), as it could otherwise send
+  signals to the daemon.
 
 The daemon sets itself as not dumpable, so the worker can not attach to it or read its memory. On a kernel without Landlock,
 the daemon refuses to start, unless `worker-confinement: no` is set. A `seccomp` filter may follow in Phase 6.
@@ -208,7 +216,8 @@ a single client could take them all, and stop the transfers of everybody. libaps
 when it gets a `Tflush`, so a program that was killed would hang in the kernel's 9P client until the wait is over.
 
 **The solution belongs into libapsio and libkasofs: parked requests**, like its waits for news and locks. The
-[proposal](../../libapsio/docs/proposals/parked-requests.md) is built in both, and was tried with the Linux kernel's client: a program that is killed while it waits is gone in less than 10 ms.
+[proposal](https://github.com/abbyssoul/libapsio/blob/master/docs/proposals/parked-requests.md) is built in both, and was tried
+with the Linux kernel's client: a program that is killed while it waits is gone in less than 10 ms.
 In short:
 
 - `GpuFS` says that a request has to wait, and signals an `eventfd` when batches are done. libapsio then asks who is ready.

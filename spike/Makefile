@@ -15,7 +15,7 @@ BINARIES := gpu-spike-driver gpu-spike-worker
 all: $(BINARIES)
 
 gpu-spike-driver: driver.cpp protocol.hpp
-	$(CXX) $(CXXFLAGS) -o $@ driver.cpp $(LDFLAGS) $(LDLIBS)
+	$(CXX) $(CXXFLAGS) -o $@ driver.cpp $(LDFLAGS) -ldl
 
 gpu-spike-worker: worker.cpp protocol.hpp
 	$(CXX) $(CXXFLAGS) -o $@ worker.cpp $(LDFLAGS) $(LDLIBS)

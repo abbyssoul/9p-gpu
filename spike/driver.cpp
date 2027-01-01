@@ -1,5 +1,6 @@
 // Phase 0 throwaway spike: supervisor/driver harness.
-// Runs all 7 Phase 0 experiments against gpu-spike-worker and prints structured measurements.
+// Runs the Phase 0 experiments against gpu-spike-worker. What could not be measured is said, and never counted as good:
+// the exit code is 1 then, and the problems are listed at the end.
 #include "protocol.hpp"
 
 #include <algorithm>
@@ -10,6 +11,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <mutex>
@@ -19,7 +21,11 @@
 #include <thread>
 #include <vector>
 
+#include <arpa/inet.h>
+#include <dlfcn.h>
+#include <netinet/in.h>
 #include <spawn.h>
+#include <sys/un.h>
 #include <sys/utsname.h>
 
 extern char** environ;
@@ -32,6 +38,7 @@ namespace fs = std::filesystem;
 struct ProcessMem {
 	uint64_t rssKiB{0};
 	uint64_t pssKiB{0};
+	uint64_t privateKiB{0};
 	uint64_t drmResidentKiB{0};
 };
 
@@ -57,7 +64,10 @@ readProcessMem(pid_t pid) {
 			if (line.rfind("Pss:", 0) == 0) {
 				std::istringstream iss(line.substr(4));
 				iss >> pm.pssKiB;
-				break;
+			} else if (line.rfind("Private_", 0) == 0) {
+				uint64_t kib = 0;
+				std::istringstream(line.substr(line.find(':') + 1)) >> kib;
+				pm.privateKiB += kib;
 			}
 		}
 	}
@@ -71,12 +81,13 @@ readProcessMem(pid_t pid) {
 			std::string line;
 			std::string clientId;
 			uint64_t clientResidentKiB = 0;
+			uint64_t clientMemoryKiB = 0;  // The older name of the same. Some drivers have both
 			bool isDrm = false;
 			while (std::getline(f, line)) {
 				if (line.rfind("drm-client-id:", 0) == 0) {
 					isDrm    = true;
 					clientId = line.substr(14);
-				} else if (line.rfind("drm-resident-", 0) == 0 || line.rfind("drm-memory-vram:", 0) == 0) {
+				} else if (line.rfind("drm-resident-", 0) == 0 || line.rfind("drm-memory-", 0) == 0) {
 					auto const colon = line.find(':');
 					if (colon != std::string::npos) {
 						std::istringstream iss(line.substr(colon + 1));
@@ -86,14 +97,14 @@ readProcessMem(pid_t pid) {
 						if (unit == "MiB") { val *= 1024; }
 						else if (unit == "GiB") { val *= 1024 * 1024; }
 						else if (unit == "B" || unit.empty()) { val /= 1024; }
-						clientResidentKiB += val;
+						(line[4] == 'r' ? clientResidentKiB : clientMemoryKiB) += val;
 					}
 				}
 			}
 			if (isDrm && !clientId.empty()) {
 				if (std::find(seenClients.begin(), seenClients.end(), clientId) == seenClients.end()) {
 					seenClients.push_back(clientId);
-					pm.drmResidentKiB += clientResidentKiB;
+					pm.drmResidentKiB += clientResidentKiB > 0 ? clientResidentKiB : clientMemoryKiB;
 				}
 			}
 		}
@@ -101,65 +112,85 @@ readProcessMem(pid_t pid) {
 	return pm;
 }
 
-// System-wide VRAM reading: prefers AMD sysfs, falls back to nvidia-smi, or none (Intel unified RAM uses fdinfo/MemAvailable).
-struct SystemVram {
-	std::string source{"none"};
-	uint64_t    usedBytes{0};
-	bool        valid{false};
-};
-
-SystemVram
-readSystemVram() {
-	SystemVram res{};
-	// 1. AMD amdgpu sysfs
-	std::error_code ec;
-	for (auto const& entry : fs::directory_iterator("/sys/class/drm", ec)) {
-		auto const name = entry.path().filename().string();
-		if (name.rfind("card", 0) != 0 || name.find('-') != std::string::npos) {
-			continue;
-		}
-		auto const p = entry.path() / "device" / "mem_info_vram_used";
-		if (fs::exists(p, ec)) {
-			std::ifstream f(p);
-			uint64_t bytes = 0;
-			if (f >> bytes) {
-				res.source    = p.string();
-				res.usedBytes = bytes;
-				res.valid     = true;
-				return res;
-			}
-		}
-	}
-	// 2. NVIDIA nvidia-smi
-	if (FILE* pipe = ::popen("nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null", "r")) {
-		char buf[128]{};
-		if (std::fgets(buf, sizeof(buf), pipe)) {
-			char* end = nullptr;
-			auto const mib = std::strtoull(buf, &end, 10);
-			if (end != buf) {
-				res.source    = "nvidia-smi";
-				res.usedBytes = mib * 1024ULL * 1024ULL;
-				res.valid     = true;
-			}
-		}
-		::pclose(pipe);
-		if (res.valid) { return res; }
-	}
-	// 3. Fallback: Linux MemAvailable delta (for integrated GPUs sharing host RAM, e.g. Intel Iris Xe)
-	std::ifstream mi("/proc/meminfo");
+uint64_t
+meminfo(char const* name) {
+	std::ifstream f("/proc/meminfo");
 	std::string line;
-	uint64_t memTotalKiB = 0, memAvailKiB = 0;
-	while (std::getline(mi, line)) {
-		if (line.rfind("MemTotal:", 0) == 0) { std::istringstream(line.substr(9)) >> memTotalKiB; }
-		if (line.rfind("MemAvailable:", 0) == 0) { std::istringstream(line.substr(13)) >> memAvailKiB; }
+	while (std::getline(f, line)) {
+		if (line.rfind(name, 0) == 0) {
+			uint64_t kib = 0;
+			std::istringstream(line.substr(std::strlen(name))) >> kib;
+			return kib * 1024;
+		}
 	}
-	if (memTotalKiB > memAvailKiB) {
-		res.source    = "/proc/meminfo(used)";
-		res.usedBytes = (memTotalKiB - memAvailKiB) * 1024ULL;
-		res.valid     = true;
-	}
-	return res;
+	return 0;
 }
+
+std::optional<uint64_t>
+readNumber(std::string const& path) {
+	std::ifstream f(path);
+	uint64_t value = 0;
+	if (f >> value) { return value; }
+	return std::nullopt;
+}
+
+// How much memory of the tested GPU is used, by all processes. It is found by the address on the PCI bus.
+class Probe {
+public:
+	explicit Probe(std::string const& pci) {
+		auto const* const root = std::getenv("SPIKE_SYSFS");  // Only to test this without such a GPU
+		auto const dir = std::string(root ? root : "/sys") + "/bus/pci/devices/" + pci + "/";
+		std::error_code ec;
+		auto const driver = fs::read_symlink(dir + "driver", ec).filename().string();
+		if (!pci.empty() && readNumber(dir + "mem_info_vram_used")) {
+			// An APU, or a card that is full, uses memory of the host
+			source = dir + "mem_info_{vram,gtt}_used";
+			_read  = [dir]() {
+				return readNumber(dir + "mem_info_vram_used").value_or(0) + readNumber(dir + "mem_info_gtt_used").value_or(0);
+			};
+			_readVram = [dir]() { return readNumber(dir + "mem_info_vram_used").value_or(0); };
+		} else if (!pci.empty() && openNvml(pci)) {
+			source = "NVML of " + pci;
+		} else if (driver == "i915") {
+			source    = "Shmem in /proc/meminfo, where i915 keeps buffers";
+			tolerance = 32ULL << 20;  // Programs of the desktop move it by up to 16 MiB
+			_read  = []() { return meminfo("Shmem:"); };
+		} else {
+			source    = "MemAvailable of the host, NOT PRECISE: no better one for driver '" + driver + "' at '" + pci + "'";
+			tolerance = 64ULL << 20;
+			_read     = []() { return meminfo("MemTotal:") - meminfo("MemAvailable:"); };
+		}
+	}
+
+	uint64_t used() const { return _read(); }
+	uint64_t usedVram() const { return _readVram ? _readVram() : _read(); }
+
+	std::string source;
+	uint64_t    tolerance{8ULL << 20};
+
+private:
+	// Without its header: libnvidia-ml comes with the driver, and the declarations of these functions do not change.
+	bool openNvml(std::string const& pci) {
+		void* const lib = ::dlopen("libnvidia-ml.so.1", RTLD_NOW);
+		if (!lib) { return false; }
+		auto const init = reinterpret_cast<int (*)()>(::dlsym(lib, "nvmlInit_v2"));
+		auto const find = reinterpret_cast<int (*)(char const*, void**)>(::dlsym(lib, "nvmlDeviceGetHandleByPciBusId_v2"));
+		auto const info = reinterpret_cast<int (*)(void*, unsigned long long*)>(::dlsym(lib, "nvmlDeviceGetMemoryInfo"));
+		void* device = nullptr;
+		unsigned long long memory[3]{};  // total, free, used
+		if (!init || !find || !info || init() != 0 || find(pci.c_str(), &device) != 0 || info(device, memory) != 0) {
+			return false;
+		}
+		_read = [info, device]() -> uint64_t {
+			unsigned long long now[3]{};
+			return info(device, now) == 0 ? now[2] : UINT64_MAX / 2;  // An error must not look like free memory
+		};
+		return true;
+	}
+
+	std::function<uint64_t()> _read;
+	std::function<uint64_t()> _readVram;
+};
 
 struct WorkerProc {
 	pid_t pid{-1};
@@ -173,38 +204,54 @@ struct WorkerProc {
 	WorkerProc(WorkerProc const&) = delete;
 	WorkerProc& operator=(WorkerProc const&) = delete;
 	WorkerProc(WorkerProc&& o) noexcept
-		: pid(o.pid), pidfd(o.pidfd), sockFd(o.sockFd), reaped(o.reaped) {
+		: pid(o.pid), pidfd(o.pidfd), sockFd(o.sockFd), reaped(o.reaped), status(o.status), ignoresKill(o.ignoresKill) {
 		o.pid = -1; o.pidfd = -1; o.sockFd = -1; o.reaped = true;
 	}
 	WorkerProc& operator=(WorkerProc&& o) noexcept {
 		if (this != &o) {
 			cleanup();
-			pid = o.pid; pidfd = o.pidfd; sockFd = o.sockFd; reaped = o.reaped;
+			pid = o.pid; pidfd = o.pidfd; sockFd = o.sockFd; reaped = o.reaped; status = o.status; ignoresKill = o.ignoresKill;
 			o.pid = -1; o.pidfd = -1; o.sockFd = -1; o.reaped = true;
 		}
 		return *this;
 	}
 
+	bool waitExit(int timeoutMs) {
+		if (reaped) { return true; }
+		pollfd pfd{pidfd, POLLIN, 0};
+		if (::poll(&pfd, 1, timeoutMs) <= 0) { return false; }
+		reaped = ::waitpid(pid, &status, WNOHANG) == pid;
+		return reaped;
+	}
+
+	// A process can be stuck in the kernel for ever. So this does not wait for it for long.
 	void cleanup() noexcept {
 		if (pid > 0 && !reaped) {
-			if (pidfd >= 0) {
-				spike::pidfdSendSignal(pidfd, SIGKILL);
-			} else {
-				::kill(pid, SIGKILL);
-			}
-			int st = 0;
-			::waitpid(pid, &st, 0);
+			sendKill();
+			if (!waitExit(2000)) { std::fprintf(stderr, "  process %d does not end, and is left behind\n", pid); }
 			reaped = true;
 		}
 		if (pidfd >= 0) { ::close(pidfd); pidfd = -1; }
 		if (sockFd >= 0) { ::close(sockFd); sockFd = -1; }
 	}
+
+	void sendKill() const noexcept {
+		if (!ignoresKill) { spike::pidfdSendSignal(pidfd, SIGKILL); }
+	}
+
+	std::string howItEnded() const {
+		if (WIFSIGNALED(status)) { return std::string("killed by ") + ::strsignal(WTERMSIG(status)); }
+		return "exited with code " + std::to_string(WEXITSTATUS(status));
+	}
+
+	int  status{0};
+	bool ignoresKill{false};  // For the self test
 };
 
 std::optional<WorkerProc>
 spawnWorker(std::string const& workerBin, std::string const& mode, uint32_t platIdx, uint32_t devIdx,
             std::vector<std::string> const& extraArgs = {}, int inheritMemFd = -1,
-            std::vector<std::string> const& extraEnv = {}) {
+            std::vector<std::string> const* wholeEnv = nullptr) {
 	int sv[2]{-1, -1};
 	if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) {
 		std::perror("socketpair");
@@ -225,10 +272,13 @@ spawnWorker(std::string const& workerBin, std::string const& mode, uint32_t plat
 	for (auto& a : args) { argv.push_back(a.data()); }
 	argv.push_back(nullptr);
 
-	// Build environment (preserve existing + append extraEnv).
+	// That of this process, or only what is given. Both together do not work: the first value of a name counts.
 	std::vector<std::string> envStrs;
-	for (char** e = environ; e && *e; ++e) { envStrs.emplace_back(*e); }
-	for (auto const& e : extraEnv) { envStrs.push_back(e); }
+	if (wholeEnv) {
+		envStrs = *wholeEnv;
+	} else {
+		for (char** e = environ; e && *e; ++e) { envStrs.emplace_back(*e); }
+	}
 	std::vector<char*> envp;
 	for (auto& e : envStrs) { envp.push_back(e.data()); }
 	envp.push_back(nullptr);
@@ -250,525 +300,677 @@ spawnWorker(std::string const& workerBin, std::string const& mode, uint32_t plat
 	wp.sockFd = sv[0];
 	wp.pidfd  = spike::pidfdOpen(pid, 0);
 	wp.reaped = false;
+	if (wp.pidfd < 0) {
+		std::perror("pidfd_open");
+		::kill(pid, SIGKILL);
+		wp.reaped = true;
+		return std::nullopt;
+	}
 	return wp;
 }
 
-struct KillResult {
-	bool   reaped{false};
-	double pidfdReadyMs{0.0};
-	double vramReclaimMs{0.0};
-	int    waitStatus{0};
-	uint64_t vramBeforeMiB{0};
-	uint64_t vramPeakMiB{0};
-	uint64_t vramAfterMiB{0};
-	bool   vramReturned{false};
-};
+std::vector<std::string> problems;
 
-KillResult
-killAndMeasure(WorkerProc& wp, uint64_t baselineVramBytes, uint64_t allocatedBytes, bool hasExactVram) {
-	KillResult kr{};
-	auto const vPeak = readSystemVram();
-	kr.vramBeforeMiB = baselineVramBytes >> 20;
-	kr.vramPeakMiB   = vPeak.usedBytes >> 20;
-
-	auto const tKill = Clock::now();
-	if (wp.pidfd >= 0) {
-		spike::pidfdSendSignal(wp.pidfd, SIGKILL);
-	} else {
-		::kill(wp.pid, SIGKILL);
-	}
-
-	// Wait up to 15 s for pidfd to become readable (process exited).
-	if (wp.pidfd >= 0) {
-		pollfd pfd{};
-		pfd.fd     = wp.pidfd;
-		pfd.events = POLLIN;
-		int const prc = ::poll(&pfd, 1, 15000);
-		if (prc > 0) {
-			kr.pidfdReadyMs = spike::msSince(tKill);
-			::waitpid(wp.pid, &kr.waitStatus, WNOHANG);
-			wp.reaped = true;
-			kr.reaped = true;
-		}
-	} else {
-		::waitpid(wp.pid, &kr.waitStatus, 0);
-		kr.pidfdReadyMs = spike::msSince(tKill);
-		wp.reaped = true;
-		kr.reaped = true;
-	}
-
-	// Poll up to 5 s for VRAM to return near baseline (within 32 MiB tolerance).
-	auto const threshold = baselineVramBytes + std::max<uint64_t>(32ULL << 20, allocatedBytes / 4);
-	auto const tVramEnd  = tKill + std::chrono::seconds(5);
-	for (;;) {
-		auto const vNow = readSystemVram();
-		kr.vramAfterMiB = vNow.usedBytes >> 20;
-		if (vNow.usedBytes <= threshold) {
-			kr.vramReclaimMs = spike::msSince(tKill);
-			kr.vramReturned  = true;
-			break;
-		}
-		if (Clock::now() >= tVramEnd) {
-			kr.vramReclaimMs = spike::msSince(tKill);
-			kr.vramReturned  = !hasExactVram;  // On shared-RAM hosts, other processes may move MemAvailable.
-			break;
-		}
-		std::this_thread::sleep_for(std::chrono::milliseconds(10));
-	}
-	return kr;
+void
+problem(std::string const& text) {
+	problems.push_back(text);
+	std::cout << "  PROBLEM: " << text << "\n";
 }
-
-// Background co-tenant monitor.
-struct NeighborMonitor {
-	std::optional<WorkerProc> proc;
-	std::thread               reader;
-	std::atomic<bool>         stop{false};
-	std::mutex                mu;
-	uint64_t                  ticks{0};
-	double                    maxLatMs{0.0};
-	double                    sumLatMs{0.0};
-	int32_t                   firstErr{0};
-	bool                      died{false};
-
-	bool start(std::string const& workerBin, uint32_t platIdx, uint32_t devIdx) {
-		proc = spawnWorker(workerBin, "neighbor", platIdx, devIdx);
-		if (!proc) { return false; }
-		auto const m = spike::recvMsg(proc->sockFd, 10000);
-		if (!m || m->kind != spike::MsgKind::Ready) {
-			return false;
-		}
-		reader = std::thread([this]() {
-			while (!stop.load()) {
-				auto const msg = spike::recvMsg(proc->sockFd, 200);
-				if (!msg) {
-					if (proc->pidfd >= 0) {
-						pollfd pfd{proc->pidfd, POLLIN, 0};
-						if (::poll(&pfd, 1, 0) > 0) {
-							std::lock_guard lk(mu);
-							died = true;
-							break;
-						}
-					}
-					continue;
-				}
-				if (msg->kind == spike::MsgKind::NeighborTick) {
-					std::lock_guard lk(mu);
-					++ticks;
-					double const ms = static_cast<double>(msg->val1) / 1000.0;
-					maxLatMs = std::max(maxLatMs, ms);
-					sumLatMs += ms;
-					if (msg->status != 0 && firstErr == 0) {
-						firstErr = msg->status;
-					}
-				} else if (msg->kind == spike::MsgKind::Error) {
-					std::lock_guard lk(mu);
-					firstErr = msg->status != 0 ? msg->status : -1;
-					break;
-				}
-			}
-		});
-		return true;
-	}
-
-	struct WindowStats {
-		uint64_t ticks{0};
-		double   avgMs{0.0};
-		double   maxMs{0.0};
-		int32_t  err{0};
-		bool     died{false};
-	};
-
-	WindowStats resetWindow() {
-		std::lock_guard lk(mu);
-		WindowStats s{};
-		s.ticks = ticks;
-		s.avgMs = ticks > 0 ? sumLatMs / static_cast<double>(ticks) : 0.0;
-		s.maxMs = maxLatMs;
-		s.err   = firstErr;
-		s.died  = died;
-		ticks = 0; maxLatMs = 0.0; sumLatMs = 0.0;
-		return s;
-	}
-
-	void shutdown() {
-		stop.store(true);
-		if (proc && proc->sockFd >= 0) {
-			spike::Msg m{};
-			m.kind = spike::MsgKind::Stop;
-			spike::sendMsg(proc->sockFd, m);
-		}
-		if (reader.joinable()) { reader.join(); }
-		if (proc) { proc->cleanup(); proc.reset(); }
-	}
-};
 
 std::string
 formatBytes(uint64_t b) {
 	std::ostringstream oss;
-	if (b >= (1ULL << 30)) {
-		oss << std::fixed << std::setprecision(2) << (static_cast<double>(b) / (1ULL << 30)) << " GiB";
-	} else {
-		oss << std::fixed << std::setprecision(1) << (static_cast<double>(b) / (1ULL << 20)) << " MiB";
-	}
+	bool const isLarge = b >= (1ULL << 30);
+	oss << std::fixed << std::setprecision(isLarge ? 2 : 1)
+	    << static_cast<double>(b) / static_cast<double>(isLarge ? 1ULL << 30 : 1ULL << 20) << (isLarge ? " GiB" : " MiB");
 	return oss.str();
+}
+
+int64_t
+mib(uint64_t now, uint64_t before) {
+	return static_cast<int64_t>(now - before) / (1 << 20);
+}
+
+// Lines of the kernel's log that tell of trouble with a GPU, since this was made.
+class KernelLog {
+public:
+	KernelLog() : _since{std::time(nullptr)} {}
+
+	void report() const {
+		if (run("journalctl -k -q -n 1 -o cat 2>/dev/null").empty()) {
+			problem("the kernel's log can not be read, so a reset of the GPU would not be seen: join the group adm or systemd-journal");
+			return;
+		}
+		auto const lines = run("journalctl -k -q -o cat --since @" + std::to_string(_since) +
+		                       " 2>/dev/null | grep -iE 'gpu (reset|hang)|gpu recovery|resetting|NVRM: Xid|ring .* timeout|"
+		                       "\\[gfxhub|page fault|context reset|fence .*expired|wedged' | head -n 12");
+		std::cout << "  kernel's log: " << (lines.empty() ? "nothing about a reset, hang or fault\n" : "\n" + lines);
+	}
+
+private:
+	static std::string run(std::string const& command) {
+		std::string text;
+		if (FILE* const pipe = ::popen(command.c_str(), "r")) {
+			char buf[512];
+			while (std::fgets(buf, sizeof(buf), pipe)) { text += std::string("    ") + buf; }
+			::pclose(pipe);
+		}
+		return text;
+	}
+
+	std::time_t _since;
+};
+
+// A process that computes on the same GPU all the time, and checks each result.
+class Neighbor {
+public:
+	struct Window {
+		uint64_t ticks{0};
+		double   stallMs{0.0};  // Longest time for one round, also if that has not ended
+		double   recoveryMs{-1.0};  // Until the next round was done. Negative: it was not
+		int32_t  err{0};
+		bool     died{false};
+	};
+
+	~Neighbor() { shutdown(); }
+
+	bool start(std::string const& workerBin, uint32_t platIdx, uint32_t devIdx) {
+		proc = spawnWorker(workerBin, "neighbor", platIdx, devIdx);
+		if (!proc) { return false; }
+		auto const m = spike::recvMsg(proc->sockFd, 20000);
+		if (!m || m->kind != spike::MsgKind::Ready) { return false; }
+		_last   = Clock::now();
+		_reader = std::thread([this]() { read(); });
+		return true;
+	}
+
+	void begin() {
+		std::lock_guard const lk(_mu);
+		_now = Window{};
+	}
+
+	// Wait for a round that began after this, so that a neighbour that is stuck is seen.
+	Window end(int timeoutMs = 10000) {
+		auto const t0 = Clock::now();
+		uint64_t first = 0;
+		{
+			std::lock_guard const lk(_mu);
+			first = _now.ticks;
+		}
+		for (;;) {
+			{
+				std::lock_guard const lk(_mu);
+				bool const isBack = _now.ticks >= first + 2;
+				if (isBack || _now.died || _now.err != 0 || spike::msSince(t0) > timeoutMs) {
+					auto result       = _now;
+					result.recoveryMs = isBack ? spike::msSince(t0) : -1.0;
+					if (!isBack) { result.stallMs = std::max(result.stallMs, spike::msSince(_last)); }
+					return result;
+				}
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(2));
+		}
+	}
+
+	void shutdown() {
+		_stop = true;
+		if (_reader.joinable()) { _reader.join(); }
+		if (proc) { proc->cleanup(); proc.reset(); }
+	}
+
+	std::optional<WorkerProc> proc;
+
+private:
+	void read() {
+		while (!_stop) {
+			auto const msg = spike::recvMsg(proc->sockFd, 100);
+			std::lock_guard const lk(_mu);
+			if (!msg) {
+				pollfd pfd{proc->pidfd, POLLIN, 0};
+				if (::poll(&pfd, 1, 0) > 0) { _now.died = true; return; }
+			} else if (msg->kind == spike::MsgKind::NeighborTick && msg->status == 0) {
+				++_now.ticks;
+				_last        = Clock::now();
+				_now.stallMs = std::max(_now.stallMs, static_cast<double>(msg->val1) / 1000.0);
+			} else {
+				_now.err = msg->status != 0 ? msg->status : -1;
+				return;
+			}
+		}
+	}
+
+	std::thread        _reader;
+	std::atomic<bool>  _stop{false};
+	std::mutex         _mu;
+	Window             _now;
+	Clock::time_point  _last;
+};
+
+std::ostream&
+operator<<(std::ostream& out, Neighbor::Window const& w) {
+	out << "rounds=" << w.ticks << " longest=" << w.stallMs << " ms err=" << w.err << " died=" << (w.died ? "YES" : "no");
+	return w.recoveryMs < 0 ? out << " NOT BACK" : out << " back=yes";
+}
+
+struct Options {
+	std::string worker;
+	uint32_t    platform{0};
+	uint32_t    device{0};
+	std::string test{"all"};
+	bool        skipHang{false};
+	bool        withNeighbor{true};
+	int         hangMs{500};
+	size_t      vramBytes{0};
+	size_t      allocBytes{0};
+	uint64_t    globalMemBytes{0};
+	bool        isUnified{false};
+};
+
+std::optional<WorkerProc>
+spawn(Options const& o, std::string const& mode, std::vector<std::string> const& args = {}) {
+	return spawnWorker(o.worker, mode, o.platform, o.device, args);
+}
+
+// @return The text of why not, or nothing if the message is of that kind.
+std::string
+expect(WorkerProc& wp, spike::MsgKind kind, int timeoutMs) {
+	auto const m = spike::recvMsg(wp.sockFd, timeoutMs);
+	if (m && m->kind == kind) { return {}; }
+	if (m) { return std::string("it said: ") + m->text; }
+	return wp.waitExit(3000) ? wp.howItEnded() : std::string("no answer in time");
+}
+
+void
+testCost(Options const& o, Probe const& probe) {
+	std::cout << "--- [1] Cost of a context: 4 at once, without buffers of the user ---\n";
+	for (bool const isUsed : {false, true}) {
+		std::cout << (isUsed ? "  after compiling and running one kernel, which no cache had:\n" : "  idle:\n");
+		auto const base = probe.used();
+		std::vector<WorkerProc> procs;
+		for (int i = 0; i < 4; ++i) {
+			auto const t0 = Clock::now();
+			auto wp = isUsed ? spawn(o, "idle", {"0", "used"}) : spawn(o, "idle", {"0"});
+			if (!wp) { problem("cost: not started"); return; }
+			if (auto const why = expect(*wp, spike::MsgKind::Ready, 15000); !why.empty()) { problem("cost: " + why); return; }
+			auto const startMs = spike::msSince(t0);
+			procs.push_back(std::move(*wp));
+			auto const pm = readProcessMem(procs.back().pid);
+			std::cout << "    " << (i + 1) << ": ready after " << startMs << " ms | RSS=" << pm.rssKiB / 1024 << " PSS="
+			          << pm.pssKiB / 1024 << " private=" << pm.privateKiB / 1024 << " MiB | of the GPU: fdinfo="
+			          << pm.drmResidentKiB / 1024 << " MiB, all together=" << mib(probe.used(), base) << " MiB\n";
+		}
+	}
+}
+
+struct Killed {
+	bool        isGone{false};
+	double      exitMs{0.0};
+	bool        isReturned{false};
+	double      returnMs{0.0};
+	int64_t     roseMiB{0};
+	int64_t     leftMiB{0};
+	std::string early;  // What the worker said before it was killed: it was not at work any more
+};
+
+Killed
+killAndMeasure(WorkerProc& wp, Probe const& probe, uint64_t base, int exitLimitMs = 15000) {
+	Killed k{};
+	if (auto const m = spike::recvMsg(wp.sockFd, 0)) {
+		k.early = std::string(m->kind == spike::MsgKind::Done ? "finished " : "failed ") + m->text;
+	} else if (wp.waitExit(0)) {
+		k.early = wp.howItEnded();
+	}
+	k.roseMiB = mib(probe.used(), base);
+
+	auto const t0 = Clock::now();
+	wp.sendKill();
+	k.isGone = wp.waitExit(exitLimitMs);
+	k.exitMs = spike::msSince(t0);
+	// Measured even if the process is stuck. Everything has to be back, with what the context itself took.
+	do {
+		auto const now = probe.used();
+		k.returnMs     = spike::msSince(t0);
+		k.leftMiB      = mib(now, base);
+		k.isReturned   = now <= base + probe.tolerance;
+		if (!k.isReturned) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+	} while (!k.isReturned && k.returnMs < k.exitMs + 5000);
+	return k;
+}
+
+void
+judge(std::string const& name, WorkerProc const& wp, Killed const& k, size_t bytes) {
+	if (!k.early.empty()) { problem(name + ": not at work any more when it was killed: " + k.early); }
+	if (!k.isGone) { problem(name + ": the process is STUCK"); }
+	else if (!WIFSIGNALED(wp.status) || WTERMSIG(wp.status) != SIGKILL) { problem(name + ": " + wp.howItEnded()); }
+	if (k.roseMiB < static_cast<int64_t>(bytes >> 20) * 9 / 10) {
+		problem(name + ": the probe did not see the buffer (+" + std::to_string(k.roseMiB) + " MiB), so its return means nothing");
+	}
+	if (!k.isReturned) { problem(name + ": " + std::to_string(k.leftMiB) + " MiB are NOT BACK after 5 s"); }
+}
+
+void
+judge(std::string const& name, Neighbor::Window const& w) {
+	if (w.died || w.err != 0 || w.recoveryMs < 0) { problem(name + ": the neighbour was harmed"); }
+}
+
+void
+testKill(Options const& o, Probe const& probe) {
+	std::cout << "--- [2] SIGKILL with a buffer of " << formatBytes(o.vramBytes) << ", beside a neighbour ---\n";
+	KernelLog const log;
+	std::optional<Neighbor> neighbor;
+	auto const startNeighbor = [&]() {
+		neighbor.reset();
+		if (!o.withNeighbor) { return; }
+		neighbor.emplace();
+		if (!neighbor->start(o.worker, o.platform, o.device)) {
+			problem("the neighbour does not start");
+			neighbor.reset();
+			return;
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(300));
+	};
+	startNeighbor();
+	if (neighbor) {
+		neighbor->begin();
+		std::this_thread::sleep_for(std::chrono::milliseconds(500));
+		std::cout << "  neighbour alone: " << neighbor->end() << "\n";
+	}
+
+	struct Scenario { std::string mode; int runMs; };
+	std::vector<Scenario> scenarios;
+	if (o.test != "hang") { scenarios = {{"idle", 100}, {"transfer", 300}, {"compile", 250}, {"long-kernel", 400}}; }
+	if (!o.skipHang) { scenarios.push_back({"hang", o.hangMs}); }
+
+	for (auto const& sc : scenarios) {
+		auto const base = probe.used();
+		auto wp = spawn(o, sc.mode, {std::to_string(o.vramBytes)});
+		auto why = wp ? expect(*wp, spike::MsgKind::Ready, 20000) : std::string("not started");
+		if (neighbor) { neighbor->begin(); }
+		if (why.empty() && sc.mode != "idle") { why = expect(*wp, spike::MsgKind::Running, 20000); }
+		if (!why.empty()) { problem(sc.mode + ": " + why); continue; }
+		std::this_thread::sleep_for(std::chrono::milliseconds(sc.runMs));
+
+		auto const k = killAndMeasure(*wp, probe, base);
+		std::cout << "  [" << std::left << std::setw(11) << sc.mode << "] killed after " << sc.runMs << " ms: gone="
+		          << (k.isGone ? "yes" : "NO") << " after " << k.exitMs << " ms | memory +" << k.roseMiB << " MiB, back="
+		          << (k.isReturned ? "yes" : "NO") << " after " << k.returnMs << " ms, left " << k.leftMiB << " MiB";
+		std::optional<Neighbor::Window> w;
+		if (neighbor) {
+			w = neighbor->end();
+			std::cout << " | neighbour: " << *w;
+		}
+		std::cout << "\n";
+		judge(sc.mode, *wp, k, o.vramBytes);
+		if (w) {
+			judge(sc.mode, *w);
+			if (w->died || w->err != 0 || w->recoveryMs < 0) { startNeighbor(); }
+		}
+	}
+	log.report();
+}
+
+// @return What became of a worker that accesses invalid memory.
+std::string
+runFault(Options const& o, std::string const& how) {
+	auto wp = spawn(o, "fault", {std::to_string(16ULL << 20), how});
+	if (!wp) { return "not started"; }
+	if (auto const why = expect(*wp, spike::MsgKind::Ready, 20000); !why.empty()) { return "before the kernel: " + why; }
+	auto const t0 = Clock::now();
+	auto const m  = spike::recvMsg(wp->sockFd, 15000);
+	auto const ms = std::to_string(static_cast<int>(spike::msSince(t0))) + " ms: ";
+	if (m) { return ms + m->text; }
+	// The socket closes before the process has ended
+	return ms + (wp->waitExit(3000) ? "the process was " + wp->howItEnded() : "it HANGS");
+}
+
+void
+testFault(Options const& o) {
+	std::cout << "--- [3] A kernel that accesses invalid memory ---\n";
+	KernelLog const log;
+	for (std::string const how : {"wild-write", "wild-read", "past-write", "past-read"}) {
+		Neighbor neighbor;
+		bool const hasNeighbor = o.withNeighbor && neighbor.start(o.worker, o.platform, o.device);
+		if (o.withNeighbor && !hasNeighbor) { problem("the neighbour does not start"); }
+		if (hasNeighbor) { std::this_thread::sleep_for(std::chrono::milliseconds(150)); neighbor.begin(); }
+		auto const outcome = runFault(o, how);
+		std::cout << "  [" << std::left << std::setw(10) << how << "] " << outcome << "\n";
+		if (outcome.find("HANGS") != std::string::npos || outcome.find("before the kernel") != std::string::npos) {
+			problem(how + ": " + outcome);
+		}
+		if (how.find("write") != std::string::npos && outcome.find("buffer=") != std::string::npos &&
+		    outcome.find("buffer=0") == std::string::npos) {
+			problem(how + ": the write landed in the buffer, so nothing was tested");
+		}
+		if (hasNeighbor) {
+			auto const w = neighbor.end();
+			std::cout << "               neighbour: " << w << "\n";
+			judge(how, w);
+		}
+	}
+	log.report();
+}
+
+void
+testAlloc(Options const& o, Probe const& probe) {
+	size_t const chunk = 256ULL << 20;
+	// Memory of the host must not run out: the kernel would end other programs. So the limit is not reached there.
+	size_t const limit = o.allocBytes > 0 ? o.allocBytes
+		: o.isUnified ? std::min<size_t>(16ULL << 30, meminfo("MemAvailable:") / 4) : o.globalMemBytes / 4 * 5;
+	std::cout << "--- [4] Buffers of 256 MiB, up to " << formatBytes(limit) << " of " << formatBytes(o.globalMemBytes) << " ---\n";
+	KernelLog const log;
+	for (std::string const mode : {"alloc-lazy", "alloc-zero"}) {
+		Neighbor neighbor;
+		bool const hasNeighbor = o.withNeighbor && neighbor.start(o.worker, o.platform, o.device);
+		auto const base     = probe.used();
+		auto const baseVram = probe.usedVram();
+		if (hasNeighbor) { neighbor.begin(); }
+		auto const t0 = Clock::now();
+		auto wp = spawn(o, mode, {std::to_string(chunk), std::to_string(limit)});
+		auto const m = wp ? spike::recvMsg(wp->sockFd, 180000) : std::nullopt;
+		if (!m || m->kind != spike::MsgKind::Done) {
+			problem(mode + ": " + (m ? m->text : wp && wp->waitExit(3000) ? wp->howItEnded() : "no answer in time"));
+			continue;
+		}
+		auto const ms = spike::msSince(t0);
+		auto const pm = readProcessMem(wp->pid);
+		std::cout << "  [" << mode << "] got " << formatBytes(m->val1) << " in " << ms << " ms, "
+		          << (m->status != 0 ? "then an ERROR: " : "LIMIT OF THE TEST, no error: ") << m->text
+		          << "\n               the GPU has +" << mib(probe.used(), base) << " MiB, of them in VRAM +"
+		          << mib(probe.usedVram(), baseVram) << " MiB | fdinfo=" << pm.drmResidentKiB / 1024 << " MiB\n";
+		if (hasNeighbor) {
+			auto const w = neighbor.end();
+			std::cout << "               neighbour: " << w << "\n";
+			judge(mode, w);
+		}
+		auto const k = killAndMeasure(*wp, probe, base);
+		std::cout << "               killed: gone after " << k.exitMs << " ms, memory back=" << (k.isReturned ? "yes" : "NO")
+		          << " after " << k.returnMs << " ms\n";
+		if (!k.isGone || !k.isReturned) { problem(mode + ": not all came back"); }
+		if (mode == "alloc-zero" && m->status == 0) {
+			problem("whether an error comes in time when memory runs out is NOT ANSWERED: the limit of the test came first");
+		}
+	}
+	log.report();
+}
+
+void
+testBandwidth(Options const& o) {
+	constexpr size_t MaxChunk = 16ULL << 20;
+	constexpr int    Runs     = 7;
+	std::cout << "--- [5] Transfers, directly and through a memfd: median (lowest to highest) of " << Runs << " runs, GiB/s ---\n";
+	int const memFd = spike::createSealedMemfd(MaxChunk);
+	void* const shm = memFd < 0 ? MAP_FAILED : ::mmap(nullptr, MaxChunk, PROT_READ | PROT_WRITE, MAP_SHARED, memFd, 0);
+	if (shm == MAP_FAILED) { problem("no memfd"); return; }
+	auto wp = spawnWorker(o.worker, "bandwidth", o.platform, o.device, {std::to_string(memFd), std::to_string(MaxChunk)}, memFd);
+	auto const why = wp ? expect(*wp, spike::MsgKind::Ready, 15000) : std::string("not started");
+	if (!why.empty()) { problem("bandwidth: " + why); return; }
+
+	std::vector<uint8_t> client(MaxChunk, 0xA5);
+	auto const call = [&](spike::MsgKind kind, uint64_t a, uint64_t b, uint64_t c) -> std::optional<uint64_t> {
+		spike::Msg req{};
+		req.kind = kind; req.val0 = a; req.val1 = b; req.val2 = c;
+		spike::sendMsg(wp->sockFd, req);
+		auto const rep = spike::recvMsg(wp->sockFd, 30000);
+		if (!rep || rep->status != 0) { return std::nullopt; }
+		return rep->val0;
+	};
+	// @return GiB/s, or 0 if it failed
+	auto const measure = [&](size_t chunk, bool isUpload, bool isDirect) {
+		uint64_t const iters = (64ULL << 20) / chunk * 2;
+		double const   gib   = static_cast<double>(chunk * iters) / (1ULL << 30);
+		if (isDirect) {
+			auto const us = call(spike::MsgKind::Ping, chunk, iters, isUpload ? 0 : 1);
+			return us && *us > 0 ? gib / (static_cast<double>(*us) / 1e6) : 0.0;
+		}
+		auto const t0 = Clock::now();
+		for (uint64_t i = 0; i < iters; ++i) {
+			if (isUpload) { std::memcpy(shm, client.data(), chunk); }
+			if (!call(isUpload ? spike::MsgKind::HtoD : spike::MsgKind::DtoH, chunk, 1, 0)) { return 0.0; }
+			if (!isUpload) { std::memcpy(client.data(), shm, chunk); }
+		}
+		return gib / (spike::msSince(t0) / 1000.0);
+	};
+
+	for (size_t const chunk : {1ULL << 20, 4ULL << 20, 16ULL << 20}) {
+		std::cout << "  " << std::right << std::setw(2) << (chunk >> 20) << " MiB";
+		for (bool const isUpload : {true, false}) {
+			for (bool const isDirect : {true, false}) {
+				measure(chunk, isUpload, isDirect);  // The first one is slower: pages are mapped, and clocks go up
+				std::vector<double> runs;
+				for (int i = 0; i < Runs; ++i) { runs.push_back(measure(chunk, isUpload, isDirect)); }
+				std::sort(runs.begin(), runs.end());
+				std::cout << " | " << (isUpload ? "to GPU " : "from GPU ") << (isDirect ? "direct " : "memfd ") << runs[Runs / 2]
+				          << " (" << runs.front() << " to " << runs.back() << ")";
+				if (runs.front() == 0.0) { problem("a transfer failed"); return; }
+			}
+		}
+		std::cout << "\n";
+	}
+	::munmap(shm, MaxChunk);
+	::close(memFd);
+}
+
+// Runs a worker that confines itself, with a cache that is empty each time.
+struct Confinement {
+	Confinement() {
+		base = "/tmp/9p-gpu-spike-" + std::to_string(::getpid());
+		std::ofstream(base + "-secret.key") << "TOP-SECRET\n";
+		// What it must not reach: a TCP port, and a socket with an abstract name
+		tcp = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+		sockaddr_in in{};
+		in.sin_family      = AF_INET;
+		in.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		socklen_t size     = sizeof(in);
+		bool ok = ::bind(tcp, reinterpret_cast<sockaddr*>(&in), sizeof(in)) == 0 && ::listen(tcp, 128) == 0 &&
+		          ::getsockname(tcp, reinterpret_cast<sockaddr*>(&in), &size) == 0;
+		port  = ntohs(in.sin_port);
+		local = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+		sockaddr_un un{};
+		un.sun_family = AF_UNIX;
+		int const n = std::snprintf(un.sun_path + 1, sizeof(un.sun_path) - 1, "9p-gpu-spike-%d", ::getpid());
+		ok = ok && ::bind(local, reinterpret_cast<sockaddr*>(&un), static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + n)) == 0 &&
+		     ::listen(local, 128) == 0;
+		if (!ok) { problem("landlock: no sockets to test with"); }
+	}
+
+	~Confinement() {
+		std::error_code ec;
+		fs::remove(base + "-secret.key", ec);
+		::close(tcp);
+		::close(local);
+	}
+
+	std::optional<spike::Msg> run(Options const& o, std::vector<std::string> const& rules, bool withScopes) const {
+		auto const cache = base + "-cache";
+		fs::create_directories(cache);
+		std::string text = "w" + cache;
+		for (auto const& r : rules) { text += "," + r; }
+		// Nothing else of this process's environment, as architecture.md demands
+		std::vector<std::string> env = {"HOME=" + cache, "TMPDIR=" + cache, "XDG_CACHE_HOME=" + cache, "NEO_CACHE_DIR=" + cache,
+		                                "MESA_SHADER_CACHE_DIR=" + cache, "CUDA_CACHE_PATH=" + cache};
+		for (char const* const name : {"LD_LIBRARY_PATH", "OCL_ICD_VENDORS", "RUSTICL_ENABLE"}) {
+			if (auto const* const value = std::getenv(name)) { env.push_back(std::string(name) + "=" + value); }
+		}
+		auto wp = spawnWorker(o.worker, "landlock", o.platform, o.device,
+		                      {base + "-secret.key", text, withScopes ? "1" : "0", std::to_string(port)}, -1, &env);
+		auto m = wp ? spike::recvMsg(wp->sockFd, 20000) : std::nullopt;
+		if (wp) { wp->cleanup(); }
+		std::error_code ec;
+		fs::remove_all(cache, ec);
+		return m;
+	}
+
+	static bool works(std::optional<spike::Msg> const& m) { return m && m->kind == spike::MsgKind::Done; }
+
+	std::string base;
+	int         tcp{-1};
+	int         local{-1};
+	int         port{0};
+};
+
+void
+testLandlock(Options const& o) {
+	std::cout << "--- [6] Confinement by Landlock ---\n";
+	// The wider paths come first: if one is not needed, or the narrower ones after it do, it is dropped.
+	std::vector<std::string> rules;
+	for (char const* const rule : {
+		"r/proc", "r/sys", "r/usr", "r/etc", "r/run", "r/sys/devices", "r/sys/class", "r/sys/bus", "r/sys/dev", "r/sys/module",
+		"r/sys/devices/system", "r/sys/devices/virtual", "r/sys/class/drm", "r/sys/class/kfd", "r/sys/dev/char", "r/sys/bus/pci",
+		"r/proc/self", "r/proc/cpuinfo", "r/proc/meminfo", "r/proc/driver", "r/proc/devices", "r/proc/modules", "r/proc/sys",
+		"r/usr/share", "r/usr/local", "r/usr/lib", "r/lib", "r/lib64", "r/opt", "r/etc/OpenCL", "r/etc/ld.so.cache", "r/etc/ld.so.conf",
+		"r/etc/ld.so.conf.d", "r/etc/nvidia", "r/etc/libnl", "w/dev/dri", "w/dev/kfd", "w/dev/nvidiactl", "w/dev/nvidia-uvm",
+		"w/dev/nvidia-uvm-tools", "w/dev/nvidia-modeset", "w/dev/nvidia0", "w/dev/nvidia1", "w/dev/nvidia2", "w/dev/nvidia3",
+		"w/dev/shm", "w/dev/null", "r/dev/urandom"}) {
+		if (fs::exists(rule + 1)) { rules.emplace_back(rule); }
+	}
+
+	Confinement const confined;
+	bool withScopes = true;
+	auto m = confined.run(o, rules, withScopes);
+	if (!Confinement::works(m)) {
+		problem(std::string("landlock: does not work with sockets and signals denied: ") + (m ? m->text : "crash"));
+		withScopes = false;
+		m = confined.run(o, rules, withScopes);
+	}
+	if (!Confinement::works(m)) {
+		problem(std::string("landlock: does not work even with the whole list: ") + (m ? m->text : "crash"));
+		return;
+	}
+	std::cout << "  with the whole list: works, " << m->text << "\n";
+	if (m->val2 == 0) { problem("landlock: not all of these are denied"); }
+
+	for (size_t i = 0; i < rules.size();) {
+		auto fewer = rules;
+		fewer.erase(fewer.begin() + static_cast<ptrdiff_t>(i));
+		if (Confinement::works(confined.run(o, fewer, withScopes))) { rules = fewer; } else { ++i; }
+	}
+	bool const isStable = Confinement::works(confined.run(o, rules, withScopes)) && Confinement::works(confined.run(o, rules, withScopes));
+	std::cout << "  none of these can be left out (r: read and execute, w: also write and ioctl):";
+	for (auto const& r : rules) { std::cout << " " << r; }
+	std::cout << "\n";
+	if (!isStable) { problem("landlock: the short list does not work each time"); }
+}
+
+// Cause what the tests look for. If one of these is not noticed, the results of the others are worth nothing.
+void
+testSelf(Options const& o, Probe const& probe) {
+	std::cout << "--- [0] Self test: is trouble noticed? ---\n";
+	auto const check = [](std::string const& what, bool isNoticed) {
+		std::cout << "  " << (isNoticed ? "noticed: " : "MISSED:  ") << what << "\n";
+		if (!isNoticed) { problem("self test: missed " + what); }
+	};
+	auto const bytes = std::to_string(o.vramBytes);
+
+	check("a worker that aborts", runFault(o, "abort").find("killed by Aborted") != std::string::npos);
+
+	{
+		auto const base = probe.used();
+		auto wp    = spawn(o, "idle", {bytes});
+		auto other = spawn(o, "idle", {bytes});
+		if (wp && other && expect(*wp, spike::MsgKind::Ready, 20000).empty() && expect(*other, spike::MsgKind::Ready, 20000).empty()) {
+			auto const k = killAndMeasure(*wp, probe, base);
+			check("memory that does not come back (" + std::to_string(k.leftMiB) + " MiB)",
+			      !k.isReturned && k.leftMiB >= static_cast<int64_t>(o.vramBytes >> 20) * 9 / 10);
+		} else {
+			problem("self test: no workers");
+		}
+	}
+	{
+		auto wp = spawn(o, "idle", {"0"});
+		if (wp && expect(*wp, spike::MsgKind::Ready, 20000).empty()) {
+			wp->ignoresKill = true;
+			auto const t0 = Clock::now();
+			auto const k  = killAndMeasure(*wp, probe, probe.used(), 500);
+			wp->cleanup();
+			check("a process that does not end, without waiting for ever", !k.isGone && spike::msSince(t0) < 10000);
+			// It is a healthy one: really end it. Its descriptor is closed, and it ends with its socket.
+			int status = 0;
+			::waitpid(wp->pid, &status, 0);
+		}
+	}
+	{
+		auto wp = spawn(o, "fault", {std::to_string(16ULL << 20), "wild-write"});
+		std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+		if (wp) { expect(*wp, spike::MsgKind::Ready, 1000); check("a worker that had finished before it was killed", !killAndMeasure(*wp, probe, probe.used()).early.empty()); }
+	}
+	for (bool const isKilled : {false, true}) {
+		Neighbor neighbor;
+		if (!neighbor.start(o.worker, o.platform, o.device)) { problem("self test: no neighbour"); return; }
+		std::this_thread::sleep_for(std::chrono::milliseconds(200));
+		neighbor.begin();
+		::kill(neighbor.proc->pid, isKilled ? SIGKILL : SIGSTOP);
+		auto const w = neighbor.end(1500);
+		check(isKilled ? "a neighbour that died" : "a neighbour that is stuck",
+		      isKilled ? w.died : w.recoveryMs < 0 && w.stallMs > 1000);
+	}
+}
+
+int
+usage(char const* name, int code) {
+	std::printf("Usage: %s [--platform N] [--device N] [--vram-mb N] [--alloc-mb N] [--hang-ms N] [--skip-hang] [--no-neighbor]\n"
+	            "          [--test all|self|cost|kill|hang|fault|alloc|bandwidth|landlock]\n", name);
+	return code;
 }
 
 }  // namespace
 
 int
 main(int argc, char** argv) {
-	uint32_t    platIdx      = 0;
-	uint32_t    devIdx       = 0;
-	std::string onlyTest     = "all";
-	bool        skipHang     = false;
-	bool        withNeighbor = true;
-	size_t      vramMbArg    = 0;
-
+	Options o;
 	for (int i = 1; i < argc; ++i) {
 		std::string const a = argv[i];
-		if (a == "--platform" && i + 1 < argc) { platIdx = std::stoul(argv[++i]); }
-		else if (a == "--device" && i + 1 < argc) { devIdx = std::stoul(argv[++i]); }
-		else if (a == "--test" && i + 1 < argc) { onlyTest = argv[++i]; }
-		else if (a == "--vram-mb" && i + 1 < argc) { vramMbArg = std::stoull(argv[++i]); }
-		else if (a == "--skip-hang") { skipHang = true; }
-		else if (a == "--no-neighbor") { withNeighbor = false; }
-		else if (a == "--help" || a == "-h") {
-			std::printf("Usage: %s [--platform N] [--device N] [--vram-mb N] [--skip-hang] [--no-neighbor]\n"
-			            "          [--test all|cost|kill|fault|alloc|bandwidth|landlock]\n", argv[0]);
-			return 0;
-		}
+		bool const hasValue = i + 1 < argc;
+		if (a == "--platform" && hasValue) { o.platform = static_cast<uint32_t>(std::stoul(argv[++i])); }
+		else if (a == "--device" && hasValue) { o.device = static_cast<uint32_t>(std::stoul(argv[++i])); }
+		else if (a == "--test" && hasValue) { o.test = argv[++i]; }
+		else if (a == "--vram-mb" && hasValue) { o.vramBytes = std::stoull(argv[++i]) << 20; }
+		else if (a == "--alloc-mb" && hasValue) { o.allocBytes = std::stoull(argv[++i]) << 20; }
+		else if (a == "--hang-ms" && hasValue) { o.hangMs = std::stoi(argv[++i]); }
+		else if (a == "--skip-hang") { o.skipHang = true; }
+		else if (a == "--no-neighbor") { o.withNeighbor = false; }
+		else { return usage(argv[0], a == "--help" || a == "-h" ? 0 : 2); }
 	}
+	std::vector<std::string> const tests = {"all", "self", "cost", "kill", "hang", "fault", "alloc", "bandwidth", "landlock"};
+	if (std::find(tests.begin(), tests.end(), o.test) == tests.end()) { return usage(argv[0], 2); }
+	o.worker = (fs::read_symlink("/proc/self/exe").parent_path() / "gpu-spike-worker").string();
+	std::cout << std::fixed << std::setprecision(1);
 
-	fs::path const selfDir   = fs::weakly_canonical(argv[0]).parent_path();
-	std::string const worker = (selfDir / "gpu-spike-worker").string();
+	auto wp = spawn(o, "info");
+	auto const info = wp ? spike::recvMsg(wp->sockFd, 20000) : std::nullopt;
+	auto const bus  = info && info->kind == spike::MsgKind::InfoReply ? spike::recvMsg(wp->sockFd, 5000) : std::nullopt;
+	if (!bus) {
+		std::cerr << "No OpenCL device: " << (info ? info->text : "no answer") << "\n";
+		return 1;
+	}
+	wp.reset();
+	o.globalMemBytes = info->val0;
+	o.isUnified      = bus->val0 != 0;
+	if (o.vramBytes == 0) { o.vramBytes = std::min<size_t>(256ULL << 20, std::max<size_t>(16ULL << 20, o.globalMemBytes / 8)); }
+	Probe const probe{bus->text};
 
 	utsname u{};
 	::uname(&u);
-	auto const vramProbe = readSystemVram();
-	bool const exactVram = (vramProbe.source != "/proc/meminfo(used)" && vramProbe.valid);
+	std::cout << "=== 9p-gpu Phase 0 Spike ===\n"
+	          << "Kernel:  " << u.sysname << " " << u.release << " " << u.machine << "\n"
+	          << "OpenCL:  " << info->text << "\n"
+	          << "Device:  " << bus->text << ", " << formatBytes(info->val0) << (o.isUnified ? " shared with the host" : " of its own")
+	          << ", at most " << formatBytes(info->val1) << " for a buffer, " << info->val2 << " compute units\n"
+	          << "Memory:  " << probe.source << ", back means within " << (probe.tolerance >> 20) << " MiB\n";
+	double load = 0.0;
+	::getloadavg(&load, 1);
+	std::cout << "Load:    " << load << " of " << std::thread::hardware_concurrency() << " processors\n\n";
+	if (load > 3.0) { problem("other programs keep this computer busy: times and bandwidths are not good for comparing"); }
 
-	std::cout << "=== 9p-gpu Phase 0 Spike ===\n";
-	std::cout << "Host:       " << u.nodename << " (" << u.sysname << " " << u.release << " " << u.machine << ")\n";
-	std::cout << "VRAM probe: " << vramProbe.source << (exactVram ? " (exact)" : " (host-RAM fallback; DRM fdinfo used per-pid)") << "\n";
+	auto const wants = [&](char const* name) { return o.test == "all" || o.test == name; };
+	if (wants("self")) { testSelf(o, probe); std::cout << "\n"; }
+	if (wants("cost")) { testCost(o, probe); std::cout << "\n"; }
+	if (wants("kill") || o.test == "hang") { testKill(o, probe); std::cout << "\n"; }
+	if (wants("fault")) { testFault(o); std::cout << "\n"; }
+	if (wants("alloc")) { testAlloc(o, probe); std::cout << "\n"; }
+	if (wants("bandwidth")) { testBandwidth(o); std::cout << "\n"; }
+	if (wants("landlock")) { testLandlock(o); std::cout << "\n"; }
 
-	// 0. Device Info
-	uint64_t globalMemBytes = 0;
-	{
-		auto wp = spawnWorker(worker, "info", platIdx, devIdx);
-		if (!wp) { return 1; }
-		auto const m = spike::recvMsg(wp->sockFd, 10000);
-		if (!m || m->kind != spike::MsgKind::InfoReply) {
-			std::cerr << "Failed to query OpenCL device: " << (m ? m->text : "timeout/eof") << "\n";
-			return 1;
-		}
-		globalMemBytes = m->val0;
-		std::cout << "OpenCL:     " << m->text << "\n";
-		std::cout << "GlobalMem:  " << formatBytes(m->val0) << " | MaxAlloc: " << formatBytes(m->val1)
-		          << " | CUs: " << m->val2 << "\n\n";
-	}
-
-	size_t const killVramBytes = vramMbArg > 0
-		? (vramMbArg << 20)
-		: std::min<size_t>(256ULL << 20, std::max<size_t>(16ULL << 20, globalMemBytes / 8));
-
-	auto shouldRun = [&](std::string const& name) { return onlyTest == "all" || onlyTest == name; };
-
-	// 1. Per-context cost (startup time, RSS/PSS, DRM resident, VRAM delta)
-	if (shouldRun("cost")) {
-		std::cout << "--- [1] Per-Context Cost (4 concurrent idle workers, 0-byte user alloc) ---\n";
-		auto const baseVram = readSystemVram().usedBytes;
-		std::vector<WorkerProc> procs;
-		for (int i = 0; i < 4; ++i) {
-			auto const t0 = Clock::now();
-			auto wp = spawnWorker(worker, "idle", platIdx, devIdx, {"0"});
-			if (!wp) { break; }
-			auto const m = spike::recvMsg(wp->sockFd, 15000);
-			auto const startMs = spike::msSince(t0);
-			if (!m || m->kind != spike::MsgKind::Ready) {
-				std::cout << "  worker " << (i + 1) << ": FAILED (" << (m ? m->text : "timeout") << ")\n";
-				break;
-			}
-			auto const pm = readProcessMem(wp->pid);
-			auto const curVram = readSystemVram().usedBytes;
-			int64_t const vramDeltaMiB = static_cast<int64_t>(curVram - baseVram) / (1024 * 1024);
-			std::cout << "  worker " << (i + 1) << ": start=" << std::fixed << std::setprecision(1) << startMs
-			          << " ms | VmRSS=" << (pm.rssKiB / 1024.0) << " MiB | PSS=" << (pm.pssKiB / 1024.0)
-			          << " MiB | drm-fdinfo=" << (pm.drmResidentKiB / 1024.0) << " MiB | sys-vram-delta="
-			          << vramDeltaMiB << " MiB\n";
-			procs.push_back(std::move(*wp));
-		}
-		procs.clear();
-		std::cout << "\n";
-	}
-
-	// 2. SIGKILL tests across 5 states (+ optional co-tenant neighbor)
-	if (shouldRun("kill") || onlyTest == "hang") {
-		std::cout << "--- [2] SIGKILL Teardown & Co-Tenant Isolation (buffer=" << formatBytes(killVramBytes) << ") ---\n";
-		NeighborMonitor neighbor;
-		bool neighborActive = false;
-		if (withNeighbor) {
-			neighborActive = neighbor.start(worker, platIdx, devIdx);
-			std::cout << "  neighbor worker: " << (neighborActive ? "running" : "FAILED TO START") << "\n";
-			std::this_thread::sleep_for(std::chrono::milliseconds(200));
-			auto const baselineN = neighbor.resetWindow();
-			std::cout << "  neighbor baseline: ticks=" << baselineN.ticks << " avg=" << std::fixed
-			          << std::setprecision(1) << baselineN.avgMs << " ms max=" << baselineN.maxMs << " ms\n";
-		}
-
-		struct Scenario {
-			std::string mode;
-			int         runDelayMs;
-			bool        waitForRunning;
-		};
-		std::vector<Scenario> scenarios;
-		if (onlyTest == "hang") {
-			scenarios.push_back({"hang", 500, true});
-		} else {
-			scenarios = {
-				{"idle",        100, false},
-				{"transfer",    300, true},
-				{"compile",     250, true},
-				{"long-kernel", 400, true},
-			};
-			if (!skipHang) {
-				scenarios.push_back({"hang", 500, true});
-			}
-		}
-
-		for (auto const& sc : scenarios) {
-			if (neighborActive) { neighbor.resetWindow(); }
-			auto const baseVram = readSystemVram().usedBytes;
-			auto wp = spawnWorker(worker, sc.mode, platIdx, devIdx, {std::to_string(killVramBytes)});
-			if (!wp) {
-				std::cout << "  [" << sc.mode << "] spawn failed\n";
-				continue;
-			}
-			auto const ready = spike::recvMsg(wp->sockFd, 20000);
-			if (!ready || ready->kind != spike::MsgKind::Ready) {
-				std::cout << "  [" << sc.mode << "] ready failed: " << (ready ? ready->text : "timeout") << "\n";
-				continue;
-			}
-			if (sc.waitForRunning) {
-				auto const run = spike::recvMsg(wp->sockFd, 20000);
-				if (!run || run->kind != spike::MsgKind::Running) {
-					std::cout << "  [" << sc.mode << "] running failed: " << (run ? run->text : "timeout") << "\n";
-					continue;
-				}
-			}
-			auto const pmBefore = readProcessMem(wp->pid);
-			std::this_thread::sleep_for(std::chrono::milliseconds(sc.runDelayMs));
-
-			auto const kr = killAndMeasure(*wp, baseVram, killVramBytes, exactVram);
-			std::this_thread::sleep_for(std::chrono::milliseconds(200));
-
-			std::cout << "  [" << std::left << std::setw(11) << sc.mode << "] "
-			          << "reaped=" << (kr.reaped ? "YES" : "STUCK(>15s)")
-			          << " exit=" << std::fixed << std::setprecision(1) << kr.pidfdReadyMs << " ms"
-			          << " | drm-before=" << (pmBefore.drmResidentKiB / 1024.0) << " MiB"
-			          << " | sysVRAM(base/peak/after)=" << kr.vramBeforeMiB << "/" << kr.vramPeakMiB << "/"
-			          << kr.vramAfterMiB << " MiB";
-			std::cout << " (reclaim=" << kr.vramReclaimMs << " ms, ok=" << (kr.vramReturned ? "yes" : "NO") << ")";
-			if (neighborActive) {
-				auto const nw = neighbor.resetWindow();
-				std::cout << " | neighbor: ticks=" << nw.ticks << " max=" << nw.maxMs << " ms"
-				          << " err=" << nw.err << " died=" << (nw.died ? "YES" : "no");
-				if (nw.died || nw.err != 0) {
-					// Restart neighbor if the previous scenario killed it.
-					neighbor.shutdown();
-					neighborActive = neighbor.start(worker, platIdx, devIdx);
-				}
-			}
-			std::cout << "\n";
-		}
-
-		if (neighborActive) { neighbor.shutdown(); }
-		std::cout << "\n";
-	}
-
-	// 3. Invalid GPU memory fault isolation
-	if (shouldRun("fault")) {
-		std::cout << "--- [3] Invalid Memory Access (GPU Fault) Isolation ---\n";
-		NeighborMonitor neighbor;
-		bool neighborActive = withNeighbor && neighbor.start(worker, platIdx, devIdx);
-		if (neighborActive) {
-			std::this_thread::sleep_for(std::chrono::milliseconds(150));
-			neighbor.resetWindow();
-		}
-
-		auto wp = spawnWorker(worker, "fault", platIdx, devIdx, {std::to_string(16ULL << 20)});
-		if (wp) {
-			auto const ready = spike::recvMsg(wp->sockFd, 15000);
-			auto const run   = ready ? spike::recvMsg(wp->sockFd, 15000) : std::nullopt;
-			if (run && run->kind == spike::MsgKind::Running) {
-				auto const t0 = Clock::now();
-				auto const done = spike::recvMsg(wp->sockFd, 15000);
-				auto const elapsedMs = spike::msSince(t0);
-				int wst = 0;
-				pid_t const wrc = ::waitpid(wp->pid, &wst, WNOHANG);
-				std::cout << "  fault worker (" << std::fixed << std::setprecision(1) << elapsedMs << " ms): ";
-				if (done) {
-					std::cout << "replied status=" << done->status << " (" << done->text << ")";
-				} else if (wrc == wp->pid) {
-					wp->reaped = true;
-					if (WIFSIGNALED(wst)) {
-						std::cout << "killed by signal " << WTERMSIG(wst);
-					} else {
-						std::cout << "exited with code " << WEXITSTATUS(wst);
-					}
-				} else {
-					std::cout << "timed out / hung (>15s)";
-				}
-				std::cout << "\n";
-			} else {
-				std::cout << "  fault worker failed before running: " << (ready ? ready->text : "timeout") << "\n";
-			}
-			wp->cleanup();
-		}
-		if (neighborActive) {
-			std::this_thread::sleep_for(std::chrono::milliseconds(200));
-			auto const nw = neighbor.resetWindow();
-			std::cout << "  neighbor during fault: ticks=" << nw.ticks << " max=" << std::fixed
-			          << std::setprecision(1) << nw.maxMs << " ms err=" << nw.err
-			          << " died=" << (nw.died ? "YES" : "no") << "\n";
-			neighbor.shutdown();
-		}
-		std::cout << "\n";
-	}
-
-	// 4. Zero-fill allocation materialization test
-	if (shouldRun("alloc")) {
-		size_t const chunkBytes = std::min<size_t>(256ULL << 20, std::max<size_t>(64ULL << 20, globalMemBytes / 16));
-		std::cout << "--- [4] Lazy vs Zero-Fill Allocation (chunk=" << formatBytes(chunkBytes) << ") ---\n";
-		for (char const* m : {"alloc-lazy", "alloc-zero"}) {
-			auto const baseVram = readSystemVram().usedBytes;
-			auto wp = spawnWorker(worker, m, platIdx, devIdx, {std::to_string(chunkBytes)});
-			if (!wp) { continue; }
-			auto const done = spike::recvMsg(wp->sockFd, 60000);
-			if (done && done->kind == spike::MsgKind::Done) {
-				auto const pm = readProcessMem(wp->pid);
-				auto const peakVram = readSystemVram().usedBytes;
-				std::cout << "  [" << m << "] allocated=" << formatBytes(done->val1) << " (" << done->text << ")"
-				          << " | drm-fdinfo=" << std::fixed << std::setprecision(1) << (pm.drmResidentKiB / 1024.0)
-				          << " MiB | sysVRAM-delta=" << (static_cast<int64_t>(peakVram - baseVram) / (1024 * 1024))
-				          << " MiB\n";
-			} else {
-				std::cout << "  [" << m << "] failed: " << (done ? done->text : "timeout/crash") << "\n";
-			}
-			spike::Msg stop{}; stop.kind = spike::MsgKind::Stop;
-			spike::sendMsg(wp->sockFd, stop);
-			wp->cleanup();
-		}
-		std::cout << "\n";
-	}
-
-	// 5. memfd extra-copy bandwidth cost
-	if (shouldRun("bandwidth")) {
-		constexpr size_t MaxChunk = 16ULL << 20;
-		std::cout << "--- [5] Direct vs memfd+IPC Transfer Bandwidth ---\n";
-		int const memFd = spike::createSealedMemfd(MaxChunk);
-		if (memFd < 0) {
-			std::perror("createSealedMemfd");
-		} else {
-			void* shm = ::mmap(nullptr, MaxChunk, PROT_READ | PROT_WRITE, MAP_SHARED, memFd, 0);
-			auto wp = spawnWorker(worker, "bandwidth", platIdx, devIdx,
-			                      {std::to_string(memFd), std::to_string(MaxChunk)}, memFd);
-			auto const ready = wp ? spike::recvMsg(wp->sockFd, 15000) : std::nullopt;
-			if (wp && ready && ready->kind == spike::MsgKind::Ready && shm != MAP_FAILED) {
-				std::vector<uint8_t> clientBuf(MaxChunk, 0xA5);
-				for (size_t const chunk : {1ULL << 20, 4ULL << 20, 16ULL << 20}) {
-					uint64_t const iters = (chunk <= (1ULL << 20)) ? 64 : (chunk <= (4ULL << 20) ? 32 : 16);
-					double const totalGiB = static_cast<double>(chunk * iters) / (1024.0 * 1024.0 * 1024.0);
-
-					// Direct HtoD & DtoH
-					auto benchDirect = [&](uint64_t dir) -> double {
-						spike::Msg req{}; req.kind = spike::MsgKind::Ping;
-						req.val0 = chunk; req.val1 = iters; req.val2 = dir;
-						spike::sendMsg(wp->sockFd, req);
-						auto const rep = spike::recvMsg(wp->sockFd, 30000);
-						if (!rep || rep->status != 0 || rep->val0 == 0) { return 0.0; }
-						return totalGiB / (static_cast<double>(rep->val0) / 1e6);
-					};
-					// memfd + IPC HtoD & DtoH (includes daemon memcpy into/out of memfd + socketpair round trip)
-					auto benchIpc = [&](spike::MsgKind kind) -> double {
-						auto const t0 = Clock::now();
-						for (uint64_t i = 0; i < iters; ++i) {
-							if (kind == spike::MsgKind::HtoD) {
-								std::memcpy(shm, clientBuf.data(), chunk);
-							}
-							spike::Msg req{}; req.kind = kind; req.val0 = chunk; req.val1 = 1;
-							spike::sendMsg(wp->sockFd, req);
-							auto const rep = spike::recvMsg(wp->sockFd, 30000);
-							if (!rep || rep->status != 0) { return 0.0; }
-							if (kind == spike::MsgKind::DtoH) {
-								std::memcpy(clientBuf.data(), shm, chunk);
-							}
-						}
-						double const secs = spike::msSince(t0) / 1000.0;
-						return secs > 0.0 ? totalGiB / secs : 0.0;
-					};
-
-					double const dH2D = benchDirect(0);
-					double const iH2D = benchIpc(spike::MsgKind::HtoD);
-					double const dD2H = benchDirect(1);
-					double const iD2H = benchIpc(spike::MsgKind::DtoH);
-					std::cout << "  chunk=" << std::setw(2) << (chunk >> 20) << " MiB | "
-					          << "HtoD direct=" << std::fixed << std::setprecision(2) << dH2D
-					          << " GiB/s, memfd+IPC=" << iH2D << " GiB/s | "
-					          << "DtoH direct=" << dD2H << " GiB/s, memfd+IPC=" << iD2H << " GiB/s\n";
-				}
-				spike::Msg stop{}; stop.kind = spike::MsgKind::Stop;
-				spike::sendMsg(wp->sockFd, stop);
-			} else {
-				std::cout << "  bandwidth worker failed: " << (ready ? ready->text : "timeout") << "\n";
-			}
-			if (shm != MAP_FAILED) { ::munmap(shm, MaxChunk); }
-			::close(memFd);
-		}
-		std::cout << "\n";
-	}
-
-	// 6. Landlock confinement test
-	if (shouldRun("landlock")) {
-		std::cout << "--- [6] Landlock Confinement ---\n";
-		std::string const tmpBase = "/tmp/9p-gpu-spike-" + std::to_string(::getpid());
-		std::string const secretPath = tmpBase + "-secret.key";
-		std::string const cacheDir   = tmpBase + "-cache";
-		fs::create_directories(cacheDir);
-		{
-			std::ofstream sf(secretPath);
-			sf << "TOP-SECRET-TLS-PRIVATE-KEY\n";
-		}
-		::chmod(secretPath.c_str(), 0600);
-
-		std::vector<std::string> const cacheEnv = {
-			"XDG_CACHE_HOME=" + cacheDir,
-			"TMPDIR=" + cacheDir,
-			"MESA_SHADER_CACHE_DIR=" + cacheDir,
-			"CUDA_CACHE_PATH=" + cacheDir,
-			"NEO_CACHE_DIR=" + cacheDir,
-			"HOME=" + cacheDir,
-		};
-
-		for (bool broad : {false, true}) {
-			auto wp = spawnWorker(worker, "landlock", platIdx, devIdx,
-			                      {secretPath, cacheDir, broad ? "1" : "0"}, -1, cacheEnv);
-			if (!wp) { continue; }
-			auto const m = spike::recvMsg(wp->sockFd, 20000);
-			std::cout << "  [" << (broad ? "broad  " : "minimal") << "] ";
-			if (m && m->kind == spike::MsgKind::Done) {
-				std::cout << "PASS: " << m->text << "\n";
-				break;  // Minimal succeeded; no need to report broad fallback unless desired.
-			} else {
-				std::cout << "FAIL: " << (m ? m->text : "timeout/crash") << "\n";
-			}
-		}
-
-		std::error_code ec;
-		fs::remove(secretPath, ec);
-		fs::remove_all(cacheDir, ec);
-		std::cout << "\n";
-	}
-
-	std::cout << "=== Spike complete ===\n";
-	return 0;
+	std::cout << "=== " << problems.size() << " problem(s) ===\n";
+	for (auto const& p : problems) { std::cout << "- " << p << "\n"; }
+	return problems.empty() ? 0 : 1;
 }

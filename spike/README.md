@@ -1,22 +1,38 @@
 # Phase 0 GPU Process Spike (Throwaway)
 
-Self-contained Linux OpenCL harness measuring worker-process isolation, `SIGKILL` teardown, VRAM reclamation, GPU fault
-isolation, per-context cost, zero-fill allocation, `memfd` IPC bandwidth, and Landlock confinement.
+An OpenCL harness for Linux. It measures what the design of the worker process depends on: `SIGKILL` and the memory of the
+GPU, a neighbour on the same GPU, invalid accesses, the cost of a context, memory that runs out, transfers through a `memfd`,
+and Landlock.
 
 ## Build & Run
 
-Needs only `g++` (C++23) and OpenCL headers/loader (`libOpenCL.so`, e.g. `sudo apt install ocl-icd-opencl-dev`).
+It needs `g++` with C++23 and the headers and loader of OpenCL, such as `ocl-icd-opencl-dev`.
 
 ```shell
 make
-./gpu-spike-driver
+./gpu-spike-driver | tee result.log
 ```
 
-### Flags
-- `--platform N` / `--device N` — select OpenCL platform and device index (default `0` / `0`)
-- `--vram-mb N` — buffer size in MiB for `SIGKILL` tests (default: `min(256 MiB, GlobalMem / 8)`)
-- `--test all|cost|kill|hang|fault|alloc|bandwidth|landlock` — run one test or all
-- `--skip-hang` — skip the infinite-loop kernel test inside `--test kill` / `all`
-- `--no-neighbor` — disable the co-tenant OpenCL neighbor process during `kill` and `fault`
+The exit code is 0 only if everything was measured and good. Otherwise the problems are listed at the end. **What could not
+be measured is a problem too.** So on a GPU that shares memory with the host, a run always ends with one: memory must not run
+out there.
 
-Record results in [docs/gpu-process-spike.md](../docs/gpu-process-spike.md).
+Run it on a quiet computer. To see whether a GPU is reset, it reads the kernel's log: be in the group `adm` or
+`systemd-journal`.
+
+### Options
+
+- `--platform N`, `--device N`: index of the OpenCL platform and GPU, by default 0. Only GPUs are used, and the memory is
+  measured of that one, by its address on the PCI bus
+- `--test all|self|cost|kill|hang|fault|alloc|bandwidth|landlock`: one test only
+- `--hang-ms N`: how long a kernel that never ends runs before it is killed, by default 500. **Also use 15000 on a computer
+  that nobody works at:** the GPU's driver may act by itself by then. The screen can freeze meanwhile
+- `--skip-hang`: without that
+- `--vram-mb N`: size of the buffer for `SIGKILL`, by default 256 MiB
+- `--alloc-mb N`: limit of the allocation test. By default 125% of a GPU's own memory, or a quarter of what the host has
+  free, at most 16 GiB
+- `--no-neighbor`: without the other process
+
+`--test self` causes each kind of trouble that the others look for, and checks that it is noticed.
+
+Results are in [docs/gpu-process-spike.md](../docs/gpu-process-spike.md).

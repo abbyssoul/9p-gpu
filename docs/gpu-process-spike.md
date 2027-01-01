@@ -1,132 +1,150 @@
 # Phase 0 Spike: GPU Worker Process Behaviour
 
-This document records measurements from the throwaway Phase 0 spike ([spike/](../spike/)) validating the per-context
-`9p-gpu-worker` process architecture in [architecture.md](architecture.md#3-the-worker-process).
+This document has the measurements of the throwaway Phase 0 spike ([spike/](../spike/)). It checks what
+[architecture.md](architecture.md#3-the-worker-process) expects of one `9p-gpu-worker` process for each context.
 
-> **Status:** Complete on **Intel Iris Xe (NEO)**. Pending runs on **AMD (ROCm / Mesa Rusticl)** and **NVIDIA**
-> homelab hosts before marking Phase 0 closed.
+> **Status:** measured on **Intel Iris Xe (NEO)**, except for memory that runs out and for a kernel that hangs for longer than
+> 0.5 s. **AMD** and **NVIDIA** are still to be measured, and Phase 0 is open until then.
+
+| Question | Intel | AMD | NVIDIA |
+| --- | --- | --- | --- |
+| Is a killed process gone, and its memory back, within 5 s? | **Yes**, 256 MiB in 8 to 123 ms | — | — |
+| Does that disturb others on the GPU? | **No**, but [a kernel that hangs does](#11-sigkill-with-a-buffer-of-256-mib-beside-a-neighbour) | — | — |
+| Does the driver reset the GPU? | Not within 0.5 s. **Open** for longer | — | — |
+| What does an access to invalid memory do? | **Nothing, not even an error** | — | — |
+| What does a context cost? | 38 to 47 MiB of the host, 30 ms to start | — | — |
+| Does an error come in time when memory runs out? | **Open**, can not be tried safely | — | — |
+| Does the copy through shared memory cost too much? | **No**, if the processor is not busy | — | — |
+| Does Landlock work? | **Yes**, with three paths | — | — |
 
 ## How to Run on Another Host
 
-Copy `spike/` to the target GPU host (needs only a C++23 compiler and `libOpenCL` dev headers, e.g. `ocl-icd-opencl-dev`):
+Copy `spike/` to the host. It needs a C++23 compiler and the headers of OpenCL, e.g. `ocl-icd-opencl-dev`. See its
+[README](../spike/README.md) for the options.
 
 ```shell
 cd spike
 make
-./gpu-spike-driver
+./gpu-spike-driver | tee result.log
+./gpu-spike-driver --test hang --hang-ms 15000 | tee -a result.log   # only if nobody works at this computer
 ```
 
-Options: `--platform N`, `--device N`, `--vram-mb N`, `--skip-hang`, `--no-neighbor`,
-`--test all|cost|kill|fault|alloc|bandwidth|landlock`.
+Everything that failed, or could not be measured, is listed at the end, and the exit code is 1 then.
 
 ---
 
-## 1. Intel Iris Xe Graphics (Intel NEO) — `carbon-ghost`
+## 1. Intel Iris Xe Graphics (Intel NEO)
 
 ### Environment
-- **OS / Kernel:** Linux 6.17.0-41-generic (`x86_64`)
-- **GPU:** Intel Corporation Raptor Lake-P `[Iris Xe Graphics]` (`8086:a7a0`, 96 EUs/CUs, integrated unified memory)
-- **OpenCL Driver:** `Intel(R) OpenCL Graphics` / NEO `25.31.034666` (`GlobalMem: 57.32 GiB`, `MaxAlloc: 4.00 GiB`)
-- **Memory Probe:** `/proc/<pid>/fdinfo/*` (`drm-resident-*`) per process + `/proc/meminfo` system-wide delta
-- **Landlock:** Kernel ABI v7 (`lockdown,capability,landlock,yama,apparmor,ima,evm`)
+- **OS / Kernel:** Linux 6.17.0-41-generic (`x86_64`), driver `i915`
+- **GPU:** Intel Corporation Raptor Lake-P `[Iris Xe Graphics]` (`8086:a7a0`, 96 EUs), which shares 57.32 GiB with the host
+- **OpenCL driver:** `Intel(R) OpenCL Graphics` / NEO `25.31.034666`
+- **Memory probe:** `Shmem` in `/proc/meminfo`, where `i915` keeps buffers. Programs of the desktop move it by up to 16 MiB, so
+  "back" means within 32 MiB
+- A laptop in use. Other programs kept it busy at times. Where that matters, it is said
 
-### 1.1 `SIGKILL` Teardown, Memory Reclamation & Co-Tenant Isolation (256 MiB buffer)
+### 1.1 `SIGKILL` with a buffer of 256 MiB, beside a neighbour
 
-Neighbor baseline (continuous vector-add + verification): avg `2.4 ms`, max `4.1 ms`.
+The neighbour computes all the time, and checks each result. Alone, a round of it takes 4 ms at most. Lowest and highest of
+three runs, the last of them while the computer became busy:
 
-| Worker state at `SIGKILL` | Reaped? | `pidfd` exit | Memory reclaim | Neighbor ticks | Neighbor max stall | Neighbor error / died |
-| --- | --- | ---: | ---: | ---: | ---: | --- |
-| `idle` | Yes | `9.3 ms` | `25.9 ms` | 27 | `2.6 ms` | `0` / no |
-| `transfer` (active HtoD/DtoH) | Yes | `24.0 ms` | `37.5 ms` | 45 | `1.3 ms` | `0` / no |
-| `compile` (active `clBuildProgram`) | Yes | `10.3 ms` | `11.6 ms` | 35 | `2.2 ms` | `0` / no |
-| `long-kernel` (~3.5 s burn) | Yes | `3.6 ms` | `16.1 ms` | 30 | `67.2 ms` | `0` / no |
-| `hang` (infinite loop, killed at 500 ms) | Yes | `5.1 ms` | `17.4 ms` | 28 | `503.9 ms` | `0` / no |
-
-**Findings:**
-- Every state — including an infinite GPU loop — exited within **3.6–24 ms** and returned all 256 MiB of GPU memory
-  within **11.6–37.5 ms** (well inside the 5 s target).
-- Killing a hung worker caused **no GPU reset** and **zero errors** in the co-tenant neighbor. The neighbor stalled
-  only for the ~500 ms while the hung kernel was allowed to run before `SIGKILL`, then immediately resumed normal
-  `~2 ms` iterations.
-
-### 1.2 Invalid Memory Access (GPU Fault)
-
-- **Test:** Kernel writes to unmapped GPU virtual address `0x0000DEAD00000000` and `+8 GiB` past a 16 MiB buffer.
-- **Worker outcome:** `clFinish` returned `CL_SUCCESS` in `0.1 ms`; subsequent `clEnqueueReadBuffer` also returned
-  `CL_SUCCESS`. Intel Gen12+ PPGTT / `i915` absorbs out-of-bounds writes into scratch/invalid page handling without
-  crashing the process or faulting the engine.
-- **Neighbor outcome:** Completely unaffected (`23` ticks, max `2.1 ms`, `err=0`, `died=no`).
-
-### 1.3 Per-Context Cost (4 Concurrent Idle Workers, 0-byte User Allocation)
-
-| Worker # | Startup (`posix_spawn` → ready) | `VmRSS` | `PSS` | `drm-fdinfo` | System RAM delta |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | `32.4 ms` | `116.5 MiB` | `112.3 MiB` | `0.0 MiB` | `+47 MiB` |
-| 2 | `34.6 ms` | `116.5 MiB` | `75.5 MiB` | `0.0 MiB` | `+85 MiB` |
-| 3 | `41.5 ms` | `116.5 MiB` | `63.2 MiB` | `0.0 MiB` | `+125 MiB` |
-| 4 | `43.8 ms` | `116.5 MiB` | `57.1 MiB` | `0.0 MiB` | `+175 MiB` |
-
-**Findings:**
-- Context startup is **~32–44 ms** (fast enough for interactive `clone` opens).
-- Shared library pages (~75 MiB) are shared across workers; marginal private host RAM cost is **~40–45 MiB per idle
-  context** (so `max-contexts: 16` costs ~700 MiB host RAM on Intel NEO).
-
-### 1.4 Lazy Allocation vs Zero-Fill Materialization (64 × 256 MiB = 16 GiB)
-
-| Mode | Allocated | `drm-fdinfo` resident | System RAM delta | Notes |
+| State when killed | Process gone | Memory back | Neighbour's longest round | Neighbour harmed |
 | --- | ---: | ---: | ---: | --- |
-| `alloc-lazy` (`clCreateBuffer` only) | `16.00 GiB` (64/64) | `769.6 MiB` | `+15,217 MiB` | GPU pages remain mostly unmapped until touched |
-| `alloc-zero` (`clCreateBuffer` + `clEnqueueFillBuffer(0)` + `clFinish`) | `16.00 GiB` (64/64) | `9,747.4 MiB` | `+16,779 MiB` | Forces real GPU residency and zeroes prior contents |
+| `idle` | 6 to 11 ms | 8 to 11 ms | 1 to 2 ms | no |
+| `transfer` | 16 to 118 ms | 16 to 123 ms | 1 to 6 ms | no |
+| `compile` | 11 to 28 ms | 11 to 34 ms | 1 to 6 ms | no |
+| `long-kernel` (about 3.5 s) | 4 to 19 ms | 17 to 34 ms | 78 to 134 ms | no |
+| `hang` (never ends), killed after 500 ms | 5 to 14 ms | 16 to 27 ms | **502 to 515 ms** | no |
 
-*(On this 57.32 GiB unified-memory laptop, the spike caps at 64 chunks = 16 GiB to avoid triggering host OOM; discrete
-VRAM OOM boundary testing will be observed on AMD and NVIDIA hosts.)*
+- Each process was still at work when it was killed, and all of its memory came back. With 10 GiB it took 60 ms, and with
+  16 GiB on a busy computer 0.8 s.
+- **A kernel that hangs stops everybody on the GPU until it is killed.** The neighbour waited for the whole 500 ms. Its error
+  was none, and it went on at once. So `kernel-timeout-ms`, by default 10 s, is also how long one client can stop the others.
+- The kernel's log has nothing about a reset. But 500 ms are too short to tell: `i915` itself looks at the GPU every 2.5 s, and
+  gives a compute kernel 7.5 s to make room for another. **What it does to the neighbour then is open.**
 
-### 1.5 Direct vs Shrink-Sealed `memfd` + `SOCK_SEQPACKET` Bandwidth
+### 1.2 Invalid memory
 
-| Chunk size | HtoD Direct | HtoD `memfd`+IPC | DtoH Direct | DtoH `memfd`+IPC |
+A write and a read, at an address that belongs to nothing (`0x00005EAD00000000`) and at 8 GiB past a buffer of 16 MiB:
+
+- **All four go unnoticed.** `clFinish` and all that follows return `CL_SUCCESS`, the rest of the kernel runs, writes are lost,
+  and reads give 0. The kernel's log has nothing, and the neighbour notices nothing.
+- So on this GPU, clients do not learn of such a mistake in their kernels. The daemon can not tell them either.
+- Written as `buf[id + offset]`, with 8 GiB as the offset, the same access lands **in the buffer**: the compiler uses offsets
+  of 32 bits. The spike computes the address as a number to avoid that.
+
+### 1.3 Cost of a context
+
+Four at once, without buffers of the user:
+
+| | Ready after | RSS | PSS of the fourth | Private, from the second on | Memory of the GPU |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Idle | 28 to 38 ms | 118 MiB | 57 MiB | 38 MiB | less than can be measured |
+| After compiling and running one small kernel | 146 to 162 ms | 212 MiB | 87 MiB | 47 MiB | less than can be measured |
+
+- `max-contexts: 16` costs about **0.9 GiB** of the host: 47 MiB for each, and some 160 MiB that they share. Large programs take
+  more while they are compiled: 170 MiB (PSS) were seen for one.
+- The driver's files were in the page cache. The first start after booting was not measured.
+
+### 1.4 Buffers until memory runs out
+
+| 256 MiB each | Got | In | Memory in use afterwards |
+| --- | ---: | ---: | ---: |
+| Only `clCreateBuffer` | 10 GiB | 1.1 s | +10.0 GiB |
+| Also filled with zeros, and `clFinish` | 10 GiB | 1.4 s | +10.0 GiB |
+
+- **`clCreateBuffer` alone takes the memory here.** Nothing is put off until it is used. Buffers are to be cleared for another
+  reason: they may have what others left.
+- **Whether an error comes in time is open.** The GPU uses the memory of the host, so to try it could end other programs. On
+  such a GPU only `vram-mib` protects the host, and it must leave enough for it.
+- `drm-resident-*` in `fdinfo` can not be relied on here. With 16 GiB it showed 1 GiB at times, while all 16 were taken.
+
+### 1.5 Transfers
+
+Median of 7 runs on the quiet computer, with lowest and highest, in GiB/s. Through the `memfd` means: one more copy by the
+daemon, and a message to the worker and back for each chunk.
+
+| Chunk | To the GPU, direct | Through `memfd` | From the GPU, direct | Through `memfd` |
 | ---: | ---: | ---: | ---: | ---: |
-| `1 MiB` | `17.99 GiB/s` | `8.37 GiB/s` | `16.46 GiB/s` | `5.64 GiB/s` |
-| `4 MiB` | `6.07 GiB/s` | `3.97 GiB/s` | `7.22 GiB/s` | `2.80 GiB/s` |
-| `16 MiB` | `11.76 GiB/s` | `4.31 GiB/s` | `13.32 GiB/s` | `6.15 GiB/s` |
+| 1 MiB | 23.2 (20.6 to 23.8) | 10.3 (4.3 to 10.5) | 21.9 (19.0 to 22.8) | 7.3 (4.5 to 9.8) |
+| 4 MiB | 19.6 (19.4 to 19.6) | 3.7 (3.2 to 9.0) | 18.3 (14.2 to 18.8) | 6.4 (3.7 to 7.9) |
+| 16 MiB | 25.7 (20.5 to 27.3) | 4.7 (4.5 to 4.9) | 31.5 (25.9 to 31.6) | 5.9 (4.6 to 8.8) |
 
-**Findings:**
-- The extra copy through `memfd` + socketpair IPC sustains **2.8–8.4 GiB/s** (`22–67 Gbps`), which is **2.3×–6.7×
-  faster than 10 GbE** (`1.25 GB/s`) and **22×–67× faster than 1 GbE** (`0.125 GB/s`). The worker-process IPC copy is
-  not a network bottleneck.
+- It costs more than half of the speed. What is left is still 3 to 9 times what 10 GbE carries (1.16 GiB/s).
+- **While other programs kept the computer busy, all of this was up to ten times slower:** 2.0 to 2.8 GiB/s direct, and 1.0 to
+  1.4 through the `memfd`, which is just what 10 GbE needs. TLS comes on top of it. So the copy matters on a slow or busy
+  processor, and Phase 2 should measure it together with TLS.
+- A GPU in a PCIe slot is another case, and direct transfers are slower there.
 
-### 1.6 Landlock Confinement
+### 1.6 Landlock
 
-- **Result:** **PASS** on minimal allowlist (Landlock ABI v7).
-- **Secret file probe:** `open("/tmp/9p-gpu-spike-*-secret.key", O_RDONLY)` denied with `errno=13 (EACCES)`.
-- **Verified minimal allowlist for Intel OpenCL NEO:**
-  - Read-only (`EXECUTE | READ_FILE | READ_DIR`): `/usr`, `/lib`, `/lib64`, `/etc/OpenCL`, `/etc/ld.so.cache`,
-    `/etc/ld.so.conf`, `/etc/ld.so.conf.d`, `/dev/urandom`, `/sys/devices`, `/sys/class`, `/sys/bus`, `/sys/dev`,
-    `/proc`
-  - Read-write: `/dev/dri`, `/dev/null`, and a dedicated empty cache directory (`XDG_CACHE_HOME`, `NEO_CACHE_DIR`,
-    `TMPDIR`, `HOME`)
-- Inside this sandbox, `gpu-spike-worker` loaded the Intel ICD, opened `/dev/dri/renderD128`, allocated and zero-filled
-  buffers, compiled an OpenCL C kernel, dispatched it, and verified exact readback results.
+The worker confines itself before it loads the driver, with an empty cache directory and an environment of cache paths only. It
+then compiles and runs a kernel, and checks the result. Landlock has ABI v7 here.
 
----
-
-## 2. AMD GPU (ROCm / Mesa Rusticl) — *Pending Homelab Run*
-
-Run `make && ./gpu-spike-driver` on the AMD homelab host and paste the output here to confirm:
-- `SIGKILL` exit & `/sys/class/drm/card*/device/mem_info_vram_used` reclaim latency across all 5 states (especially
-  `hang` — check whether `amdgpu` resets the whole GPU and kills `neighbor`!).
-- Whether an invalid memory fault triggers a ROCm runtime abort (`SIGABRT`) or `CL_OUT_OF_RESOURCES`, and whether
-  `neighbor` survives.
-- Per-context `VmRSS`, `PSS`, idle VRAM cost, `alloc-zero` OOM boundary, `memfd` bandwidth, and minimal Landlock paths
-  (confirm `/dev/kfd` + `/dev/dri` + `/sys/class/kfd`).
+- **Three paths are enough** besides the cache: read and execute `/lib` (which is `/usr/lib`), read `/etc/OpenCL`, and use
+  `/dev/dri`. Each of these was needed, and it works each time without all others, `/sys` and `/proc` included. Whether the
+  driver is slower without them was not measured.
+- **Denied:** a secret file (`EACCES`), all of TCP (`EACCES`, from ABI v4), and abstract sockets and signals to the daemon
+  (`EPERM`, from ABI v6). The driver does not need them. Files alone are not enough: the worker runs as the daemon's user, so
+  it could send it signals.
+- The daemon should pass a **new** environment. To append to its own does nothing: the first value of a name counts.
 
 ---
 
-## 3. NVIDIA GPU (Proprietary / Open Kernel Modules) — *Pending Homelab Run*
+## 2. AMD GPU (ROCm / Mesa Rusticl) — *pending*
 
-Run `make && ./gpu-spike-driver` on the NVIDIA homelab host and paste the output here to confirm:
-- `SIGKILL` exit & `nvidia-smi` VRAM reclaim latency across all 5 states (especially `hang`).
-- Fault isolation (`bad_mem` kernel vs `neighbor` survival).
-- Per-context `VmRSS`, `PSS`, idle VRAM cost (NVIDIA contexts typically reserve ~100–300 MiB VRAM per process — verify
-  exact delta so `vram-mib` headroom guidance is accurate).
-- `alloc-zero` OOM boundary, `memfd` bandwidth, and minimal Landlock paths (`/dev/nvidia*`, `/dev/nvidiactl`,
-  `/dev/nvidia-uvm`, `/dev/nvidia-uvm-tools`, `/dev/nvidia-modeset`, `CUDA_CACHE_PATH`).
+What to look for, besides the table at the top:
+- `hang`, also with `--hang-ms 15000`: does `amdgpu` reset the whole GPU, and what happens to the neighbour?
+- Invalid memory: ROCm's runtime is reported to abort the process.
+- Memory that runs out: `amdgpu` can move buffers to the host. The test shows VRAM and the sum with that.
+- Landlock: `/dev/kfd` and `/sys/class/kfd`.
+
+## 3. NVIDIA GPU (proprietary / open kernel modules) — *pending*
+
+- `hang` as above. The kernel's log has lines with `Xid`.
+- VRAM of a context without buffers, so that the advice for `vram-mib` is right.
+- Memory that runs out: does `clCreateBuffer` already fail, or the first use?
+- Landlock: `/dev/nvidia*`, and `/proc/driver/nvidia`.
+
+The probes for both (sysfs and NVML) were only tested with stand-ins for these drivers. If one does not see a buffer, the
+spike says so.
