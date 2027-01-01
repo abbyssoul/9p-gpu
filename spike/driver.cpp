@@ -582,7 +582,7 @@ testKill(Options const& o, Probe const& probe) {
 	struct Scenario { std::string mode; int runMs; std::string items; };
 	std::vector<Scenario> scenarios;
 	if (o.test != "hang") { scenarios = {{"idle", 100, ""}, {"transfer", 300, ""}, {"compile", 250, ""}, {"long-kernel", 400, ""}}; }
-	if (!o.skipHang) { 
+	if (!o.skipHang) {
 		scenarios.push_back({"hang", o.hangMs, "1024"});
 		scenarios.push_back({"hang", o.hangMs, "1048576"});  // Enough to fill any GPU, so that nothing runs beside it
 	}

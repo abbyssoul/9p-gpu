@@ -8,7 +8,7 @@ This document has the measurements of the throwaway Phase 0 spike ([spike/](../s
 
 | Question | Intel, NEO | AMD, ROCm | AMD, Rusticl | NVIDIA |
 | --- | --- | --- | --- | --- |
-| Is a killed process gone, and its memory back, within 5 s? | **Yes**, in 8 to 123 ms | **Yes**, in 19 to 40 ms | **Yes**, but up to 1.7 s after a long kernel | — |
+| Is a killed process gone, and its memory back, within 5 s? | **Yes**, in 8 to 123 ms | **Yes**, in 19 to 46 ms | **Yes**, but up to 1.7 s after a long kernel | — |
 | Does that disturb others on the GPU? | No | No | **Yes: wrong results**, after a hang that fills the GPU | — |
 | How long does a hang stop the others? | Until it is killed | Until it is killed, if it fills the GPU | 2 s, if it fills the GPU | — |
 | Does the driver stop a hang by itself? | Not within 0.5 s. Open for longer | **No**, not in 15 s | **Yes**, after 2 s, and reports success | — |
@@ -17,7 +17,7 @@ This document has the measurements of the throwaway Phase 0 spike ([spike/](../s
 | Memory of the GPU for a context | Hardly any | **about 155 MiB** | 14 to 24 MiB | — |
 | Does an error come when the GPU's memory is full? | Open | **No**, the host's is used | **No**, the host's is used | — |
 | Is the copy through shared memory fast enough? | Yes, if the processor is not busy | Yes, 2.7 GiB/s and more | Yes, 1.5 GiB/s and more | — |
-| Does Landlock work? | Yes, three paths | Yes, four | Yes, three | — |
+| Does Landlock work? | Yes, three paths | Yes, five | Yes, three | — |
 
 **What follows for the design:**
 
@@ -152,8 +152,8 @@ then compiles and runs a kernel, and checks the result. Landlock has ABI v7 here
 - **Rusticl:** Mesa 26.2.4 with `RUSTICL_ENABLE=radeonsi`. It warns that Ubuntu's `libclc` lacks Mesa's patches
 - **Memory probe:** `mem_info_vram_used` and `mem_info_gtt_used` of the card. Back means within 8 MiB
 - **The card needs `amdgpu.runpm=0` in this computer.** Otherwise the kernel cuts its power when it is idle, and it does not
-  come back until the next boot: `retraining failed`, then `resume failed (-110)`. The bus also reported 27 errors that it
-  corrected during the tests
+  come back until the next boot: `retraining failed`, then `resume failed (-110)`. Each reset of a queue, which only happened with
+  Rusticl, also gives one error of the PCIe bus that is corrected
 
 ### 2.1 `SIGKILL` with a buffer of 256 MiB, beside a neighbour
 
@@ -162,7 +162,7 @@ Lowest and highest of at least three runs. Each process was gone after 7 to 28 m
 | State when killed | ROCm: memory back | Neighbour's longest round | Rusticl: memory back | Neighbour's longest round |
 | --- | ---: | ---: | ---: | ---: |
 | `idle` | 22 to 26 ms | 1 to 3 ms | 20 to 21 ms | 2 ms |
-| `transfer` | 29 to 40 ms | 10 to 15 ms | 30 to 39 ms | 33 to 39 ms |
+| `transfer` | 29 to 46 ms | 10 to 15 ms | 30 to 39 ms | 33 to 39 ms |
 | `compile` | 20 to 22 ms | 1 to 2 ms | 21 to 22 ms | 1 to 4 ms |
 | `long-kernel` | 24 to 36 ms | 385 to 387 ms | **1.6 to 1.7 s** | 749 to 824 ms |
 | `hang`, 1,024 work items | 21 to 30 ms | 1 to 3 ms | **1.5 to 1.6 s** | 1 to 2 ms |
@@ -180,7 +180,7 @@ Lowest and highest of at least three runs. Each process was gone after 7 to 28 m
 
 **With Rusticl, a hang that fills the GPU can spoil the work of others.** In 3 of 5 runs the neighbour's kernel, which only
 waited for its turn, was stopped as well. It too was told `CL_SUCCESS`, and its results were wrong. With ROCm that did not
-happen in 5 runs. Killing the process after 500 ms does not help: it happened in two of those 3 runs.
+happen in 7 runs. Killing the process after 500 ms does not help: it happened in two of those 3 runs.
 
 ### 2.3 Invalid memory
 
@@ -226,7 +226,7 @@ ABI v11. TCP, abstract sockets and signals were denied, and a secret file, with 
 
 - **Rusticl:** `/lib`, `/etc/OpenCL`, `/dev/dri`. It complains that it can not read `/sys`, and works.
 - **ROCm:** `/lib`, `/dev/dri`, `/dev/kfd`, and read `/sys/devices/virtual`, where the list of GPUs is. It was unpacked to a
-  directory of its own here, which had to be allowed too. Installed, it needs `/etc/OpenCL` instead.
+  directory of its own for the first runs. Installed from Ubuntu's package, it also needs `/etc/OpenCL`, so five paths.
 
 ---
 
