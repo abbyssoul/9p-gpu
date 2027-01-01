@@ -27,61 +27,99 @@
 
 #include <atomic>
 #include <memory>
+#include <utility>
 
 
 namespace gpud {
 
-/// Counts the contexts of a share. Any thread can use it.
+/**
+ * Counts what the contexts of a share have: themselves, and the bytes of their buffers. Any thread can use it. What is
+ * over the limit is refused before a worker is asked.
+ */
 class ShareQuota final {
 public:
-	/// The right to have one context. It is given back when this is destroyed.
-	class Place final {
+	/// What one context has: the right to exist, and bytes. All is given back when this is destroyed.
+	class Charge final {
 	public:
-		~Place() { giveBack(); }
+		~Charge() { giveBack(); }
 
-		Place(Place&&) noexcept = default;
-		Place& operator= (Place&& other) noexcept {
-			if (this != &other) {
-				giveBack();
-				_quota = Solace::mv(other._quota);
+		Charge(Charge&& other) noexcept
+			: _quota{Solace::mv(other._quota)}
+			, _bytes{std::exchange(other._bytes, 0)} {}
+
+		Charge& operator= (Charge&&) = delete;
+
+		/// @return False if there are not as many left, or all was given back.
+		bool takeBytes(Solace::uint64 count) noexcept {
+			if (!_quota || !_quota->takeBytes(count)) {
+				return false;
 			}
-			return *this;
+			_bytes += count;
+			return true;
+		}
+
+		/// Give some back, if that was not done with all.
+		void giveBackBytes(Solace::uint64 count) noexcept {
+			if (_quota) {
+				_bytes -= count;
+				_quota->_bytes.fetch_sub(count, std::memory_order_relaxed);
+			}
 		}
 
 		void giveBack() noexcept {
 			if (auto const quota = Solace::mv(_quota)) {
+				quota->_bytes.fetch_sub(std::exchange(_bytes, 0), std::memory_order_relaxed);
 				quota->_contexts.fetch_sub(1, std::memory_order_relaxed);
 			}
 		}
 
+		Solace::uint64 bytes() const noexcept { return _bytes; }
+
 	private:
 		friend class ShareQuota;
-		explicit Place(std::shared_ptr<ShareQuota> quota) noexcept
+		explicit Charge(std::shared_ptr<ShareQuota> quota) noexcept
 			: _quota{Solace::mv(quota)} {}
 
 		std::shared_ptr<ShareQuota> _quota;
+		Solace::uint64				_bytes{0};
 	};
 
-	explicit ShareQuota(Solace::uint32 maxContexts) noexcept
-		: _maxContexts{maxContexts} {}
+	ShareQuota(Solace::uint32 maxContexts, Solace::uint64 maxBytes) noexcept
+		: _maxContexts{maxContexts}
+		, _maxBytes{maxBytes} {}
 
+	/// Take the place of a context.
 	/// @return None if there are as many contexts as there may be, those that are ending included.
-	static Solace::Optional<Place> takePlace(std::shared_ptr<ShareQuota> const& quota) noexcept {
-		auto count = quota->_contexts.load(std::memory_order_relaxed);
-		do {
-			if (count >= quota->_maxContexts) {
-				return Solace::none;
-			}
-		} while (!quota->_contexts.compare_exchange_weak(count, count + 1, std::memory_order_relaxed));
+	static Solace::Optional<Charge> takePlace(std::shared_ptr<ShareQuota> const& quota) noexcept {
+		if (!take<Solace::uint32>(quota->_contexts, 1, quota->_maxContexts)) {
+			return Solace::none;
+		}
 
-		return Solace::Optional<Place>{Place{quota}};
+		return Solace::Optional<Charge>{Charge{quota}};
 	}
 
 	Solace::uint32 contexts() const noexcept { return _contexts.load(std::memory_order_relaxed); }
+	Solace::uint64 bytes() const noexcept { return _bytes.load(std::memory_order_relaxed); }
 
 private:
+	bool takeBytes(Solace::uint64 count) noexcept { return take(_bytes, count, _maxBytes); }
+
+	template <typename T>
+	static bool take(std::atomic<T>& used, T count, T limit) noexcept {
+		auto before = used.load(std::memory_order_relaxed);
+		do {
+			if (count > limit - before) {  // It is never above the limit, and a sum could overflow
+				return false;
+			}
+		} while (!used.compare_exchange_weak(before, before + count, std::memory_order_relaxed));
+
+		return true;
+	}
+
 	Solace::uint32 const		_maxContexts;
+	Solace::uint64 const		_maxBytes;
 	std::atomic<Solace::uint32> _contexts{0};
+	std::atomic<Solace::uint64> _bytes{0};
 };
 
 }  // End of namespace gpud

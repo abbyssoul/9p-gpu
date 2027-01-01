@@ -27,7 +27,10 @@ add_executable(lying-worker EXCLUDE_FROM_ALL lyingWorker.cpp)
 target_include_directories(lying-worker PRIVATE ${PROJECT_SOURCE_DIR}/src)
 target_compile_features(lying-worker PRIVATE cxx_std_23)
 
-add_executable(test_workers EXCLUDE_FROM_ALL main_gtest.cpp ci/teamcity_messages.cpp ci/teamcity_gtest.cpp test_workers.cpp)
+add_executable(test_workers EXCLUDE_FROM_ALL main_gtest.cpp ci/teamcity_messages.cpp ci/teamcity_gtest.cpp
+    test_workers.cpp
+    test_workerRequests.cpp
+    )
 target_link_libraries(test_workers ${PROJECT_NAME}_workers GTest::gtest)
 target_compile_definitions(test_workers PRIVATE LYING_WORKER="$<TARGET_FILE:lying-worker>")
 add_dependencies(test_workers 9p-gpu-worker lying-worker)

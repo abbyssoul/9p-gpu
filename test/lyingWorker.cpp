@@ -20,6 +20,7 @@
 #include "workerProtocol.hpp"
 
 #include <array>
+#include <cerrno>
 #include <cstdlib>
 #include <string_view>
 
@@ -49,6 +50,49 @@ void
 stay() noexcept {
 	auto message = Message{};
 	while (::recv(SocketDescriptor, &message, sizeof(message), 0) > 0) {}
+}
+
+/// Answer requests, each with the fault.
+int
+answerWith(std::string_view fault) noexcept {
+	auto request = Message{};
+	auto first	 = std::uint64_t{0};
+	while (::recv(SocketDescriptor, &request, sizeof(request), 0) > 0) {
+		auto answer	   = Message{};
+		answer.kind	   = MessageKind::Done;
+		answer.request = request.request;
+		first		   = first ? first : request.request;
+		if (fault == "never") {
+			continue;
+		} else if (fault == "exits") {
+			return 7;
+		} else if (fault == "twice") {
+			send(answer);
+		} else if (fault == "other-number") {
+			answer.request += 1;
+		} else if (fault == "huge-number") {
+			answer.request = ~std::uint64_t{0};
+		} else if (fault == "first-number") {
+			answer.request = first;
+		} else if (fault == "odd-status") {
+			answer.status = EPERM;
+		} else if (fault == "negative-status") {
+			answer.status = -EIO;
+		} else if (fault == "value") {
+			answer.values[0] = 1;
+		} else if (fault == "refuses") {
+			answer.status = ENOMEM;
+		} else if (fault == "refuses-free") {
+			answer.status = request.kind == MessageKind::Free ? ENOENT : 0;
+		} else if (fault == "then-exits") {
+			send(answer);
+			return 7;
+		} else {
+			return 9;
+		}
+		send(answer);
+	}
+	return 0;
 }
 
 /// Whether this process has got what it should, and nothing else.
@@ -85,6 +129,7 @@ main(int argc, char const* argv[]) {
 	} else if (fault == "exits") {
 		return 7;
 	} else if (fault == "crashes") {
+		::prctl(PR_SET_DUMPABLE, 0);  // As the real one. To write a core dump can take longer than the test waits
 		std::abort();
 	} else if (fault == "closes-socket") {
 		::close(SocketDescriptor);
@@ -138,6 +183,14 @@ main(int argc, char const* argv[]) {
 		send(&two, sizeof(ready) + 1);
 	} else if (fault == "empty") {
 		send(&ready, 0);
+	} else if (fault == "unasked") {
+		send(ready);
+		ready	   = Message{};
+		ready.kind = MessageKind::Done;
+		send(ready);
+	} else if (fault.starts_with("answers-")) {
+		send(ready);
+		return answerWith(fault.substr(8));
 	} else if (fault == "ready-twice") {
 		send(ready);
 		send(ready);

@@ -42,6 +42,12 @@ constexpr int DescriptorsEnd	= 6;
 
 enum class MessageKind : std::uint16_t {
 	Ready = 1,  //!< From the worker, once and first. Values: bytes of the device's memory, bytes of the largest buffer
+	Done  = 2,  //!< From the worker, once for each request, with its status
+
+	Allocate = 16,  //!< Buffer, bytes, BufferAccess. It contains zeros
+	Free	 = 17,  //!< Buffer
+	Write	 = 18,  //!< Buffer, offset in it, bytes, offset in the shared memory
+	Read	 = 19,  //!< The same. The data is in the shared memory when it is done
 };
 
 struct Message {
@@ -62,6 +68,16 @@ static_assert(sizeof(Message) == 64 && std::is_trivially_copyable_v<Message>);
 /// Most messages that can be under way in one direction. A socket of Linux has room for more, so sending never waits.
 constexpr int MaxRequests = 128;
 constexpr int MaxCommands = 64;
+
+/// The shared memory is divided into places of this size. A request uses one at most, and from its beginning.
+constexpr std::uint64_t PlaceSize = 1024 * 1024;
+
+/// What kernels may do with a buffer. The client can always read and write it.
+enum class BufferAccess : std::uint64_t {
+	ReadWrite = 0,
+	ReadOnly  = 1,
+	WriteOnly = 2,
+};
 
 }  // End of namespace gpud::worker
 #endif  // GPUD_WORKERPROTOCOL_HPP

@@ -23,13 +23,21 @@
 
 #include "descriptor.hpp"
 #include "shareQuota.hpp"
+#include "sharedMemory.hpp"
 #include "workerProcess.hpp"
+#include "workerProtocol.hpp"
 
+#include <solace/memoryView.hpp>
+#include <solace/mutableMemoryView.hpp>
+#include <solace/optional.hpp>
 #include <solace/types.hpp>
 
+#include <array>
 #include <chrono>
+#include <condition_variable>
 #include <mutex>
 #include <semaphore>
+#include <vector>
 
 
 namespace gpud {
@@ -59,6 +67,11 @@ auto nameOf(EndReason reason) noexcept -> Solace::StringLiteral;
 auto errorFor(EndReason reason) noexcept -> Solace::Error;
 
 
+/// Number of a buffer in its context, from 1. It is not used again.
+using BufferId	   = Solace::uint64;
+using BufferAccess = worker::BufferAccess;
+
+
 /// Sizes of a device, as the worker tells them.
 struct DeviceMemory {
 	Solace::uint64 total{0};
@@ -82,11 +95,14 @@ public:
 		Solace::uint32 id{0};  //!< For the log
 		char const*	   backend{nullptr};  //!< It has to stay valid until the context was started
 		Solace::uint16 device{0};
-		Solace::uint64 sharedBytes{0};  //!< Size of the shared memory
+		Solace::uint32 maxBuffers{256};
+		Solace::uint64 sharedBytes{worker::PlaceSize};  //!< Size of the shared memory: a multiple of worker::PlaceSize
 	};
 
-	GpuContext(PassKey, class Supervisor& supervisor, Settings const& settings, ShareQuota::Place&& place,
-			   Descriptor&& socket, Descriptor&& workerSocket, Descriptor&& memory) noexcept;
+	GpuContext(PassKey, class Supervisor& supervisor, Settings const& settings, ShareQuota::Charge&& charge,
+			   Descriptor&& socket, Descriptor&& workerSocket, SharedMemory&& memory);
+
+	~GpuContext();
 
 	GpuContext(GpuContext const&)			  = delete;
 	GpuContext& operator= (GpuContext const&) = delete;
@@ -96,6 +112,30 @@ public:
 	 * call it at any time, and again.
 	 */
 	void end(EndReason reason) noexcept;
+
+	/**
+	 * Functions that ask the worker. They wait for it, and so are not for the thread of the server. If the context ends
+	 * meanwhile, they return soon, with errorFor its reason.
+	 */
+	///@{
+
+	/// Make a buffer that contains zeros. Its bytes are charged before the worker is asked.
+	auto allocate(Solace::uint64 bytes, BufferAccess access = BufferAccess::ReadWrite) -> Result<BufferId>;
+
+	/// Nobody can find the buffer from now on. Its bytes are given back once the worker has freed it.
+	auto free(BufferId buffer) -> Result<void>;
+
+	/// Write all of the data, or fail. If it fails, a part can have been written.
+	auto write(BufferId buffer, Solace::uint64 offset, Solace::MemoryView data) -> Result<Solace::uint64>;
+
+	/// @return Number of bytes read: less than wanted only at the end of the buffer, and 0 past it.
+	auto read(BufferId buffer, Solace::uint64 offset, Solace::MutableMemoryView dest) -> Result<Solace::uint64>;
+	///@}
+
+	/// @return Size of a buffer, or none if there is no such one.
+	auto bufferSize(BufferId buffer) const noexcept -> Solace::Optional<Solace::uint64>;
+
+	Solace::uint64 chargedBytes() const noexcept;
 
 	ContextState   state() const noexcept;
 	EndReason	   reason() const noexcept;  //!< None, as long as it was not ended
@@ -115,12 +155,56 @@ private:
 		Reaped,
 	};
 
-	class Supervisor& _supervisor;
-	Settings const	  _settings;
-	Descriptor const  _socket;
-	Descriptor		  _workerSocket;  //!< End of the worker. Only the thread that starts it uses this
-	Descriptor const  _memory;
-	Clock::time_point _madeAt{Clock::now()};
+	struct Buffer {
+		BufferId	   id{0};
+		Solace::uint64 bytes{0};
+	};
+
+	/// A request to the worker. The thread that has taken it waits until the supervisor has answered or abandoned it.
+	struct Request {
+		enum class State : Solace::byte {
+			Free,
+			Taken,  //!< Not sent yet
+			Waiting,
+			Done,
+			Abandoned,  //!< The context has ended
+		};
+
+		State				  state{State::Free};
+		Solace::int32		  status{0};
+		Solace::uint64		  number{0};
+		Clock::time_point	  sentAt{};
+		std::binary_semaphore isOver{0};
+	};
+
+	static constexpr size_t MaxRequests = worker::MaxRequests;
+	static constexpr size_t NoPlace		= ~size_t{0};
+
+	class Exchange;
+
+	// For the supervisor
+	bool answer(Solace::uint64 number, Solace::int32 status) noexcept;
+	void abandonRequests() noexcept;
+
+	/// How many requests wait, and since when the first of them does.
+	struct Waiting {
+		size_t			  count{0};
+		Clock::time_point since{Clock::time_point::max()};
+	};
+	Waiting waiting() const noexcept;
+
+	auto find(BufferId buffer) const noexcept -> std::vector<Buffer>::const_iterator;
+
+	/// Errors that an operation has before it asks the worker. With the mutex.
+	auto checkActive() const noexcept -> Result<void>;
+	auto usableSize(BufferId buffer, Solace::StringLiteral tag) const noexcept -> Result<Solace::uint64>;
+
+	class Supervisor&  _supervisor;
+	Settings const	   _settings;
+	Descriptor const   _socket;
+	Descriptor		   _workerSocket;  //!< End of the worker. Only the thread that starts it uses this
+	SharedMemory const _memory;
+	Clock::time_point  _madeAt{Clock::now()};
 
 	/// Nobody waits, or makes a system call, while holding it.
 	mutable std::mutex _mutex{};
@@ -129,6 +213,17 @@ private:
 	Process			   _processState{Process::None};
 	WorkerProcess	   _process{};  //!< It does not change any more once it exists
 	DeviceMemory	   _deviceMemory{};
+	ShareQuota::Charge _charge;
+
+	std::vector<Buffer> _buffers{};  //!< By number. It has room for all from the start
+	Solace::uint32		_bufferCount{0};  //!< Also those that are being made or freed
+	BufferId			_lastBuffer{0};
+
+	std::array<Request, MaxRequests> _requests{};
+	Solace::uint64					 _requestCount{0};  //!< So far, for their numbers
+	std::vector<size_t>				 _freeRequests{};
+	std::vector<size_t>				 _freePlaces{};
+	std::condition_variable			 _hasRoom{};  //!< For another request, or the context has ended
 
 	std::binary_semaphore _isStarted{0};  //!< The supervisor releases it once: it is active, or has ended
 
@@ -140,8 +235,7 @@ private:
 		bool			  hasExited{false};  //!< Its process, which was not reaped yet
 		bool			  isStuck{false};  //!< It did not end in time, and that was said
 		Clock::time_point finishedAt{};
-		ShareQuota::Place place;
-	} _supervised;
+	} _supervised{};
 
 	// With the mutex of the supervisor
 	GpuContext* _nextToLookAt{nullptr};

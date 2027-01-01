@@ -17,21 +17,15 @@
  * 9p-gpud unit tests: start and end of workers, with real processes
  *	@file		test/test_workers.cpp
  ******************************************************************************/
-#include "supervisor.hpp"
+#include "workersFixture.hpp"
 
 #include "signals.hpp"
-
-#include <gtest/gtest.h>
-
-#include <solace/output_utils.hpp>
-#include <solace/posixErrorDomain.hpp>
 
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
-#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -39,129 +33,15 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/prctl.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 using namespace Solace;
 using namespace gpud;
+using namespace gpud::test;
 using namespace std::chrono_literals;
-
-
-namespace {
-
-using Clock = std::chrono::steady_clock;
-
-struct RecordedLog final : public apsio::LogSink {
-	void write(apsio::LogLevel, StringView text) noexcept override {
-		auto const lock = std::lock_guard{mutex};
-		lines.append(text.data(), text.size()).push_back('\n');
-	}
-
-	bool has(std::string_view text) {
-		auto const lock = std::lock_guard{mutex};
-		return lines.find(text) != std::string::npos;
-	}
-
-	std::mutex	mutex;
-	std::string lines;
-};
-
-/// Can claim that processes do not end, and start them slowly or not at all.
-struct TestProcesses final : public WorkerProcesses {
-	gpud::Result<WorkerProcess> start(StartRequest const& request) override {
-		isStarting = true;
-		std::this_thread::sleep_for(delayBefore.load());
-		if (failsToStart) {
-			return makeError(GenericError::AGAIN, "test");
-		}
-		auto made = WorkerProcesses::start(request);
-		std::this_thread::sleep_for(delayAfter.load());
-		return made;
-	}
-
-	Optional<WorkerExit> reap(WorkerProcess const& process) noexcept override {
-		return areStuck ? none : WorkerProcesses::reap(process);
-	}
-
-	std::atomic<bool>					   isStarting{false};
-	std::atomic<bool>					   failsToStart{false};
-	std::atomic<bool>					   areStuck{false};
-	std::atomic<std::chrono::milliseconds> delayBefore{0ms};
-	std::atomic<std::chrono::milliseconds> delayAfter{0ms};
-};
-
-template <typename Condition>
-bool
-becomesTrue(Condition&& condition, std::chrono::milliseconds limit = 2s) {
-	auto const end = Clock::now() + limit;
-	while (!condition()) {
-		if (Clock::now() > end) {
-			return false;
-		}
-		std::this_thread::sleep_for(1ms);
-	}
-	return true;
-}
-
-int
-countDescriptors() {
-	auto const all = std::filesystem::directory_iterator{"/proc/self/fd"};
-	return static_cast<int>(std::distance(begin(all), end(all)));
-}
-
-
-class TestWorkers : public ::testing::Test {
-protected:
-	using Context = std::shared_ptr<GpuContext>;
-
-	void TearDown() override {
-		supervisor.reset();
-		EXPECT_EQ(0U, quota->contexts());
-		EXPECT_EQ(-1, ::waitpid(-1, nullptr, WNOHANG)) << "A process was left";
-	}
-
-	void begin(std::string const& program, Supervisor::Limits limits = {}) {
-		auto file = openWorkerProgram(program);
-		ASSERT_TRUE(file) << program;
-		auto made = Supervisor::make(file.moveResult(), limits, processes, &log);
-		ASSERT_TRUE(made);
-		supervisor = made.moveResult();
-	}
-
-	void beginHonest(Supervisor::Limits limits = {}) {
-		auto const path = findWorkerProgram();
-		ASSERT_TRUE(path);
-		begin(*path, limits);
-	}
-
-	Context make(char const* backend = "mock") {
-		auto place = ShareQuota::takePlace(quota);
-		if (!place) {
-			return {};
-		}
-		auto made = supervisor->makeContext({.id = ++lastId, .backend = backend, .device = 0, .sharedBytes = 1 << 20},
-											place.move());
-		return made ? made.moveResult() : Context{};
-	}
-
-	Context start(char const* backend = "mock") {
-		auto context = make(backend);
-		return context && supervisor->start(*context) ? context : Context{};
-	}
-
-	bool isGone(Context const& context, std::chrono::milliseconds limit = 2s) {
-		return becomesTrue([&]() { return context->state() == ContextState::Gone; }, limit);
-	}
-
-	RecordedLog					log;
-	TestProcesses				processes;
-	std::shared_ptr<ShareQuota> quota = std::make_shared<ShareQuota>(64);
-	std::atomic<uint32>			lastId{0};
-	std::unique_ptr<Supervisor> supervisor;
-};
-
-}  // anonymous namespace
 
 
 TEST_F(TestWorkers, startsAndEnds) {
@@ -196,6 +76,18 @@ TEST_F(TestWorkers, givesTheWorkerOnlyWhatItNeeds) {
 	begin(LYING_WORKER);
 
 	EXPECT_TRUE(start("is-clean")) << log.lines;
+}
+
+
+TEST_F(TestWorkers, leavesNoCoreDump) {
+	beginHonest();
+	auto const context = start();
+	ASSERT_TRUE(context);
+
+	// Linux gives these files to root if a process must not be dumped
+	struct stat status{};
+	ASSERT_EQ(0, ::stat(("/proc/" + std::to_string(context->processId()) + "/status").c_str(), &status));
+	EXPECT_EQ(0U, status.st_uid);
 }
 
 
@@ -264,15 +156,15 @@ TEST_F(TestWorkers, failsToStart) {
 
 TEST_F(TestWorkers, noticesWhenAnActiveWorkerEnds) {
 	begin(LYING_WORKER);
-	for (auto const* const fault : {"ready-twice", "ready-and-exits", "leaves-child"}) {
+	for (auto const* const fault : {"ready-twice", "unasked", "ready-and-exits", "leaves-child"}) {
 		SCOPED_TRACE(fault);
 		auto const context = make(fault);
 		ASSERT_TRUE(context);
 		supervisor->start(*context);  // The end can come before this has returned
 		EXPECT_TRUE(isGone(context, 800ms));
 		EXPECT_LT(0U, context->deviceMemory().total) << "What it said before counts";
-		EXPECT_EQ(std::string_view{fault} == "ready-twice" ? EndReason::Protocol : EndReason::WorkerExit,
-				  context->reason());
+		auto const isLie = std::string_view{fault} == "ready-twice" || std::string_view{fault} == "unasked";
+		EXPECT_EQ(isLie ? EndReason::Protocol : EndReason::WorkerExit, context->reason());
 	}
 }
 
@@ -354,7 +246,7 @@ TEST_F(TestWorkers, endsWhileTheProcessIsBeingMade) {
 
 
 TEST_F(TestWorkers, countsPlaces) {
-	quota = std::make_shared<ShareQuota>(2);
+	quota = std::make_shared<ShareQuota>(2, MaxBytes);
 	beginHonest();
 	auto const first  = start();
 	auto const second = start();
@@ -458,7 +350,7 @@ TEST_F(TestWorkers, doesNotWaitForEverForAStuckProcess) {
 	::waitpid(context->processId(), nullptr, 0);
 
 	// The quota has nobody left to give it back: the daemon ends then
-	quota = std::make_shared<ShareQuota>(1);
+	quota = std::make_shared<ShareQuota>(1, MaxBytes);
 }
 
 

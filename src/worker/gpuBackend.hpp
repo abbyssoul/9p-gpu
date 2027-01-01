@@ -21,6 +21,13 @@
 #ifndef GPUD_WORKER_GPUBACKEND_HPP
 #define GPUD_WORKER_GPUBACKEND_HPP
 
+#include "../workerProtocol.hpp"
+
+#include <solace/error.hpp>
+#include <solace/memoryView.hpp>
+#include <solace/mutableMemoryView.hpp>
+#include <solace/result.hpp>
+
 #include <cstdint>
 
 
@@ -37,7 +44,18 @@ class GpuBackend {
 public:
 	virtual ~GpuBackend() = default;
 
+	using BufferId = std::uint64_t;
+	using Result   = Solace::Result<void, Solace::Error>;
+
 	virtual DeviceInfo info() = 0;
+
+	// Errors of these are errno values. The daemon only accepts EIO, ENOENT, ENOMEM and EINVAL.
+
+	/// Allocate and clear. The memory must be there when this returns, and not only when it is used first.
+	virtual Result allocate(BufferId buffer, std::uint64_t bytes, BufferAccess access)		   = 0;
+	virtual Result free(BufferId buffer)													   = 0;
+	virtual Result write(BufferId buffer, std::uint64_t offset, Solace::MemoryView data)	   = 0;
+	virtual Result read(BufferId buffer, std::uint64_t offset, Solace::MutableMemoryView dest) = 0;
 };
 
 }  // End of namespace gpud::worker

@@ -1,6 +1,7 @@
 # Worker processes and who looks after them. Apart from the rest, so that ThreadSanitizer can have it alone
 add_library(${PROJECT_NAME}_workers STATIC
         gpuContext.cpp
+        sharedMemory.cpp
         signals.cpp
         supervisor.cpp
         workerProcess.cpp
@@ -10,9 +11,9 @@ target_include_directories(${PROJECT_NAME}_workers PUBLIC ${CMAKE_CURRENT_SOURCE
 target_link_libraries(${PROJECT_NAME}_workers PUBLIC libapsio::libapsio)
 
 # The daemon finds it relative to its own program, so both have to stay where they are, see findWorkerProgram
-add_executable(9p-gpu-worker worker/main.cpp worker/mockBackend.cpp)
+add_executable(9p-gpu-worker worker/main.cpp worker/mockBackend.cpp sharedMemory.cpp)
 target_compile_features(9p-gpu-worker PRIVATE cxx_std_23)
-target_link_libraries(9p-gpu-worker PRIVATE Threads::Threads -Wl,-z,relro,-z,now)
+target_link_libraries(9p-gpu-worker PRIVATE libsolace::libsolace Threads::Threads -Wl,-z,relro,-z,now)
 set_target_properties(9p-gpu-worker PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/libexec/9p-gpu")
 install(TARGETS 9p-gpu-worker RUNTIME DESTINATION libexec/9p-gpu COMPONENT daemon)
 

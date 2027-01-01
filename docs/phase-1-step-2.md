@@ -1,6 +1,6 @@
 # Step 2 of Phase 1: Worker, Protocol, and Supervisor
 
-**Status:** accepted, January 2027, with all [decisions](#decisions). **Part 1 of 5 is built.** It has the details for [step 2 of the plan](phase-1-plan.md#2-worker-protocol-and-supervisor).
+**Status:** accepted, January 2027, with all [decisions](#decisions). **Parts 1 and 2 of 5 are built.** It has the details for [step 2 of the plan](phase-1-plan.md#2-worker-protocol-and-supervisor).
 
 ## In short
 
@@ -111,7 +111,7 @@ Offset  Size  Field
 
 | To the worker | Values | Answer |
 | --- | --- | --- |
-| `Allocate` | Buffer, bytes, flags | `Done` |
+| `Allocate` | Buffer, bytes, what kernels may do with it | `Done`, when it is there and contains zeros |
 | `Free` | Buffer | `Done` |
 | `Write` | Buffer, offset, bytes, place in the shared memory | `Done`, when the data is in the buffer |
 | `Read` | The same | `Done`, when the data is in the shared memory |
@@ -145,10 +145,29 @@ A worker can send only as many good messages as were asked for, and the first ba
 
 - One `memfd` for each context, of the size `staging-mib`, sealed against shrinking and growing. Its pages exist only once they were used.
 - It is divided into **places of 1 MiB**, the largest message that libapsio accepts by default. A request for more takes one after the
-  other. A thread waits if none is free, and the end of the context wakes it.
+  other. A thread waits if none is free, and the end of the context wakes it. That wait has no limit of its own: whoever has
+  the place has one.
 - A place belongs to its request until that is done. The worker copies the description of a command before its `Done`, so a command
   that waits takes no place.
 - What was read goes straight from there to the answer: its content is for the client, and the daemon does not look at it.
+
+## Buffers and quota
+
+- The bytes of a buffer are charged before the worker is asked, and given back when it has answered: after `Free`, or if it could
+  not allocate. If the context ends, all of them are given back at once, when its process was reaped.
+- **A `Free` that fails ends the context,** with `Protocol`. Nobody would know what the worker still has.
+- A buffer that is being freed can not be found any more, but it counts until that is done. Numbers are not used again.
+- A transfer that fails can have been done in part, as it is several requests if it is larger than a place.
+
+| | Error |
+| --- | --- |
+| 0 bytes, or more than the largest buffer of the device | `EINVAL` |
+| More buffers than a context may have | `ENOSPC` |
+| More bytes than the share has left, or than the device has | `ENOMEM` |
+| No such buffer | `ENOENT` |
+| A write that begins at the end of the buffer or behind it, or goes past it | `EINVAL`, `EFBIG` |
+| A read there | The bytes up to the end, or none |
+| The context was not started yet | `EAGAIN` |
 
 ## Start
 
@@ -157,7 +176,8 @@ On one of the `gpu-threads`:
 1. Charge a place to the quota. Make the socket pair, the `memfd`, and the context, and tell the supervisor.
 2. `posix_spawn` with these descriptors only: 0 to 2 are `/dev/null`, 3 is the socket, 4 the `memfd`, and 5 the program. All
    above are closed. The signal mask and the environment are empty. It has a session of its own, so that Ctrl-C in the daemon's
-   terminal does not end it.
+   terminal does not end it. It lets Linux write no core dump: that would contain data of clients, and the daemon only notices a crash
+   when one was written. Phase 3 has to see whether the GPU drivers accept this.
 3. `pidfd_open`. This is safe, as nobody else reaps the process. Note it, and look whether the context was ended meanwhile.
 4. Wait for the supervisor to say `Active`, or why not.
 
@@ -165,6 +185,9 @@ On one of the `gpu-threads`:
 `Server::stop`.
 
 **When the supervisor is destroyed,** it ends all contexts, waits for at most 5 s, and logs the processes that are still there.
+
+**When the daemon is killed,** the sockets close, and each worker ends itself. Only one that was stopped with `SIGSTOP` stays until it
+goes on: systemd ends it with the service.
 
 ## Time limits
 
@@ -187,6 +210,7 @@ If a process ends, the supervisor first reads what is left in its socket. So wha
 | `src/workerProtocol.hpp` | The message, its kinds, and the limits. It includes nothing of the daemon |
 | `src/descriptor.hpp` | A file descriptor that is closed by its owner |
 | `src/workerProcess.{hpp,cpp}` | System calls: start, kill, reap. An interface, so that a test can have a process that does not end |
+| `src/sharedMemory.{hpp,cpp}` | The `memfd`, for the daemon and the worker |
 | `src/gpuContext.{hpp,cpp}` | State, requests, commands, places, `end` |
 | `src/supervisor.{hpp,cpp}` | The thread, its lists, limits |
 | `src/shareQuota.hpp` | Places and bytes of a share, and what a context has charged |
@@ -201,11 +225,11 @@ Each is a commit with its tests:
 
 1. **Start and end, done:** protocol, process, supervisor, `Ready`, kill and reap. Tests: each way to fail to start, `end` at any moment of a
    start, the daemon's process is killed, a process that does not end, and no allocation in `end`.
-2. **Requests:** places, `Allocate`, `Free`, `Write`, `Read`, and the quota. Tests: parallel transfers, more threads than requests and
-   places, and the end of a context during each.
+2. **Requests, done:** places, `Allocate`, `Free`, `Write`, `Read`, and the quota. Tests: parallel transfers, more threads than requests
+   and places, the end of a context during each, and no allocation in transfers.
 3. **Commands:** `Run`, `Finished`, limits, and the kernels of the mock. Tests: a hang that is killed in time, one that the client
    ends before, a crash with commands waiting, and transfers during both.
-4. **The lying worker:** each rule in [what the daemon checks](#what-the-daemon-checks) has a case. Another context goes on
+4. **The lying worker:** those for starts and requests are done. Each rule in [what the daemon checks](#what-the-daemon-checks) has a case. Another context goes on
    meanwhile, and its data stays right.
 5. **Together:** 30 s with many threads that start, use and end contexts at random, then no process, descriptor, or charge is left.
 
@@ -228,5 +252,16 @@ Tried with a throwaway program, January 2027, Linux 6.17 and glibc 2.42, on a la
 | The same through the supervisor | 8 to 11 µs: **no difference that can be seen** |
 | For comparison: to copy 1 MiB once | 40 µs |
 | Start and end of an empty worker | 1.5 ms |
+
+The real code with `MockBackend`, on the same laptop, one run:
+
+| Threads | 1 byte | 64 KiB | 4 MiB, write and read |
+| --- | --- | --- | --- |
+| 1 | 13 to 15 µs | 3.0 to 3.7 GB/s | 10 GB/s |
+| 2 | 12 µs | 7 GB/s | 17 and 10 GB/s |
+| 4 | 23 µs | 7 GB/s | 8 GB/s |
+
+Data is copied twice, and the worker does one request after the other. So more threads gain little: two can overlap, while one copies
+and the other waits.
 
 So on an idle computer, it costs nothing to have the supervisor as the only reader. Step 4 of the plan measures it with many clients.

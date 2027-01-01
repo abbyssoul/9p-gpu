@@ -19,6 +19,12 @@
 
 #include <solace/posixErrorDomain.hpp>
 
+#include <algorithm>
+#include <cstring>
+#include <utility>
+
+#include <sys/socket.h>
+
 using namespace Solace;
 using namespace gpud;
 
@@ -45,14 +51,135 @@ gpud::errorFor(EndReason reason) noexcept {
 }
 
 
-GpuContext::GpuContext(PassKey, Supervisor& supervisor, Settings const& settings, ShareQuota::Place&& place,
-					   Descriptor&& socket, Descriptor&& workerSocket, Descriptor&& memory) noexcept
+/**
+ * One request to the worker: its entry, and a place in the shared memory if it needs one. Both are given back when this
+ * is destroyed.
+ */
+class GpuContext::Exchange final {
+public:
+	enum class Needs : byte { Nothing, Place };
+
+	/// Wait until there is room for it.
+	static auto begin(GpuContext& context, Needs needs) -> gpud::Result<Exchange> {
+		auto lock	   = std::unique_lock{context._mutex};
+		auto isAllowed = context.checkActive();
+		while (isAllowed && (context._freeRequests.empty() || (needs == Needs::Place && context._freePlaces.empty()))) {
+			context._hasRoom.wait(lock);
+			isAllowed = context.checkActive();
+		}
+		if (!isAllowed) {
+			return isAllowed.moveError();
+		}
+
+		auto const index = context._freeRequests.back();
+		context._freeRequests.pop_back();
+		auto place = NoPlace;
+		if (needs == Needs::Place) {
+			place = context._freePlaces.back();
+			context._freePlaces.pop_back();
+		}
+		context._requests[index].state = Request::State::Taken;
+
+		return Ok(Exchange{context, index, place});
+	}
+
+	Exchange(Exchange&& other) noexcept
+		: _context{std::exchange(other._context, nullptr)}
+		, _index{other._index}
+		, _place{other._place} {}
+
+	Exchange& operator= (Exchange&&) = delete;
+
+	~Exchange() {
+		if (!_context) {
+			return;
+		}
+		{
+			auto const lock					  = std::lock_guard{_context->_mutex};
+			_context->_requests[_index].state = Request::State::Free;
+			_context->_freeRequests.push_back(_index);  // It has room for all
+			if (_place != NoPlace) {
+				_context->_freePlaces.push_back(_place);
+			}
+		}
+		_context->_hasRoom.notify_all();  // Those who wait can need different things
+	}
+
+	uint64 placeOffset() const noexcept { return _place * worker::PlaceSize; }
+	byte*  place() const noexcept { return _context->_memory.data() + placeOffset(); }
+
+	/// Ask, and wait for the answer. @return An error of the worker, or why the context has ended.
+	gpud::Result<void> ask(worker::MessageKind kind, std::array<uint64, 5> const& values) {
+		auto& request  = _context->_requests[_index];
+		auto  message  = worker::Message{};
+		message.kind   = kind;
+		message.values = values;
+		{
+			auto const lock = std::lock_guard{_context->_mutex};
+			if (auto isAllowed = _context->checkActive(); !isAllowed) {
+				return isAllowed.moveError();
+			}
+			request.number	= ++_context->_requestCount * MaxRequests + _index;
+			request.status	= 0;
+			request.sentAt	= Clock::now();
+			request.state	= Request::State::Waiting;
+			message.request = request.number;
+		}
+
+		_context->_supervisor.watchLimits();
+		if (::send(_context->_socket.get(), &message, sizeof(message), MSG_DONTWAIT | MSG_NOSIGNAL) !=
+			sizeof(message)) {
+			// There is room for all that can be under way, so it does not listen any more
+			_context->end(EndReason::WorkerExit);
+		}
+		request.isOver.acquire();  // Always: the supervisor answers it, or abandons it
+
+		auto const lock = std::lock_guard{_context->_mutex};
+		if (request.state != Request::State::Done) {
+			return errorFor(_context->_reason);
+		}
+		if (request.status != 0) {
+			return makeError(static_cast<GenericError>(request.status), "worker");
+		}
+
+		return Ok();
+	}
+
+private:
+	Exchange(GpuContext& context, size_t index, size_t place) noexcept
+		: _context{&context}
+		, _index{index}
+		, _place{place} {}
+
+	GpuContext* _context;
+	size_t		_index;
+	size_t		_place;
+};
+
+
+GpuContext::GpuContext(PassKey, Supervisor& supervisor, Settings const& settings, ShareQuota::Charge&& charge,
+					   Descriptor&& socket, Descriptor&& workerSocket, SharedMemory&& memory)
 	: _supervisor{supervisor}
 	, _settings{settings}
 	, _socket{mv(socket)}
 	, _workerSocket{mv(workerSocket)}
 	, _memory{mv(memory)}
-	, _supervised{.place = mv(place)} {}
+	, _charge{mv(charge)} {
+	// Later, nothing is allocated for them
+	_buffers.reserve(settings.maxBuffers);
+	_freeRequests.reserve(MaxRequests);
+	for (auto i = MaxRequests; i > 0; --i) {
+		_freeRequests.push_back(i - 1);
+	}
+	auto const places = _memory.size() / worker::PlaceSize;
+	_freePlaces.reserve(places);
+	for (auto i = places; i > 0; --i) {  // The first ones are used most, so the others take no memory
+		_freePlaces.push_back(i - 1);
+	}
+}
+
+
+GpuContext::~GpuContext() = default;
 
 
 void
@@ -101,4 +228,247 @@ pid_t
 GpuContext::processId() const noexcept {
 	auto const lock = std::lock_guard{_mutex};
 	return _process.id;
+}
+
+
+uint64
+GpuContext::chargedBytes() const noexcept {
+	auto const lock = std::lock_guard{_mutex};
+	return _charge.bytes();
+}
+
+
+Optional<uint64>
+GpuContext::bufferSize(BufferId buffer) const noexcept {
+	auto const lock	 = std::lock_guard{_mutex};
+	auto const found = find(buffer);
+
+	return found != _buffers.end() ? Optional<uint64>{found->bytes} : none;
+}
+
+
+std::vector<GpuContext::Buffer>::const_iterator
+GpuContext::find(BufferId buffer) const noexcept {
+	auto const found = std::ranges::lower_bound(_buffers, buffer, {}, &Buffer::id);
+
+	return found != _buffers.end() && found->id == buffer ? found : _buffers.end();
+}
+
+
+gpud::Result<void>
+GpuContext::checkActive() const noexcept {
+	if (_reason != EndReason::None) {
+		return errorFor(_reason);
+	}
+	if (_state != ContextState::Active) {
+		return makeError(GenericError::AGAIN, "context");
+	}
+
+	return Ok();
+}
+
+
+/// Size of a buffer that is about to be used.
+gpud::Result<uint64>
+GpuContext::usableSize(BufferId buffer, StringLiteral tag) const noexcept {
+	auto const lock = std::lock_guard{_mutex};
+	if (auto isAllowed = checkActive(); !isAllowed) {
+		return isAllowed.moveError();
+	}
+	auto const found = find(buffer);
+	if (found == _buffers.end()) {
+		return makeError(GenericError::NOENT, tag);
+	}
+
+	return Ok(uint64{found->bytes});
+}
+
+
+gpud::Result<BufferId>
+GpuContext::allocate(uint64 bytes, BufferAccess access) {
+	auto id = BufferId{0};
+	{
+		auto const lock = std::lock_guard{_mutex};
+		if (auto isAllowed = checkActive(); !isAllowed) {
+			return isAllowed.moveError();
+		}
+		if (bytes == 0 || bytes > _deviceMemory.largestBuffer) {
+			return makeError(GenericError::INVAL, "allocate:size");
+		}
+		if (_bufferCount >= _settings.maxBuffers) {
+			return makeError(GenericError::NOSPC, "allocate:count");
+		}
+		if (!_charge.takeBytes(bytes)) {
+			return makeError(GenericError::NOMEM, "allocate:quota");
+		}
+		++_bufferCount;
+		id = ++_lastBuffer;
+	}
+
+	auto made = Exchange::begin(*this, Exchange::Needs::Nothing).then([&](Exchange&& exchange) {
+		return exchange.ask(worker::MessageKind::Allocate, {id, bytes, static_cast<uint64>(access)});
+	});
+
+	auto const lock = std::lock_guard{_mutex};
+	if (made) {
+		// Others can have got theirs before, although they have asked later
+		_buffers.insert(std::ranges::upper_bound(_buffers, id, {}, &Buffer::id), Buffer{id, bytes});
+		return Ok(id);
+	}
+	if (_reason == EndReason::None) {  // Otherwise the process can still have it, and all is given back with that
+		_charge.giveBackBytes(bytes);
+		--_bufferCount;
+	}
+
+	return made.moveError();
+}
+
+
+gpud::Result<void>
+GpuContext::free(BufferId buffer) {
+	auto bytes = uint64{0};
+	{
+		auto const lock = std::lock_guard{_mutex};
+		if (auto isAllowed = checkActive(); !isAllowed) {
+			return isAllowed.moveError();
+		}
+		auto const found = find(buffer);
+		if (found == _buffers.end()) {
+			return makeError(GenericError::NOENT, "free");
+		}
+		bytes = found->bytes;
+		_buffers.erase(found);
+	}
+
+	auto freed = Exchange::begin(*this, Exchange::Needs::Nothing).then([&](Exchange&& exchange) {
+		return exchange.ask(worker::MessageKind::Free, {buffer});
+	});
+	if (!freed) {
+		end(EndReason::Protocol);  // If it has not ended already: nobody knows what the worker still has
+		return errorFor(reason());
+	}
+
+	auto const lock = std::lock_guard{_mutex};
+	if (_reason == EndReason::None) {
+		_charge.giveBackBytes(bytes);
+		--_bufferCount;
+	}
+
+	return Ok();
+}
+
+
+gpud::Result<uint64>
+GpuContext::write(BufferId buffer, uint64 offset, MemoryView data) {
+	auto size = usableSize(buffer, "write");
+	if (!size) {
+		return size.moveError();
+	}
+	if (offset >= *size) {
+		return makeError(GenericError::INVAL, "write:offset");
+	}
+	if (data.size() > *size - offset) {
+		return makeError(GenericError::FBIG, "write:size");
+	}
+
+	for (auto done = uint64{0}; done < data.size();) {
+		auto exchange = Exchange::begin(*this, Exchange::Needs::Place);
+		if (!exchange) {
+			return exchange.moveError();
+		}
+
+		auto const count = std::min(data.size() - done, worker::PlaceSize);
+		std::memcpy((*exchange).place(), data.begin() + done, count);
+		auto written =
+			(*exchange).ask(worker::MessageKind::Write, {buffer, offset + done, count, (*exchange).placeOffset()});
+		if (!written) {
+			return written.moveError();
+		}
+		done += count;
+	}
+
+	return Ok(uint64{data.size()});
+}
+
+
+gpud::Result<uint64>
+GpuContext::read(BufferId buffer, uint64 offset, MutableMemoryView dest) {
+	auto size = usableSize(buffer, "read");
+	if (!size) {
+		return size.moveError();
+	}
+
+	auto const wanted = offset < *size ? std::min(uint64{dest.size()}, *size - offset) : 0;
+	for (auto done = uint64{0}; done < wanted;) {
+		auto exchange = Exchange::begin(*this, Exchange::Needs::Place);
+		if (!exchange) {
+			return exchange.moveError();
+		}
+
+		auto const count = std::min(wanted - done, worker::PlaceSize);
+		auto	   ready =
+			(*exchange).ask(worker::MessageKind::Read, {buffer, offset + done, count, (*exchange).placeOffset()});
+		if (!ready) {
+			return ready.moveError();
+		}
+		std::memcpy(static_cast<byte*>(dest.dataAddress()) + done, (*exchange).place(), count);
+		done += count;
+	}
+
+	return Ok(wanted);
+}
+
+
+/// @return False if nobody waits for this answer.
+bool
+GpuContext::answer(uint64 number, int32 status) noexcept {
+	auto& request = _requests[number % MaxRequests];
+	{
+		auto const lock = std::lock_guard{_mutex};
+		if (request.state == Request::State::Abandoned) {
+			return true;
+		}
+		if (request.state != Request::State::Waiting || request.number != number) {
+			return false;
+		}
+		request.status = status;
+		request.state  = Request::State::Done;
+	}
+	request.isOver.release();
+
+	return true;
+}
+
+
+/// The context has ended, so nothing new begins. Who waits for room is woken by those that give theirs back.
+void
+GpuContext::abandonRequests() noexcept {
+	for (auto& request : _requests) {
+		{
+			auto const lock = std::lock_guard{_mutex};
+			if (request.state != Request::State::Waiting) {
+				continue;
+			}
+			request.state = Request::State::Abandoned;
+		}
+		request.isOver.release();
+	}
+}
+
+
+GpuContext::Waiting
+GpuContext::waiting() const noexcept {
+	auto	   result = Waiting{};
+	auto const lock	  = std::lock_guard{_mutex};
+	if (_freeRequests.size() == MaxRequests) {
+		return result;
+	}
+	for (auto const& request : _requests) {
+		if (request.state == Request::State::Waiting) {
+			result.count += 1;
+			result.since = std::min(result.since, request.sentAt);
+		}
+	}
+
+	return result;
 }

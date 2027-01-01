@@ -29,6 +29,15 @@ share: gpu0 mock:0
 auth: local
 ```
 
+CI builds with Clang too. `CXX=clang++ ./configure` does not: Conan's default profile chooses the compiler, which is mostly GCC. After
+`make tests`, this does:
+
+```shell
+cmake -S . -B build/Clang -G Ninja -DCMAKE_TOOLCHAIN_FILE=$PWD/build/Release/generators/conan_toolchain.cmake \
+    -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=23 -DCMAKE_CXX_COMPILER=clang++
+cmake --build build/Clang --target test_9p-gpud && (cd build/Clang && ctest --output-on-failure)
+```
+
 [example.conf](docs/example.conf) has settings that do not exist yet.
 
 ## Changes

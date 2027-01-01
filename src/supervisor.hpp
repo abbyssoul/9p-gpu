@@ -54,8 +54,8 @@ class Supervisor final {
 public:
 	struct Limits {
 		std::chrono::milliseconds start{10000};  //!< Until a worker is ready
-		std::chrono::milliseconds reap{
-			5000};  //!< Until a worker that was killed counts as stuck, and for the end of this
+		std::chrono::milliseconds request{20000};  //!< For each answer. A kernel of somebody else can hold it up
+		std::chrono::milliseconds reap{5000};  //!< Until one that was killed counts as stuck, and for the end of this
 	};
 
 	/**
@@ -76,7 +76,7 @@ public:
 	Supervisor& operator= (Supervisor const&) = delete;
 
 	/// Make a context that has no process yet. It can be ended from now on.
-	auto makeContext(GpuContext::Settings const& settings, ShareQuota::Place&& place)
+	auto makeContext(GpuContext::Settings const& settings, ShareQuota::Charge&& charge)
 		-> Result<std::shared_ptr<GpuContext>>;
 
 	/// Start the process of a context, once, and wait until it is ready. If that fails, the context has ended.
@@ -97,6 +97,7 @@ private:
 	// For any thread
 	void lookAt(GpuContext& context) noexcept;
 	void wake() noexcept;
+	void watchLimits() noexcept;
 
 	// For its own thread
 	void		run() noexcept;
@@ -125,8 +126,10 @@ private:
 
 	std::atomic<Solace::uint32> _stuckCount{0};
 
+	/// Somebody waits for something that has a limit. Any thread can set it, and its own clears it.
+	std::atomic<bool> _hasLimits{false};
+
 	// For its own thread
-	bool _hasLimits{false};  //!< A context waits for something that has a limit
 	bool _hasGone{false};
 
 	/// Nobody waits, or makes a system call, while holding it. Nobody holds the one of a context with it.

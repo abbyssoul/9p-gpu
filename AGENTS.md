@@ -20,6 +20,8 @@ and the decisions. Do not open those again without a new reason.
   Cause each fault on purpose and check that it is noticed, as `--test self` of the spike does.
 - **An API that reports success proves nothing about a GPU.** Compare results with the right ones, in a second process too. With
   Rusticl, only that showed that one client's hang spoiled the results of another. Repeat such tests: it was 3 of 5 runs.
+- **Build with Clang before you push,** see [CONTRIBUTING.md](CONTRIBUTING.md): `CXX=clang++ ./configure` still uses GCC. CI failed for that, and
+  the first fix was wrong too.
 - **GPU tests on a computer that others use:** ask first, and say what has to stop. Read the [results](docs/gpu-process-spike.md) for its
   driver. Go from harmless to harmful: `self`, `cost`, `kill`, then `alloc` and `fault`, and hangs of 15 s last. Look at the
   kernel's log and all services before and after.

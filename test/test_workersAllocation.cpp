@@ -14,7 +14,7 @@
  *  limitations under the License.
  */
 /*******************************************************************************
- * 9p-gpud unit tests: to end a context takes no memory
+ * 9p-gpud unit tests: to transfer data, and to end a context, takes no memory
  *	@file		test/test_workersAllocation.cpp
  ******************************************************************************/
 #include "supervisor.hpp"
@@ -24,8 +24,11 @@
 #include <cstdlib>
 #include <iostream>
 #include <new>
+#include <semaphore>
 #include <thread>
 #include <vector>
+
+#include <signal.h>
 
 using namespace Solace;
 using namespace gpud;
@@ -35,6 +38,9 @@ namespace {
 
 std::atomic<bool> failsAllocations{false};
 std::atomic<int>  failures{0};
+
+/// Compilers leave out an allocation that nobody uses. Clang even did so with a call through a local volatile pointer.
+void* volatile kept{nullptr};
 
 }  // anonymous namespace
 
@@ -63,10 +69,12 @@ operator delete (void* memory, std::size_t) noexcept {
 }
 
 
-/// All threads are without memory while contexts end: whoever ends them, and the supervisor until they were reaped.
+/// All threads are without memory: those that transfer data, that wait for a worker, and that end contexts, and the
+/// supervisor until all were reaped.
 int
 main() {
 	constexpr auto Count = 20;
+	constexpr auto Size	 = size_t{3'000'000};
 
 	auto program = findWorkerProgram().then(openWorkerProgram);
 	if (!program) {
@@ -76,27 +84,47 @@ main() {
 
 	auto processes	= WorkerProcesses{};
 	auto supervisor = Supervisor::make(program.moveResult(), {}, processes, nullptr);
-	auto quota		= std::make_shared<ShareQuota>(Count);
+	auto quota		= std::make_shared<ShareQuota>(Count, uint64{1} << 30);
 	auto contexts	= std::vector<std::shared_ptr<GpuContext>>{};
+	auto buffers	= std::vector<BufferId>{};
 	for (uint32 i = 0; i < Count; ++i) {
-		auto context = (*supervisor)
-						   ->makeContext({.id = i, .backend = "mock", .device = 0, .sharedBytes = 4096},
-										 ShareQuota::takePlace(quota).move());
+		auto context = (*supervisor)->makeContext({.id = i, .backend = "mock"}, ShareQuota::takePlace(quota).move());
 		if (!context || !(*supervisor)->start(**context)) {
 			std::cerr << "A worker did not start\n";
 			return 1;
 		}
 		contexts.push_back(context.moveResult());
+		buffers.push_back(contexts.back()->allocate(Size).moveResult());
+	}
+
+	auto const data		 = std::vector<byte>(Size, byte{7});
+	auto	   found	 = std::vector<byte>(Size);
+	auto	   areToWait = std::counting_semaphore<Count>{0};
+	auto	   canceled	 = std::atomic<int>{0};
+	auto	   waiting	 = std::vector<std::jthread>{};
+	for (auto i = size_t{0}; i < Count; ++i) {
+		waiting.emplace_back([&, i]() {
+			areToWait.acquire();
+			::kill(contexts[i]->processId(), SIGSTOP);
+			canceled += !contexts[i]->write(buffers[i], 0, wrapMemory(data.data(), Size));
+		});
 	}
 
 	failsAllocations  = true;
 	auto const canNot = []() {  // Or this would test nothing
 		try {
-			::operator delete (::operator new (1));  // A new expression could be optimized away
+			kept = ::operator new (1);
+			::operator delete (kept);
 			return false;
 		} catch (std::bad_alloc const&) { return true; }
 	}();
-	failures		 = 0;
+	failures = 0;
+
+	auto const wasCopied = contexts[0]->write(buffers[0], 0, wrapMemory(data.data(), Size)).isOk() &&
+						   contexts[0]->read(buffers[0], 0, wrapMemory(found.data(), Size)).isOk() && found == data;
+	areToWait.release(Count);
+	std::this_thread::sleep_for(std::chrono::milliseconds{100});
+
 	auto const began = std::chrono::steady_clock::now();
 	for (auto const& context : contexts) {
 		context->end(EndReason::Closed);
@@ -105,13 +133,14 @@ main() {
 	while (quota->contexts() > 0 && std::chrono::steady_clock::now() - began < std::chrono::seconds{5}) {
 		std::this_thread::sleep_for(std::chrono::milliseconds{1});
 	}
-	contexts.clear();
 	failsAllocations = false;
+	waiting.clear();
+	contexts.clear();
 
 	std::cout << "To end a context took " << std::chrono::duration<double, std::micro>{took}.count() / Count << " us\n";
-	if (!canNot || failures != 0 || quota->contexts() != 0) {
-		std::cerr << "Fails allocations: " << canNot << ", tried: " << failures
-				  << ", contexts left: " << quota->contexts() << '\n';
+	if (!canNot || !wasCopied || canceled != Count || failures != 0 || quota->contexts() != 0) {
+		std::cerr << "Fails allocations: " << canNot << ", tried: " << failures << ", copied: " << wasCopied
+				  << ", canceled: " << canceled << ", contexts left: " << quota->contexts() << '\n';
 		return 1;
 	}
 

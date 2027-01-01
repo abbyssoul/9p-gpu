@@ -1,6 +1,6 @@
 # Plan for Phase 1: Thin Slice with `MockBackend`
 
-**Status:** accepted, January 2027, with all [decisions](#decisions). **Step 1 is done,** and [part 1 of step 2](phase-1-step-2.md#order-of-work). It says how to do
+**Status:** accepted, January 2027, with all [decisions](#decisions). **Step 1 is done,** and [parts 1 and 2 of step 2](phase-1-step-2.md#order-of-work). It says how to do
 [Phase 1 of the roadmap](roadmap.md#phase-1--thin-slice-with-mockbackend).
 Steps 1 to 3 are planned in detail, and the others only as far as they can be now.
 

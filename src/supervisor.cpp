@@ -29,7 +29,6 @@
 #include <fcntl.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
-#include <sys/mman.h>
 #include <sys/socket.h>
 
 using namespace Solace;
@@ -48,16 +47,15 @@ constexpr int MaxMessages = worker::MaxRequests + worker::MaxCommands;
 constexpr uint64 OfProcess = 1;
 static_assert(alignof(GpuContext) > OfProcess);
 
-/// Memory that the worker can not make smaller, as to touch what is missing then would end the daemon.
-gpud::Result<Descriptor>
-makeSharedMemory(uint64 bytes) noexcept {
-	auto memory = Descriptor{::memfd_create("9p-gpu", MFD_CLOEXEC | MFD_ALLOW_SEALING)};
-	if (!memory.isOpen() || ::ftruncate(memory.get(), static_cast<off_t>(bytes)) != 0 ||
-		::fcntl(memory.get(), F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) != 0) {
-		return makeErrno("context:memory");
-	}
+constexpr bool
+isUnused(uint64 value) noexcept {
+	return value == 0;
+}
 
-	return Ok(mv(memory));
+/// Whether a worker can answer this. Other numbers would reach clients, and could mean something else to them.
+constexpr bool
+isPossibleStatus(int32 status) noexcept {
+	return status == 0 || status == EIO || status == ENOENT || status == ENOMEM || status == EINVAL;
 }
 
 }  // anonymous namespace
@@ -126,20 +124,23 @@ Supervisor::~Supervisor() {
 
 
 gpud::Result<std::shared_ptr<GpuContext>>
-Supervisor::makeContext(GpuContext::Settings const& settings, ShareQuota::Place&& place) {
+Supervisor::makeContext(GpuContext::Settings const& settings, ShareQuota::Charge&& charge) {
 	int sockets[2];
 	if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets) != 0) {
 		return makeErrno("context:socket");
 	}
 	auto own	= Descriptor{sockets[0]};
 	auto others = Descriptor{sockets[1]};
-	auto memory = makeSharedMemory(settings.sharedBytes);
+	if (settings.sharedBytes < worker::PlaceSize || settings.sharedBytes % worker::PlaceSize != 0) {
+		return makeError(GenericError::INVAL, "context:sharedBytes");
+	}
+	auto memory = SharedMemory::make(settings.sharedBytes);
 	if (!memory) {
 		return memory.moveError();
 	}
 
 	try {
-		auto context = std::make_shared<GpuContext>(GpuContext::PassKey{}, *this, settings, mv(place), mv(own),
+		auto context = std::make_shared<GpuContext>(GpuContext::PassKey{}, *this, settings, mv(charge), mv(own),
 													mv(others), memory.moveResult());
 		{
 			auto const lock = std::lock_guard{_mutex};
@@ -172,7 +173,7 @@ Supervisor::start(GpuContext& context) {
 	auto started		  = _processes.start({
 		.program = _program.get(),
 		.socket	 = context._workerSocket.get(),
-		.memory	 = context._memory.get(),
+		.memory	 = context._memory.descriptor(),
 		.backend = context._settings.backend,
 		.device	 = context._settings.device,
 	});
@@ -237,6 +238,15 @@ Supervisor::wake() noexcept {
 	auto const					one = uint64{1};
 	[[maybe_unused]] auto const written =
 		::write(_event.get(), &one, sizeof(one));  // It only fails if it is set anyway
+}
+
+
+/// To be called after something was noted that has a limit. Mostly, its thread looks at limits already.
+void
+Supervisor::watchLimits() noexcept {
+	if (!_hasLimits.exchange(true)) {
+		wake();
+	}
 }
 
 
@@ -359,7 +369,9 @@ Supervisor::service(GpuContext& context, Clock::time_point now) noexcept {
 	}
 
 	if (!own.isFinished) {
-		_hasLimits = _hasLimits || !own.isStartAnswered;
+		if (!own.isStartAnswered) {
+			_hasLimits = true;
+		}
 	} else if (process == Process::Exists) {
 		_hasLimits = true;
 		reap(context, now);
@@ -419,12 +431,15 @@ Supervisor::accept(GpuContext& context, worker::Message const& message) noexcept
 	if (message.magic != Message::Magic || message.version != Message::Version || message.reserved != 0) {
 		return false;
 	}
+	if (message.kind == worker::MessageKind::Done) {
+		return std::ranges::all_of(message.values, isUnused) && isPossibleStatus(message.status) &&
+			   context.answer(message.request, message.status);
+	}
 	if (message.kind != worker::MessageKind::Ready || context._supervised.isStartAnswered) {
 		return false;
 	}
 
-	auto const memory	= DeviceMemory{.total = message.values[0], .largestBuffer = message.values[1]};
-	auto const isUnused = [](uint64 value) noexcept { return value == 0; };
+	auto const memory = DeviceMemory{.total = message.values[0], .largestBuffer = message.values[1]};
 	if (message.request != 0 || message.status != 0 || memory.largestBuffer == 0 ||
 		memory.largestBuffer > memory.total ||
 		!std::all_of(message.values.begin() + 2, message.values.end(), isUnused)) {
@@ -463,6 +478,7 @@ Supervisor::finish(GpuContext& context, Clock::time_point now) noexcept {
 		::epoll_ctl(_poll.get(), EPOLL_CTL_DEL, context._socket.get(), nullptr);
 	}
 	answerStart(context);
+	context.abandonRequests();
 }
 
 
@@ -502,18 +518,24 @@ Supervisor::retire(GpuContext& context) noexcept {
 		auto const lock		  = std::lock_guard{context._mutex};
 		context._processState = GpuContext::Process::Reaped;
 		context._state		  = ContextState::Gone;
+		context._charge.giveBack();
 	}
-	context._supervised.place.giveBack();
 	_hasGone = true;
 }
 
 
 void
 Supervisor::lookAtAll(Clock::time_point now) noexcept {
-	_hasLimits = false;
+	_hasLimits = false;  // First: whoever begins to wait from now on sets it again
 	for (size_t i = 0; auto* const context = contextAt(i); ++i) {
 		if (!context->_supervised.isStartAnswered && now - context->_madeAt >= _limits.start) {
 			context->end(EndReason::WorkerTimeout);
+		}
+		if (auto const waiting = context->waiting(); waiting.count > 0) {
+			_hasLimits = true;
+			if (now - waiting.since >= _limits.request) {
+				context->end(EndReason::WorkerTimeout);
+			}
 		}
 		service(*context, now);
 	}
