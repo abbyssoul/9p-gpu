@@ -1,0 +1,90 @@
+/*
+ *  Copyright 2027 Ivan Ryabov
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ */
+/*******************************************************************************
+ * 9p-gpud: configuration file
+ *	@file		config.hpp
+ *	@brief		Settings accepted by 9p-gpud and how text becomes that.
+ ******************************************************************************/
+#pragma once
+#ifndef GPUD_CONFIG_HPP
+#define GPUD_CONFIG_HPP
+
+#include <apsio/log.hpp>
+
+#include <solace/dialstring.hpp>
+#include <solace/inplaceVector.hpp>
+#include <solace/optional.hpp>
+#include <solace/result.hpp>
+#include <solace/stringView.hpp>
+
+#include <iosfwd>
+
+
+namespace gpud {
+
+/// A GPU share name and its backend device selector (e.g., "mock:0").
+struct Share {
+	Solace::StringView name;
+	Solace::StringView backend;
+	Solace::StringView selector;
+	Solace::StringView device;
+};
+
+
+/**
+ * Settings of the daemon. All text is a view of what was parsed, and lives as long as that.
+ * Only settings implemented by the current phase are accepted; any others fail startup.
+ */
+struct Config {
+	static constexpr Solace::uint32 MaxEndpoints = 8;
+	static constexpr Solace::uint32 MaxShares	 = 64;
+	static constexpr Solace::uint32 MostClients	 = 16 * 1024 * 1024;  //!< Largest value for "max-clients"
+
+	static constexpr Solace::uint16 DefaultGpuThreads = 16;
+
+	Solace::InplaceVector<Solace::DialString, MaxEndpoints> endpoints;
+	Solace::InplaceVector<Share, MaxShares>					shares;
+
+	bool acceptsLocalUsers{false};  //!< "auth: local"
+
+	Solace::uint32					 maxClients{16};
+	Solace::uint32					 memoryMiB{512};
+	Solace::Optional<Solace::uint16> gpuThreads;  //!< "gpu-threads": DefaultGpuThreads if omitted
+
+	apsio::LogLevel logLevel{apsio::LogLevel::Info};
+};
+
+
+/// Why a text is not a valid configuration.
+struct Problem {
+	Solace::uint32		  line{0};  //!< From 1, or 0 if it is not about one line
+	Solace::StringView	  key;      //!< Setting it is about, or empty
+	Solace::StringLiteral reason;
+};
+
+std::ostream& operator<< (std::ostream& out, Problem const& problem);
+
+
+/**
+ * Parse and check a configuration. Everything that would leave a server less protected than its administrator thinks is
+ * a problem: an unknown setting, one that has no effect, one that is given twice, or a missing one.
+ * @param text Text of a configuration file. The result refers to it.
+ */
+[[nodiscard]]
+Solace::Result<Config, Problem> parseConfig(Solace::StringView text) noexcept;
+
+}  // End of namespace gpud
+#endif  // GPUD_CONFIG_HPP
