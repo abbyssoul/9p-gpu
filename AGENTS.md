@@ -7,6 +7,31 @@ the architecture and operational discipline of [apsiod](https://github.com/abbys
 When in doubt about daemon structure, configuration, logging, metrics, threading, TLS, or build/packaging conventions,
 **follow `apsiod`**.
 
+**Where things stand:** the [roadmap](docs/roadmap.md) has the phases, and the [plan for Phase 1](docs/phase-1-plan.md) the next steps
+and the decisions. Do not open those again without a new reason.
+
+## How to Work Here
+
+- **Compare a plan with the code of libapsio and libkasofs before building it.** The design read well, but their headers and
+  `Server::run` showed that `SIGTERM` could wait 10 s for a worker that starts, and that nobody had said who frees a context.
+- **After a design decision, search all documents for the old one,** this file included: the 5 s limit for waits was in
+  three files, and at several places. Then read the whole diff. Links are checked by `python3 ci/check-links.py`.
+- **A test must fail if it could not measure.** The first spike said "ok" after a time limit, and measured another GPU than it used.
+  Cause each fault on purpose and check that it is noticed, as `--test self` of the spike does.
+- **An API that reports success proves nothing about a GPU.** Compare results with the right ones, in a second process too. With
+  Rusticl, only that showed that one client's hang spoiled the results of another. Repeat such tests: it was 3 of 5 runs.
+- **GPU tests on a computer that others use:** ask first, and say what has to stop. Read the [results](docs/gpu-process-spike.md) for its
+  driver. Go from harmless to harmful: `self`, `cost`, `kill`, then `alloc` and `fault`, and hangs of 15 s last. Look at the
+  kernel's log and all services before and after.
+- **Linux' 9P client is tested in a virtual machine,** without root, as in libapsio's `test/vm/run.sh`. It needs `KERNEL`, a copy of
+  `/boot/vmlinuz-*` that you can read. Do it early: what Linux does after a short read was not expected.
+- **This repository is public.** No names of computers, addresses, or paths in a home directory, also not in logs that are quoted.
+  This may find nothing but its own line:
+
+  ```shell
+  git grep -nIE '192\.168\.|/home/|[A-Za-z0-9._-]+@[A-Za-z0-9-]+\.[a-z]+' -- ':!LICENSE'
+  ```
+
 ## Coding Conventions
 
 Apply [libsolace's C++ coding conventions](https://github.com/abbyssoul/libapsio/blob/master/docs/coding_convention.md) to all library, daemon, client, and

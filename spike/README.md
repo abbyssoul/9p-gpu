@@ -20,6 +20,9 @@ out there.
 Run it on a quiet computer. To see whether a GPU is reset, it reads the kernel's log: be in the group `adm` or
 `systemd-journal`.
 
+On a server, stop the other programs that compute on the GPU first, or the memory that they take and give back spoils the results.
+`--test fault` leaves errors in the kernel's log, such as `Xid 31` with NVIDIA, which a monitoring system may report.
+
 ### Options
 
 - `--platform N`, `--device N`: index of the OpenCL platform and GPU, by default 0. Only GPUs are used, and the memory is
