@@ -1,0 +1,62 @@
+# Working on 9p-gpu
+
+`9p-gpu` is a synthetic 9P GPU compute server daemon (`9p-gpud`), client library, and OpenCL ICD built on
+[libapsio](https://github.com/abbyssoul/libapsio) and [libkasofs](https://github.com/abbyssoul/libkasofs), following
+the architecture and operational discipline of [apsiod](https://github.com/abbyssoul/apsiod).
+
+When in doubt about daemon structure, configuration, logging, metrics, threading, TLS, or build/packaging conventions,
+**follow `apsiod`**.
+
+## Coding Conventions
+
+Apply [libsolace's C++ coding conventions](../libapsio/docs/coding_convention.md) to all library, daemon, client, and
+test code. Require C++23 or newer.
+
+- Follow the library design principles: prefer fixed-size storage for known counts; the application owns threads,
+  process lifetime, and logging destinations.
+- Never allocate implicitly on hot paths. Resource-owning types are move-only and created by `make*` factories that
+  return `Result<T, Error>`.
+- Return expected failures as `Result` (`Ok`, `makeError`), and absence as `Optional` (`none`). Exceptions are only
+  for contract violations (`assert*`).
+- Return outputs by value. Use an output parameter only for caller-owned storage, as a writable view or `T& dest`,
+  and never as a pointer. Constants are `PascalCase`.
+- Use east const and default to `auto const` for initialised locals. Use `mv`/`fwd` rather than
+  `std::move`/`std::forward`. Use `libsolace` views and containers where appropriate; pass views by value.
+- Format with `.clang-format` (matching `apsiod`): tabs, 120 columns, return type on its own line in top-level
+  definitions.
+
+## Server & `libapsio` Invariants
+
+- **Never block the `libapsio` server thread.** `apsio::Server::run()` runs on the main thread and shares VFS state
+  without locks. All operations that can wait for a worker process — start, VRAM allocation/free, transfers, builds, and
+  submission — **must** run off-thread via `kasofs::SharedContent` (on `Workers::files`) or
+  `kasofs::TreeFilesystem::prepare` (`kasofs::TreeTask`).
+- **The daemon never loads or calls a GPU driver.** Only `9p-gpu-worker` does, one process for each context: a kernel can not
+  be aborted from inside its process, and a GPU fault can end it. `MockBackend` runs there too, so that CI tests this path.
+- **A context ends in one way: `SIGKILL`.** Do not add a graceful path. Closing a lease only marks the context, signals the
+  `pidfd`, and links the context's own node into the supervisor's list: no waiting, and no allocation. Its quota stays charged
+  until the process was reaped.
+- **Do not trust the worker.** It runs code of clients. Copy what it sends out of the shared memory, then check it.
+- **Never perform slow GPU work inside `lookup`, `stat`, `readDirectory`, or `setAttributes`.** `libapsio` runs those
+  on the server's reactor thread.
+- **Keep worker waits bounded and cancellable.** `apsio::Server::run()` only returns when no worker thread is still
+  running a task for it. Waits for the GPU (`events`, `Tfsync` of `submit`) belong into parked requests of libapsio.
+  Until it has them, at most half of `gpu-threads` may wait, for 5 s at most, and the end of the context wakes them.
+- **A wait that ends never changes a queue.** Only the supervisor enforces `kernel-timeout-ms`, for each command.
+- **Order:** libapsio can overlap `Twrite`s. Batches run in the order of `batch_seq`, never in that of their arrival.
+- **A `fileId` is never 0**, which means "none" to libapsio, and has 56 bits.
+- **Nothing `noexcept` may allocate.** `std::bad_alloc` must never escape handlers on the server thread.
+- **Never run as root.** Refuse startup if `geteuid() == 0`. Access local GPUs via unprivileged group membership
+  (e.g., `render` / `video`).
+- **Fail closed on configuration.** Parse configuration with `libkvic`. Any unknown, duplicate, missing, or ineffective
+  setting must stop startup; `--check` validates before serving.
+- **Non-blocking logging and metrics.** Log through `liblogq` (`discard_new`, never `stderr`/`std::clog` directly).
+  Report telemetry via `libmetriq` without client/file/kernel-name labels.
+- **Enforce VRAM and object quotas before allocating.** Track VRAM budgets per context and per share, and object counts,
+  in `GpuFS` so a single client cannot exhaust host or device memory. Clear new buffers.
+  Mirror `apsiod`'s `MemoryGuard` for host RAM.
+- **Dependencies & build.** Use Conan 2 + CMake 3.20+ (same layout as `apsiod`), exporting unreleased sibling
+  dependencies (`libsolace`, `libstyxe`, `libkasofs`, `libapsio`, `libclime`, `libkvic`, `liblogq`, `libmetriq`) via
+  `ci/export-deps.sh` (or `DEPS_SOURCE=.. bash ci/export-deps.sh`).
+- **Always keep a GPU-free `MockBackend` working.** Protocol, fid-lifecycle, disconnect-cleanup, quota, and OpenCL ICD
+  tests must run in CI without physical GPU hardware.

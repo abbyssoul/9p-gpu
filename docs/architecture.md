@@ -1,0 +1,346 @@
+# Architecture: `9p-gpud`, `GpuFS`, and OpenCL ICD
+
+`9p-gpud` is modeled on [apsiod](../../apsiod/README.md): a thin, hardened daemon around
+[libapsio](../../libapsio/docs/design.md) and [libkasofs](../../libkasofs/docs/desing.md). Where `apsiod` mounts
+`kasofs::HostFS` to export host directories, `9p-gpud` mounts `GpuFS`, a `kasofs::TreeFilesystem` of its own, to export
+GPUs as synthetic trees.
+
+It differs from `apsiod` in one important way: **the daemon never loads a GPU driver.** Each context has a worker process
+that does, and that can be killed.
+
+---
+
+## 1. Overview
+
+```text
+Workstation (no GPU required)                 GPU host (AMD / NVIDIA)
+┌──────────────────────────────────┐          ┌───────────────────────────────────────────────────┐
+│ Shell / Python / POSIX programs  │          │ 9p-gpud (unprivileged user)                       │
+│   └─ mount.9ps -o cache=none     │ 9P2000.L │   apsio::Server    one reactor thread, TLS 1.3    │
+│                                  │ +ordered │   kasofs::Vfs      one GpuFS per share            │
+│ OpenCL programs                  │ +changes │   Workers::files   gpu-threads: talk to workers   │
+│   └─ libOpenCL.so (ICD loader)   │ ◄══════► │   Workers::sends   send-threads: encrypt, send    │
+│      └─ lib9pgpu-ocl.so          │ TLS 1.3  │   Supervisor       one thread: watchdog, reaping  │
+│         └─ lib9pgpu-client       │          └──────┬─────────────────────┬──────────────────────┘
+└──────────────────────────────────┘                 │ socketpair + shared │ memory, per context
+                                              ┌──────▼───────────┐  ┌──────▼───────────┐
+                                              │ 9p-gpu-worker    │  │ 9p-gpu-worker    │
+                                              │ context 1        │  │ context 2        │
+                                              │ GpuBackend       │  │ GpuBackend       │
+                                              └──────┬───────────┘  └──────┬───────────┘
+                                                     └─── GPU driver ──────┘
+```
+
+---
+
+## 2. Daemon Structure
+
+| Module | Role |
+| --- | --- |
+| `main.cpp` + `libclime` | Command line (`--config`, `--check`, `--version`) |
+| `config.{hpp,cpp}` + `libkvic` | Strict settings: unknown, duplicate or ineffective ones stop the start |
+| `daemon.{hpp,cpp}` | Owns everything below |
+| `log.{hpp,cpp}` + `liblogq` | Non-blocking log (`discard_new`, never `stderr` directly) |
+| `metrics.{hpp,cpp}`, `telemetry.{hpp,cpp}` + `libmetriq` | Fixed-size metrics, exported by a thread of their own |
+| `memoryGuard.{hpp,cpp}` | Watches the host's memory (`reserve-mib`), and refuses or closes the newest clients |
+| `signals.{hpp,cpp}` | Control thread: `SIGTERM`/`SIGINT` stop the server, `SIGHUP` reloads credentials |
+| `threadPool.{hpp,cpp}` | `apsio::Executor` pools for `Workers::files` and `Workers::sends` |
+| `gpuFs.{hpp,cpp}` | `GpuFS`, its contexts and its quotas |
+| `supervisor.{hpp,cpp}` | Starts, watches, kills and reaps workers |
+| `worker/` | The separate program `9p-gpu-worker`, with the backends |
+
+All but the last three are ported from `apsiod`.
+
+### Lifetime
+
+Members of `Daemon` are destroyed in this order:
+
+1. `_server`. It ends all sessions, which closes their fids and so cancels their contexts, and waits for its threads.
+2. `_sendThreads` and `_gpuThreads`.
+3. `_vfs`, with each `GpuFS`. Contexts are shared, so content that outlives the driver stays valid.
+4. `_supervisor`. It kills what is left, waits for at most 5 s, and logs the workers that have not gone.
+5. `_memory`.
+
+---
+
+## 3. The Worker Process
+
+### 3.1 Why
+
+- **A kernel can not be stopped from inside its process.** OpenCL has no call that aborts a running kernel. A time limit
+  could only end the *wait*: the kernel would keep the GPU, its VRAM and a thread of the daemon.
+- **The same holds for a compiler** that does not end: `clBuildProgram` can not be cancelled.
+- **A GPU fault can end the process.** ROCm's runtime is reported to abort it, which in the daemon would disconnect everyone.
+- **Kernels and compilers run what clients send.** They must not share an address space with the daemon's TLS keys.
+- **Contexts get separate GPU address spaces**, as each is a process of its own.
+
+The price is a start-up delay for each context, host memory for each copy of the driver's runtime, some VRAM that the
+driver takes, and one more copy of bulk data. Phase 0 of the [roadmap](roadmap.md) measures these.
+
+### 3.2 Start
+
+`open(clone)` is a `TreeTask` on `Workers::files`:
+
+1. `prepare`, on the server's thread, reserves a place under `max-contexts`.
+2. `run` starts `9p-gpu-worker <backend> <selector>` with `posix_spawn`. The daemon has threads, so it never runs code of
+   its own between `fork` and `exec`. The worker inherits one end of a `SOCK_SEQPACKET` socket pair and a `memfd`, and
+   nothing else. Its environment has only what the driver needs.
+3. The worker creates the backend's context and default queue, and reports that it is ready. This takes at most 10 s.
+4. `take` adds the context to `GpuFS`. If the session has ended, the task is destroyed instead, which ends the context as
+   in [3.4](#34-end).
+
+At start-up, and for `--check`, the daemon starts a worker once per share to read the device's properties for `info`.
+
+### 3.3 Protocol between daemon and worker
+
+- Small fixed-size messages with a request number go over the socket pair. Bulk data goes through the shared memory of
+  `staging-mib`, which the daemon divides into slots. Both programs come from one build: the first message has a version,
+  and any difference is an error.
+- The `memfd` is sealed against shrinking, so that a worker can not cause `SIGBUS` in the daemon.
+- **The daemon does not trust the worker.** It checks each size, id and state in a reply, and copies what it checks out of
+  the shared memory first. An invalid reply ends the context.
+- The worker answers control messages on a thread that never calls the driver. When the socket closes, that thread calls
+  `_exit`, so workers do not outlive a daemon that crashed.
+- The worker reports each completed command. The supervisor uses that as the sign of progress.
+
+### 3.4 End
+
+There is one way to end a worker, whatever the reason: `SIGKILL`, sent with `pidfd_send_signal`. It is used when the last
+lease is closed, for `destroy`, for a time limit, an invalid reply, and shutdown. The kernel driver gives back the GPU
+resources of a process that has ended. So the path that matters after a crash is the one that is used and tested each time.
+
+1. On the server's thread, closing the lease marks the context as cancelled, wakes its waiters, sends the signal, and links
+   the context into the supervisor's list. **None of this waits or allocates:** the list node is part of the context.
+2. The supervisor polls the `pidfd`s. When a process has ended, it reaps it and gives its VRAM and place back to the quota.
+3. A process can be stuck in the kernel driver and survive for a while. Its quota **stays charged** until it is gone. After
+   5 s, this is logged and `stats` counts it in `workers-stuck`.
+
+### 3.5 Time limits
+
+| Limit | Applies to | When it is exceeded |
+| --- | --- | --- |
+| `kernel-timeout-ms` | Each command of a queue, from when it could start | The worker is killed, and the context is `lost` |
+| `build-timeout-ms` | Each build | The same |
+| 10 s | Start of a worker, allocation, and each transfer request | The same |
+
+A queue can not be rescued after a time limit, as the kernel still runs. The client has to open a new context. Contexts
+share the GPU, so a command can also be slow because of others: the limit must leave room for that.
+
+Some drivers reset the whole GPU if they can not stop a kernel. Then other contexts are lost too, but the daemon and its
+connections survive. Phase 0 finds out which drivers do this.
+
+### 3.6 Confinement
+
+The worker runs as the same user as the daemon, so a separate address space alone does not protect the key *file*. Before
+it loads the driver, the worker:
+
+- sets `no_new_privs`, and limits for its memory and descriptors;
+- uses Landlock to allow only the driver's libraries, the GPU's device nodes, `/sys` and `/proc` as far as the driver needs
+  them, and an empty directory for caches. Key files are not among them.
+
+The daemon sets itself as not dumpable, so the worker can not attach to it or read its memory. On a kernel without Landlock,
+the daemon refuses to start, unless `worker-confinement: no` is set. A `seccomp` filter may follow in Phase 6.
+
+---
+
+## 4. `GpuFS`: a `kasofs::TreeFilesystem`
+
+```cpp
+GpuFS::make(_supervisor, share.device, quotas)
+    .then([this](std::unique_ptr<GpuFS>&& driver) { return _vfs.registerFilesystem(mv(driver)); })
+    .then([&](kasofs::VfsId id) { return _vfs.mount(_vfs.rootId(), share.name, id); });
+```
+
+### 4.1 `INode::fileId`
+
+`libapsio` puts the driver's id into the top bits of a qid, which leaves 56 bits. A `fileId` of 0 means "no file id" to it,
+so that value must never be used:
+
+```text
+[55..51]   5 bits  Kind, from 1:
+                     1 ShareRoot    2 Version     3 Info         4 Stats         5 Clone        6 CtxDir
+                     7 CtxRoot      8 CtxCtl      9 CtxStatus   10 MemDir       11 MemBuf      12 ProgDir
+                    13 ProgRoot    14 ProgSource 15 ProgBuild   16 ProgLog      17 QueueDir    18 QueueRoot
+                    19 QueueCtl    20 QueueSubmit 21 QueueFence 22 QueueEvents
+                     0 is never used, 23 to 31 are reserved
+[50..25]  26 bits  Context id, from 1, or 0 for nodes of the share
+[24.. 0]  25 bits  Buffer, program or queue id, or 0 if the kind has none
+```
+
+That is 67,108,863 contexts for each run of the daemon, and 33,554,431 buffers, programs, and queues each per context. Ids
+are not reused. When they run out, `clone` or the command fails with `ENOSPC`. A test checks that all kinds encode to
+different values, and none to 0.
+
+### 4.2 Which thread does what
+
+| Operation | Hook | Thread | May wait for a worker? |
+| --- | --- | --- | --- |
+| `lookup`, `describe`, `stat`, `readDirectory` | `TreeFilesystem` | Server | **No**: tables in memory |
+| `setAttributes`, `truncate` | `TreeFilesystem` | Server | **No**: see the [truncation rules](filesystem-spec.md#truncation) |
+| `open(clone)` | `prepare(Open)` → `TreeTask` | `Workers::files` | Yes |
+| `open` of all others | `TreeFilesystem::open` | Server | **No**: `prepare` returns no task |
+| Reads of text, `fence`, and replies of `ctl` | `readAtOnce` | Server | **No** |
+| `write(ctl)`, `write(build)` | `SharedContent::write` | `Workers::files` | Yes |
+| `read`/`write(mem/<bid>)` | `SharedContent` | `Workers::files` | Yes |
+| `write(submit)` | `SharedContent::write` | `Workers::files` | To pass the batch on, never for the GPU |
+| `sync(submit)`, `read(events)` | Parked, see [4.4](#44-waiting-for-the-gpu) | None | It waits without a thread |
+| `remove(...)` | `prepare(Remove)` → `TreeTask` | `Workers::files` | Yes |
+| `close` of the last lease | `TreeFilesystem::close` | Server | **No**: see [3.4](#34-end) |
+
+`readAtOnce` must return `none` for `mem/<bid>` and for `events` without a record: libapsio calls it on the server's thread,
+before it uses another one.
+
+### 4.3 Sharing between threads
+
+- `SharedContent` must not refer to its driver or the VFS. So each holds a `std::shared_ptr<GpuContext>`, which has the
+  connection to the worker, and never a pointer to `GpuFS`.
+- A context has one mutex for its tables and replies. It is held for short, and **never** while anything waits for the worker
+  or a system call. The server's thread takes it for metadata.
+- Objects that a `ctl` command makes appear in the tree without the VFS having made them. `GpuFS` reports them through
+  `takeChanges`, as it does for completed batches.
+- An operation that is under way when its context ends gets `ECANCELED`, or `EIO` if the context was lost. It does not wait
+  for the process to end.
+
+### 4.4 Waiting for the GPU
+
+`Tfsync` of `submit` and `Tread` of `events` can wait for long. In `SharedContent`, each would hold one of the `gpu-threads`:
+a single client could take them all, and stop the transfers of everybody. libapsio also does not cancel work that has begun
+when it gets a `Tflush`, so a program that was killed would hang in the kernel's 9P client until the wait is over.
+
+**The solution belongs into libapsio and libkasofs: parked requests**, like its waits for news and locks. The
+[proposal](../../libapsio/docs/proposals/parked-requests.md) is built in both, and was tried with the Linux kernel's client: a program that is killed while it waits is gone in less than 10 ms.
+In short:
+
+- `GpuFS` says that a request has to wait, and signals an `eventfd` when batches are done. libapsio then asks who is ready.
+- A parked request uses no thread and no message buffer, and does not count against `maxRequests`. A session can have 64.
+- `Tflush` ends it with `EINTR`. `Tclunk` of its fid ends a `Tread`, but not a `Tfsync`. The end of the session drops it.
+- A parked `Tfsync` still takes effect after the `Twrite`s before it.
+
+On Linux, only a signal that ends a program ends its wait. One that it handles, as Python does with Ctrl-C, has to wait for the
+answer. Linux also asks for the rest after a short answer, before the program gets anything. So `readAtOnce` of `events` has to
+[end the file once](filesystem-spec.md#queueqidevents-0444) after each, or a program would see a record only with the next one.
+
+**Without it**, as with an older libapsio, these waits would run on `Workers::files` with two limits: at most half of the `gpu-threads` may wait at
+once, and others get `EBUSY`. And each wait ends after 5 s, with `EAGAIN` for `Tfsync` or a [record that says so](filesystem-spec.md#queueqidevents-0444) for `events`.
+
+The end of a *wait* never changes the state of a queue. Only the supervisor decides that a *command* took too long.
+
+Clients with `+changes` can watch `queue/<qid>/fence` instead, which already needs no thread. `GpuFS::changesDescriptor` is
+an `eventfd` that is signaled when a watched queue completes a batch.
+
+---
+
+## 5. `GpuBackend`
+
+Backends are part of `9p-gpu-worker` only. They can block, and need not be able to cancel: the process is killed instead.
+
+```cpp
+class GpuBackend {
+public:
+    virtual ~GpuBackend() = default;
+
+    virtual auto info() -> Result<DeviceInfo> = 0;
+
+    /// Allocate and clear. The memory must be there when this returns, and not only when it is used first.
+    virtual auto allocBuffer(BufferId id, uint64 bytes, BufferFlags flags) -> Result<void> = 0;
+    virtual auto freeBuffer(BufferId id) -> Result<void> = 0;
+    virtual auto writeBuffer(BufferId id, uint64 offset, MemoryView src) -> Result<void> = 0;
+    virtual auto readBuffer(BufferId id, uint64 offset, MutableMemoryView dest) -> Result<void> = 0;
+
+    virtual auto buildProgram(ProgramId id, BuildRequest const& request) -> Result<BuildResult> = 0;
+    virtual auto destroyProgram(ProgramId id) -> Result<void> = 0;
+
+    virtual auto createQueue(QueueId id, QueueMode mode) -> Result<void> = 0;
+    virtual auto destroyQueue(QueueId id) -> Result<void> = 0;
+
+    /// Begin a batch that the daemon has checked. Each completed command is reported to the sink, on any thread.
+    virtual auto submit(QueueId id, CommandBatch const& batch, CompletionSink& sink) -> Result<void> = 0;
+};
+```
+
+A backend serves one context, so it needs no handles for contexts.
+
+1. **`MockBackend` (Phase 1, required for CI):** buffers in host memory, and built-in kernels: `vec_add`, `saxpy`, `copy`,
+   `fill`, `sleep_ms`, `hang` and `crash`. It runs **in the worker process too**, so that CI tests the path that kills it.
+2. **`OpenCLBackend` (Phase 3):** ROCm or Mesa Rusticl on AMD, and NVIDIA's OpenCL. It compiles OpenCL C, so clients need no
+   compiler. `clCreateBuffer` may allocate only at the first use: filling the buffer with zeros and waiting for that makes
+   the allocation real, reports `ENOMEM` in time, and clears what another context has left there.
+3. **`VulkanBackend` (Phase 6):** headless Vulkan compute with SPIR-V, for hosts without OpenCL.
+
+---
+
+## 6. Security and Quotas
+
+- **Never root:** the daemon refuses to start as root. Its user only needs the groups of the GPU's device nodes.
+- **TLS 1.3 with client certificates or pinned keys**, from libapsio, with reload on `SIGHUP`.
+- **One daemon, one user.** As with `apsiod`, several users have a gateway and a daemon each.
+- **New buffers are zero.** VRAM is not cleared between processes by every driver.
+
+Quotas are checked and charged before a worker is asked, and given back when the object or the worker is gone:
+
+| Setting | Limit for | Error |
+| --- | --- | --- |
+| `vram-mib` | Buffers of all contexts of **one share** in this daemon | `ENOMEM` |
+| `vram-per-context-mib` | Buffers of one context. By default, the limit of the share | `ENOMEM` |
+| `max-contexts` | Contexts of one share, those that are ending included | `ENOSPC` |
+| `max-buffers-per-context`, `max-programs-per-context`, `max-queues-per-context` | Objects of one context | `ENOSPC` |
+| `staging-mib` | Shared memory of one context: transfers, program sources, and waiting batches | They wait, or `ENOMEM` |
+| `memory-mib`, `reserve-mib` | Messages of clients, and the host's free memory, as in `apsiod` | The client waits or is closed |
+
+- **Daemons do not know of each other.** If several use one GPU, the administrator has to choose each `vram-mib` so that the
+  sum fits. Two shares of one daemon for the same device are refused at the start.
+- The driver's own VRAM for a context is not counted. Leave room for it: Phase 0 measures how much.
+- The memory of worker processes is not in `memory-mib`, but the `MemoryGuard` sees it. `max-contexts` limits it.
+
+---
+
+## 7. Clients
+
+### 7.1 Mounts
+
+Only `mount.9ps -o cache=none`, the Linux kernel's 9P client, is supported. `mount.9pfuse` is **not**: it goes through the
+kernel's page cache and relies on file sizes, so synthetic files would be empty or stale, as would buffers that the GPU has
+changed. It also opens files again after it lost its connection, and for `clone` that would mean a new, empty context. To
+support it, it would need `direct_io`, and would have to let open files fail after a lost connection.
+
+### 7.2 `lib9pgpu-client`
+
+A C++23 client library for `9P2000.L+ordered+changes` over TLS 1.3 or a Unix socket. `libstyxe` provides the messages. The
+connection, its TLS, tags, fids, pipelining and flow control have to be written: libapsio has no client to reuse.
+
+- Large `msize` of up to 16 MiB, and a window of parallel `Twrite`s or `Tread`s. The server works on 8 requests of a
+  session at once by default, so a larger window only helps to keep the connection busy.
+- It builds `9PGQ` batches, numbers them, and applies the [ordering rules](filesystem-spec.md#4-ordering-and-round-trips).
+- It never reconnects by itself: a context does not survive its connection, and the caller has to know.
+
+### 7.3 `lib9pgpu-ocl.so`, a minimal OpenCL ICD
+
+Installed through `/etc/OpenCL/vendors/9pgpu.icd`, and configured with `~/.config/9p-gpu/client.conf` or the file named by
+`NINEPGPU_CONFIG`.
+
+| OpenCL | `9p-gpu` |
+| --- | --- |
+| `clGetPlatformIDs`, `clGetDeviceIDs`, `clGetDeviceInfo` | Read `info` once. Its `cl-*` lines have what only OpenCL asks for |
+| `clCreateContext` / `clReleaseContext` | Open `clone` / `Tclunk` |
+| `clCreateBuffer` / `clReleaseMemObject` | `alloc` / `free` in `ctl` |
+| `clEnqueueWriteBuffer`, up to 64 KiB | `OP_WRITE_BUF` in the pending batch: ordered, and no round trip |
+| `clEnqueueWriteBuffer`, larger | Wait for batches that use the buffer, then `Twrite`s. Later batches wait for their answers |
+| `clEnqueueReadBuffer` | Flush, wait for the batches that write the buffer, then `Tread`s |
+| `clEnqueueMapBuffer` / `clEnqueueUnmapMemObject` | A copy in host memory: read when mapped for reading, written back when unmapped after writing |
+| `clEnqueueCopyBuffer`, `clEnqueueFillBuffer` | `OP_COPY_BUF`, `OP_FILL_BUF` |
+| `clCreateSubBuffer` | Kept by the client, and sent as the offset of `OP_SET_ARG_BUF` |
+| `clBuildProgram`, `clGetProgramBuildInfo` | `prog`, `source`, `build`, `log` |
+| `clSetKernelArg` | Kept by the client |
+| `clEnqueueNDRangeKernel`, with a global offset | `OP_BIND_PROG`, `OP_SET_ARG_*`, `OP_DISPATCH` in the pending batch |
+| `clFlush` | One `Twrite` of the batch |
+| `clFinish`, `clWaitForEvents` | The batch and a `Tfsync` in one flight, or `events` |
+| `clGetEventProfilingInfo` | Batches with the flag `PROFILE`, and `submitted_ns`, `start_ns`, `end_ns` of `events` |
+
+So 50 kernels in a row take one round trip, as long as the program does not wait or transfer large data in between.
+
+**In the first version:** in-order queues, buffers with `READ_WRITE`, `READ_ONLY`, `WRITE_ONLY`, `COPY_HOST_PTR`,
+`ALLOC_HOST_PTR` and `USE_HOST_PTR` (the last two as copies in host memory), programs from OpenCL C and from SPIR-V where
+the device supports it, and everything in the table. Functions for rectangles are done as several copies.
+
+**Not in it:** images, samplers, SVM, graphics interoperation, sub-devices, and out-of-order queues. A device must not
+announce what does not work.

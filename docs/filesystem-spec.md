@@ -1,0 +1,496 @@
+# 9P Synthetic GPU Filesystem Specification (v1)
+
+This document defines the synthetic directory tree, file formats, binary command stream, and 9P2000.L wire semantics
+exposed by `9p-gpud` via `libapsio` and `libkasofs`.
+
+## 1. Protocol Dialect & Mount Model
+
+- **Wire protocol:** `9P2000.L` (via `libstyxe` and `libapsio`).
+- **Recommended extensions:** `9P2000.L+ordered+changes` (see `libapsio`'s
+  [ordered requests](../../libapsio/docs/ordered-requests.md) and
+  [change notifications](../../libapsio/docs/change-news.md)). The Linux kernel's client (`v9fs`, via
+  `mount.9ps`) works without extensions, with more round trips. `mount.9pfuse` is
+  [not supported](architecture.md#71-mounts).
+- **Mount caching rule:** When mounting via Linux `v9fs`, clients **must** pass `-o cache=none`. Synthetic control,
+  clone, fence, and event files produce dynamic responses per `OpenFID` and must never be served from the client page
+  cache.
+- **Shares (following `apsiod`):** Each configured `share: <name> <backend>:<selector>` mounts one `GpuFS`
+  (`kasofs::TreeFilesystem`) instance at `/<name>` under the VFS root.
+  - Attaching with `aname = "gpu0"` roots the client directly at that GPU's synthetic tree.
+  - Attaching with `aname = ""` (root) exposes a read-only directory listing all configured GPU shares (`gpu0/`,
+    `gpu1/`, ...).
+- **Recommended `msize`:** 1 MiB to 16 MiB (`apsio::Server::BaseConfig::MaxMessageSize`). Larger `msize` directly
+  reduces per-message overhead during bulk VRAM transfers. The Linux kernel's client uses at most 1 MiB over a socket.
+- **Byte order:** All binary structures are **little-endian**, matching 9P2000.L.
+
+---
+
+## 2. Directory Tree Schema (Per Exported GPU Share)
+
+```text
+/                                   (0555 dir)  Share root (one physical or mock GPU)
+├── version                         (0444 file) Schema version string: "9p-gpu 1\n"
+├── info                            (0444 file) Static device capabilities (RFC 822 / libkvic key-value)
+├── stats                           (0444 file) Live GPU telemetry (RFC 822 / libkvic key-value)
+├── clone                           (0660 file) Plan 9 context allocator & lease handle
+└── ctx/                            (0550 dir)  Active execution contexts belonging to this daemon's user
+    └── <cid>/                      (0550 dir)  Context directory (decimal id, never reused)
+        ├── ctl                     (0660 file) Line-oriented context control & per-open reply channel
+        ├── status                  (0444 file) Current context state, VRAM usage, and last error detail
+        ├── mem/                    (0770 dir)  VRAM buffer objects
+        │   └── <bid>               (0660 file) Fixed-size seekable VRAM buffer (st_size = allocated bytes)
+        ├── prog/                   (0770 dir)  Compute programs / kernels
+        │   └── <pid>/              (0550 dir)  Program directory
+        │       ├── source          (0660 file) Program bytes (OpenCL C text or SPIR-V binary)
+        │       ├── build           (0660 file) Write build spec to compile; read build status
+        │       └── log             (0444 file) Compiler diagnostics and kernel/argument reflection
+        └── queue/                  (0770 dir)  Execution command queues (queue `0` created with context)
+            └── <qid>/              (0550 dir)  Queue directory
+                ├── ctl             (0660 file) Text queue control & simple debug dispatch
+                ├── submit          (0220 file) Binary command-buffer submission; Tfsync waits for completion
+                ├── fence           (0444 file) Latest completed batch sequence number ("<seq>\n"); watchable
+                └── events          (0444 file) Stream of completed fence records (40 bytes each)
+```
+
+### Naming & Identity Rules
+
+- `<cid>`, `<bid>`, `<pid>`, `<qid>` are increasing decimal integers (`1`, `2`, `3`, ...; the default queue
+  is `0`), and are not reused while the daemon runs. A context id has at most 26 bits, the others 25. They fit into the
+  64-bit fields of the binary formats. When they run out, `clone` or the command fails with `ENOSPC`.
+- Every synthetic node has a stable, unique `INode::fileId` that is never 0
+  ([encoded](architecture.md#41-inodefileid) from kind and ids), so `libkasofs` `TreeNodes` and 9P Qids never collide.
+- Symbolic links and hard links are unsupported (`EOPNOTSUPP`). Renames are unsupported (`EOPNOTSUPP`).
+- `Tunlinkat` / `Tremove` is supported on:
+  - `ctx/<cid>/mem/<bid>` — frees VRAM buffer `<bid>` (if no open fid pins it, or immediately upon last clunk).
+  - `ctx/<cid>/prog/<pid>` — destroys program `<pid>`.
+  - `ctx/<cid>/queue/<qid>` — destroys queue `<qid>` (except default queue `0` while context lives).
+
+### Truncation
+
+Shells open files with `O_TRUNC` for `>`, so that has to work where it makes sense:
+
+| File | Truncate to 0 | Any other size |
+| --- | --- | --- |
+| `ctl`, `build`, `queue/<qid>/ctl`, `submit` | Succeeds, and does nothing | `EOPNOTSUPP` |
+| `source` | Removes the source, and the program is `unbuilt` | `EOPNOTSUPP` |
+| `mem/<bid>` | `EOPNOTSUPP`: use `conv=notrunc` with `dd` | Succeeds only for the size that it has |
+
+This only changes memory of the daemon, so it may run on the server's thread.
+
+### Text files
+
+Text files and control files report a size of 0, as their content is made when they are opened. Clients have to read until
+they get 0 bytes, and must not rely on the size.
+
+---
+
+## 3. File Semantics & Formats
+
+### 3.1 `version` (0444)
+Fixed UTF-8 text:
+```text
+9p-gpu 1
+```
+
+### 3.2 `info` (0444)
+Read-only RFC 822 / `libkvic`-compatible key-value document describing device capabilities. Stable for the lifetime of
+the daemon.
+
+```text
+schema-version: 1
+backend: opencl
+vendor: Advanced Micro Devices, Inc.
+name: AMD Radeon RX 7900 XTX
+driver-version: 3625.0
+vram-total-bytes: 25769803776
+vram-limit-bytes: 8589934592
+compute-units: 96
+max-workgroup-size: 1024
+max-workgroup-dims: 1024 1024 1024
+max-local-mem-bytes: 65536
+max-alloc-bytes: 4294967296
+subgroup-size: 64
+formats: opencl-c spirv
+extensions: fp16 fp64 int64 atomics64
+buffer-offset-alignment: 128
+max-batch-bytes: 262144
+kernel-timeout-ms: 10000
+cl-device-version: OpenCL 3.0
+cl-device-max-clock-frequency: 2500
+```
+
+Lines that begin with `cl-` are there if the backend is `opencl`. Each is a property of `clGetDeviceInfo` under its own name,
+in lower case and with `-`, so that the OpenCL ICD can answer programs such as `clinfo`. `buffer-offset-alignment` is in
+bytes.
+
+### 3.3 `stats` (0444)
+Snapshot-on-open key-value telemetry for the GPU share:
+
+```text
+active-contexts: 2
+vram-allocated-bytes: 536870912
+vram-limit-bytes: 8589934592
+buffers-live: 14
+programs-live: 3
+queues-live: 2
+dispatches-total: 18420
+bytes-htod-total: 2147483648
+bytes-dtoh-total: 134217728
+timeouts-total: 0
+contexts-lost-total: 0
+workers-stuck: 0
+```
+
+### 3.4 `clone` (0660) — Context Allocation & Lease Handle
+Follows the Plan 9 `/net/tcp/clone` pattern:
+
+1. **`Tlopen` on `clone`** (mode `O_RDONLY` or `O_RDWR`):
+   - Checks the quota `max-contexts` (`ENOSPC` if it is reached).
+   - Starts a [worker process](architecture.md#3-the-worker-process) with a new GPU context `<cid>` and its queue `0`, on
+     another thread. `EIO` if it does not start within 10 s.
+   - Binds `<cid>` to this open file, which is the first lease of the context.
+2. **`Tread`** returns `"<cid>\n"` at offset 0, and 0 bytes past its end.
+3. **`Tclunk`**, or the end of the connection, gives the lease back. Without any open `clone` or `ctx/<cid>/ctl`:
+   - Waiting requests end with `ECANCELED`.
+   - The worker process is killed, and with it all work, buffers, programs and queues.
+   - `ctx/<cid>/` disappears at once. The quota is given back when the process has ended.
+
+Every open of `clone` makes a context, also one by `cat` or `grep -r`.
+
+#### When a client is gone
+
+- **It was killed, or closed its connection:** libapsio clunks all fids of the session at once.
+- **It is silent**, as after a loss of power or network: the server only notices when keepalive probes are not answered,
+  which can take about two and a half minutes. The context and its VRAM stay until then.
+
+#### Lost contexts
+
+If a command or build takes longer than its [limit](architecture.md#35-time-limits), or the worker ends by itself, the
+context is `lost`. Then `status` tells why, every other operation in it fails with `EIO`, and `<cid>` stays until its leases
+are closed. Nothing in it can be used again: open `clone` for a new one. Other contexts go on, unless the driver had to reset
+the GPU.
+
+### 3.5 `ctx/<cid>/ctl` (0660) & `ctx/<cid>/status` (0444)
+
+Opening `ctx/<cid>/ctl` also increments the context lease count (decremented on clunk), so a client may either hold
+`clone` open or hand off the lease to `ctx/<cid>/ctl`.
+
+Each open `ctl` has **its own reply** of up to 4 KiB. Every reply is a single `\n`-terminated line. A `Twrite` is one
+command, whatever its offset; its reply replaces the one before and resets the reply read position to 0. `Tread` returns
+the part of the reply that was not read yet, **whatever its offset**, and then 0 bytes. So a shell can write and read
+through one descriptor, whose position both move. Others who open `ctl` have replies of their own. A client must not
+send a `Tread` before it has the answer to the `Twrite`.
+
+#### Supported `ctl` commands (newline-terminated UTF-8)
+
+| Command | Effect | Reply | Error cases |
+| --- | --- | --- | --- |
+| `alloc <bytes> [flags]` | Allocates VRAM buffer `<bid>` of `<bytes>`, **filled with zeros** (optional flags: `rw` default, `ro`, `wo`) | `ok <bid>\n` | `EINVAL`, `ENOMEM`, `ENOSPC` |
+| `free <bid>` | Destroys VRAM buffer `<bid>` (or marks for destruction on last close) | `ok\n` | `ENOENT` |
+| `prog` | Creates a new empty program directory `prog/<pid>/` | `ok <pid>\n` | `ENOSPC` |
+| `free-prog <pid>` | Destroys program `<pid>` | `ok\n` | `ENOENT` |
+| `queue [in-order\|out-of-order]` | Creates a new command queue `queue/<qid>/` (default: `in-order`) | `ok <qid>\n` | `ENOSPC`, `EINVAL` |
+| `free-queue <qid>` | Destroys queue `<qid>` (`0` cannot be freed directly) | `ok\n` | `ENOENT`, `EBUSY` |
+| `destroy` | Ends context `<cid>` at once, whatever leases it has | `ok\n` | — |
+
+On command failure, `Twrite` returns the mapped POSIX `errno` **and** records a human-readable diagnostic in
+`ctx/<cid>/status` (`last-error: ...`).
+
+#### `ctx/<cid>/status` (0444)
+Snapshot-on-open key-value text:
+```text
+context-id: 1
+state: active
+lost-reason: none
+vram-allocated-bytes: 16777216
+buffers: 3
+programs: 1
+queues: 1
+last-error: none
+```
+`state` is `active` or `lost`. `lost-reason` is `none`, `kernel-timeout`, `build-timeout`, `worker-timeout`,
+`worker-exit` or `protocol`.
+
+### 3.6 `ctx/<cid>/mem/<bid>` (0660) — Seekable VRAM Buffer
+
+- **`Tgetattr`:** Reports `st_size == <allocated_bytes>`. Buffers are fixed-size after allocation (see
+  [truncation](#truncation)): allocate a new one instead.
+- **New buffers contain zeros**, never what another context has left there.
+- **Order against queues:** see [4](#4-ordering-and-round-trips). A transfer does not wait for batches, and batches do not wait
+  for it.
+- **`Twrite(offset, data)`:** Copies `data` into VRAM `[offset, offset + len)` on `Workers::files` via
+  `SharedContent::write`.
+  - Writing past `st_size` returns `EFBIG` (or `EINVAL` if `offset >= st_size`).
+  - Multiple concurrent `Twrite` requests at **disjoint offsets** are permitted and execute in parallel across
+    `Workers::files` (enabling full-rate pipelined uploads).
+  - Overlapping concurrent `Twrite`s to the same byte range have undefined ordering (caller must serialize).
+- **`Tread(offset, count)`:** Copies VRAM `[offset, min(offset + count, st_size))` to host buffer on `Workers::files`
+  via `SharedContent::read`.
+  - Reads `>= 128 KiB` are encrypted and sent off-thread via `Workers::sends` (kernel TLS when enabled).
+  - Reads at or past `st_size` return `0` bytes (EOF).
+- An `Rwrite` means that the data is in the buffer: batches submitted after the client has received it see the data.
+- **`Tfsync`** has nothing left to do and succeeds. Under `+ordered` it comes after all earlier `Twrite`s of the session, so
+  one answer tells that they are done, but not that they succeeded.
+- **Unlink:** `Tunlinkat` on `mem/<bid>` unlinks the name and frees VRAM as soon as all open fids and in-flight queue
+  references to `<bid>` finish.
+
+### 3.7 `ctx/<cid>/prog/<pid>/` — Compute Kernels
+
+1. **`source` (0660):**
+   - Write the complete kernel source (UTF-8 OpenCL C) or binary (SPIR-V module) via one or more `Twrite` calls.
+   - At most 16 MiB, kept in the context's shared memory (`staging-mib`).
+   - Writing to `source` after a successful build resets build state to `unbuilt`.
+2. **`build` (0660):**
+   - Writing a build specification line triggers compilation on `Workers::files` (`SharedContent::write`):
+     ```text
+     format=opencl-c options=-cl-fast-relaxed-math
+     ```
+     or for SPIR-V:
+     ```text
+     format=spirv entry=vec_add
+     ```
+   - A build that takes longer than `build-timeout-ms` ends the context, see [lost contexts](#lost-contexts).
+   - `Twrite` succeeds (`Rwrite`) if compilation succeeds, or fails with `EINVAL` if compilation fails (full compiler
+     output is always saved to `log`).
+   - Reading `build` returns:
+     ```text
+     state: ready
+     format: opencl-c
+     kernels: vec_add saxpy
+     ```
+     (or `state: failed` / `state: unbuilt`).
+3. **`log` (0444):**
+   - Contains compiler stdout/stderr diagnostics and, on successful build, kernel reflection metadata (kernel names,
+     argument count, argument types/address spaces when available from the backend).
+
+### 3.8 `ctx/<cid>/queue/<qid>/` — Command Submission & Synchronization
+
+#### Batches and their numbers
+
+Work is submitted in **batches**. Each has a number, `batch_seq`: 1 for the first one of a queue, and one more for each
+after it. This number is also what `fence` and `events` report. There are no others.
+
+- **The client numbers its batches** in `submit`. The server starts them in this order, **not** in the order in which they
+  arrive, as `Twrite`s that are sent together can overtake each other.
+- A batch can be up to 16 ahead of the next one that the queue needs. It waits for those before it. One that is further
+  ahead, or whose number was used already, fails with `EINVAL` and changes nothing.
+- `dispatch` in `queue/<qid>/ctl` takes the next number itself. So use a queue either with `dispatch` or with `submit`, and
+  from one client only.
+
+If a batch is refused or fails, **the queue is broken**: batches after it, including those that wait already, end with
+`ECANCELED`, as they may need its results. `reset` makes the queue usable again. A time limit or a GPU fault is worse: it
+ends the whole [context](#lost-contexts).
+
+#### `queue/<qid>/ctl` (0660)
+Text commands for shells and tests. Replies work as for [`ctl`](#35-ctxcidctl-0660--ctxcidstatus-0444) of the context.
+
+| Command | Effect |
+| --- | --- |
+| `dispatch <pid> <kernel> <gx> [gy gz] [--offset <ox> <oy> <oz>] [--local <lx> <ly> <lz>] --args <spec...>` | Submits a batch with one kernel (arguments: `buf:<bid>`, `u32:<v>`, `u64:<v>`, `f32:<v>`, `f64:<v>`, `local:<bytes>`). Replies `ok <batch_seq>\n`. |
+| `cancel` | Ends all requests that wait for this queue with `ECANCELED`. The work goes on. |
+| `reset` | Makes a broken queue usable again. Replies `ok <batch_seq>\n` with the number that the next batch must have. |
+
+To wait, use `fsync` on `submit`, as `sync FILE` does in a shell.
+
+#### `queue/<qid>/submit` (0220) — Binary Command Batches
+A `Twrite` is one whole batch, and its offset is ignored. `info` has the largest size, `max-batch-bytes`. It must also fit
+into a message: the kernel's client splits larger writes, and then each part is refused.
+
+##### Batch Header (24 bytes, little-endian)
+
+```text
+Offset  Size  Field
+0       4     magic       = "9PGQ" (0x51475039)
+4       2     version     = 1
+6       2     flags       = bit 0: PROFILE (report each command in events). Others must be 0
+8       4     cmd_count   = number of commands following header
+12      4     total_bytes = total byte length of header + all commands (must match Twrite size)
+16      8     batch_seq   = number of this batch in its queue, from 1
+```
+
+##### Command Record Framing (8-byte aligned)
+
+Each command starts with an 8-byte header followed by opcode-specific payload, padded to an 8-byte boundary:
+
+```text
+Offset  Size  Field
+0       2     opcode      Command opcode (see table below)
+2       2     flags       Must be 0
+4       4     length      Total bytes of this command record including 8-byte header (multiple of 8)
+```
+
+| Opcode | Name | Payload (after 8-byte record header) |
+| --- | --- | --- |
+| `0x0001` | `OP_BIND_PROG` | `prog_id[8]`, `entry_len[4]`, `reserved[4]`, `entry_utf8[entry_len]` (padded to 8B) |
+| `0x0002` | `OP_SET_ARG_BUF` | `arg_index[4]`, `reserved[4]`, `buf_id[8]`, `byte_offset[8]` (multiple of `buffer-offset-alignment`) |
+| `0x0003` | `OP_SET_ARG_SCALAR` | `arg_index[4]`, `value_len[4]`, `value_bytes[value_len]` (padded to 8B; e.g., 4B `u32`/`f32`, 8B `u64`/`f64`, or struct) |
+| `0x0004` | `OP_SET_ARG_LOCAL` | `arg_index[4]`, `reserved[4]`, `byte_size[8]` (shared/local workgroup memory) |
+| `0x0005` | `OP_DISPATCH` | `dim[4]` (1..3), `has_local[4]`, `offset_x/y/z[8]` each, `global_x/y/z[8]` each, `local_x/y/z[8]` each |
+| `0x0006` | `OP_BARRIER` | *(no payload)* — later commands see the effects of earlier ones. Only needed in an `out-of-order` queue |
+| `0x0007` | `OP_COPY_BUF` | `src_buf_id[8]`, `dst_buf_id[8]`, `src_off[8]`, `dst_off[8]`, `byte_len[8]` |
+| `0x0008` | `OP_FILL_BUF` | `dst_buf_id[8]`, `dst_off[8]`, `byte_len[8]`, `pattern_len[4]` (1,2,4,8,16), `reserved[4]`, `pattern[16]` |
+| `0x0009` | `OP_WRITE_BUF` | `dst_buf_id[8]`, `dst_off[8]`, `byte_len[4]` (1..65536), `reserved[4]`, `data[byte_len]` (padded to 8B) |
+
+- Reserved fields and padding must be 0. Arguments and the bound program hold for the rest of the batch, and not for the next.
+- OpenCL has no offset for a buffer argument, so the backend makes a sub-buffer from `byte_offset` to the end of the buffer.
+  That is why it has to be aligned.
+- **Batches of a queue start in order, and each after the one before has completed**, also in an `out-of-order` queue: there,
+  only the commands within a batch can overlap. Different queues are independent.
+- **Validation:** the daemon checks the whole batch when it arrives, and passes on all of it or nothing. Bad framing or
+  arguments give `EINVAL`, unknown objects `ENOENT`. If `batch_seq` was valid, a refused batch uses up its number and breaks
+  the queue.
+- **`Rwrite` means accepted**, not done. Objects that the batch names stay until it is done, even if they are freed.
+- **`Tfsync`** waits until all batches that were accepted before it are done. It fails with the first error if the queue is
+  broken, and with `EINVAL` if a number before an accepted batch is missing. With `+ordered`, it comes after all earlier
+  `Twrite`s, so a client can send batch and `Tfsync` together. It has to check both answers.
+
+#### `queue/<qid>/fence` (0444)
+Reading at offset `0` returns the number of the last batch that is done, whether it succeeded or not (`"42\n"`), and `"0\n"`
+before the first. This never waits.
+
+#### `queue/<qid>/events` (0444)
+A stream of records, from those that are made after it was opened. So open it before submitting. Each open file has its
+own position, and the offset of a `Tread` does not change it. `count` must be 40 or more, and only whole records are returned.
+
+```text
+Offset  Size  Field
+0       8     batch_seq     Number of the batch
+8       4     command       Index of the command in its batch, or 0xFFFFFFFF for the whole batch
+12      4     status        0 = OK, otherwise POSIX errno
+16      8     submitted_ns  When the GPU's driver got it
+24      8     start_ns      When it began
+32      8     end_ns        When it ended
+```
+
+- The times are from one clock of the device: only differences between them mean something. All are 0 if they are not known.
+- There is one record for each batch, and with `PROFILE` one for each command before it.
+- The queue keeps the last 1024 records. A reader that is further behind gets one with `status` `EOVERFLOW`, whose
+  `batch_seq` is the last batch that is done, and goes on from there.
+- **A `Tread` waits if there is no record.** A second one on the same open file meanwhile fails with `EBUSY`. It returns 0
+  bytes when the context ends. Waiting does nothing to the queue, however long it takes.
+- **After an answer with fewer bytes than `count`,** the next `Tread` of the same open file at exactly the offset where it
+  ended returns 0 bytes, once, and whatever its `count` is. The Linux kernel sends that one by itself, and gives the program
+  nothing [before it is answered](../../libapsio/docs/proposals/parked-requests.md#what-linux-does). Programs on a mount do not
+  notice. Clients that speak 9P themselves always read at offset 0, so for them 0 bytes only mean the end of the context.
+- Until libapsio has [parked requests](architecture.md#44-waiting-for-the-gpu), a wait ends after 5 s with a record of
+  `status` `EAGAIN`, whose `batch_seq` is the last batch that is done: read again.
+- **`9P2000.L+changes`:** clients can watch `queue/<qid>/fence` with bit 63 of `Tgetattr`, and read the news from `/changes`.
+  That tells them that batches are done, without a waiting read for each queue.
+
+---
+
+## 4. Ordering and Round Trips
+
+What may be sent without waiting for answers, with `9P2000.L+ordered`:
+
+| First | Then | Sent together? |
+| --- | --- | --- |
+| `Twrite(mem)` | `Twrite(mem)`, at other offsets | Yes, in any order of effect |
+| `Twrite(submit)` | `Twrite(submit)` | Yes: `batch_seq` decides the order |
+| `Twrite(submit)` | `Tfsync(submit)` | Yes: the `Tfsync` covers it |
+| `Twrite(mem)` | `Twrite(submit)` of a batch that uses the data | **No:** wait for all `Rwrite`s, or use `OP_WRITE_BUF` |
+| `Twrite(submit)` | `Twrite(mem)` or `Tread(mem)` of a buffer that the batch uses | **No:** wait until the batch is done |
+| `Tfsync(submit)` | `Tread(mem)` of its results | **No:** wait for `Rfsync`, as reads can overtake it |
+
+Reading or writing a buffer while a batch uses it gives undefined content, but harms nothing else.
+
+### Pattern A: Upload → Compute → Download
+
+```text
+Flight 1 (Upload):
+  Twrite(mem/1, off=0,    1 MiB)  ─┐
+  ...                              ├─ in parallel on Workers::files
+  Twrite(mem/1, off=15MiB, 1 MiB) ─┘
+  <-- wait for all Rwrite, and check them
+
+Flight 2 (Compute + Wait):
+  Twrite(queue/0/submit, batch_seq=1, [bind, args, dispatch × N])
+  Tfsync(queue/0/submit)           ── waits until batch 1 is done
+  <-- wait for Rwrite and Rfsync, and check both
+
+Flight 3 (Download):
+  Tread(mem/2, off=0,    1 MiB)   ─┐
+  ...                              ├─ in parallel; encrypted on Workers::sends
+  Tread(mem/2, off=15MiB, 1 MiB)  ─┘
+  <-- receive all Rread(mem/2)
+```
+
+That is **3 round trips** of waiting, however many kernels the batch has, in addition to the time for transfers and the GPU.
+It assumes that the connection is kept busy. The server works on a limited number of requests of a session at once (8 by
+default), so with small messages on a fast network, a large transfer waits for more round trips.
+
+### Pattern B: Steady State (Resident Weights)
+
+The weights stay in VRAM, and each step only has a small input of up to 64 KiB for each `OP_WRITE_BUF`:
+
+- **Flight 1:** `Twrite(submit, [OP_WRITE_BUF input, bind, args, dispatch × N])` and `Tfsync(submit)`.
+- **Flight 2:** `Tread` of the output.
+
+That is **2 round trips** for each step. Larger inputs need one more. To hide them, upload the next input into a second buffer
+while the GPU works on the first.
+
+---
+
+## 5. End-to-End Shell Walkthrough
+
+```bash
+# Mount exported GPU over TLS 1.3 (cache=none is mandatory for synthetic files)
+sudo mount -t 9ps gpuhost.lan:/gpu0 /mnt/gpu0 \
+    -o port=5641,cert=$HOME/.certs/me.crt,key=$HOME/.certs/me.key,ca=$HOME/.certs/ca.crt,cache=none
+
+# Inspect device capabilities
+cat /mnt/gpu0/info
+
+# Allocate a leased context and keep fd 3 open for its lifetime
+exec 3< /mnt/gpu0/clone
+read -r cid <&3
+ctx="/mnt/gpu0/ctx/$cid"
+
+# Allocate three 4 MiB VRAM buffers (A, B, C). Replies are read through the same descriptor
+exec 4<> "$ctx/ctl"
+printf 'alloc 4194304\n' >&4; read -r _ buf_a <&4
+printf 'alloc 4194304\n' >&4; read -r _ buf_b <&4
+printf 'alloc 4194304\n' >&4; read -r _ buf_c <&4
+
+# Upload input vectors directly into VRAM. Buffers can not be truncated, hence conv=notrunc
+dd if=a.bin of="$ctx/mem/$buf_a" bs=1M conv=notrunc status=none
+dd if=b.bin of="$ctx/mem/$buf_b" bs=1M conv=notrunc status=none
+
+# Create and compile an OpenCL C kernel
+printf 'prog\n' >&4; read -r _ pid <&4
+cat vec_add.cl > "$ctx/prog/$pid/source"
+printf 'format=opencl-c\n' > "$ctx/prog/$pid/build" || cat "$ctx/prog/$pid/log"
+
+# Dispatch 1,048,576 work-items, and wait for completion with fsync(2)
+printf 'dispatch %s vec_add 1048576 --args buf:%s buf:%s buf:%s\n' \
+    "$pid" "$buf_a" "$buf_b" "$buf_c" > "$ctx/queue/0/ctl"
+sync "$ctx/queue/0/submit" || cat "$ctx/status"
+
+# Read results back from VRAM
+dd if="$ctx/mem/$buf_c" of=c.bin bs=1M status=none
+
+# Close both leases: the context ends, and all of its VRAM is freed
+exec 4>&-
+exec 3<&-
+```
+
+Until libapsio has parked requests, `sync` fails with `EAGAIN` if the kernel takes more than 5 s. Run it again then.
+
+---
+
+## 6. Error Mapping
+
+| Condition | 9P `Rlerror` (`errno`) | Notes |
+| --- | --- | --- |
+| Unknown command, malformed binary batch, invalid offset/args, shader compile error | `EINVAL` | Detailed text written to `ctx/<cid>/status` or `prog/<pid>/log` |
+| Unknown context, buffer, program, queue, or kernel entry name | `ENOENT` | — |
+| Write past buffer `st_size` or source limit | `EFBIG` | — |
+| Quota exceeded (`max-contexts`, `max-buffers-per-context`, etc.) | `ENOSPC` | — |
+| VRAM budget (`vram-mib`, `vram-per-context-mib`) or host staging RAM exhausted | `ENOMEM` | Checked before calling backend allocator |
+| Operation unsupported on node (e.g., most sizes of `truncate`, `symlink`, `rename`, freeing queue `0`) | `EOPNOTSUPP` / `EBUSY` | — |
+| A batch failed, or one before it, and the queue was not `reset` | `ECANCELED`, or the first error | For `Tfsync` of `submit` |
+| A time limit, a GPU fault, or the end of the worker | `EIO` | The context is `lost`, `status` has the reason |
+| Wait ended by `cancel`, `destroy`, or the end of the context | `ECANCELED` | `events` returns 0 bytes |
+| Too many requests wait for the GPU | `EBUSY` | With parked requests, more than 64 of a session |
+| The client has given up a parked request with `Tflush` | `EINTR` | — |
+| The GPU is still at work after 5 s | `EAGAIN` | Only until libapsio has parked requests. Ask again |
