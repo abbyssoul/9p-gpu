@@ -70,7 +70,8 @@ Members of `Daemon` are destroyed in this order:
 - **A kernel can not be stopped from inside its process.** OpenCL has no call that aborts a running kernel. A time limit
   could only end the *wait*: the kernel would keep the GPU, its VRAM and a thread of the daemon.
 - **The same holds for a compiler** that does not end: `clBuildProgram` can not be cancelled.
-- **A GPU fault can end the process.** ROCm's runtime is reported to abort it, which in the daemon would disconnect everyone.
+- **A GPU fault can end the process.** ROCm's runtime [does](gpu-process-spike.md#23-invalid-memory), which in the daemon would
+  disconnect everyone.
 - **Kernels and compilers run what clients send.** They must not share an address space with the daemon's TLS keys.
 - **Contexts get separate GPU address spaces**, as each is a process of its own.
 
@@ -131,8 +132,8 @@ connections survive. Phase 0 finds out which drivers do this.
 
 **Until the limit, a kernel that hangs can stop all contexts on the GPU.** On Intel, [another process waited until it was
 killed](gpu-process-spike.md#11-sigkill-with-a-buffer-of-256-mib-beside-a-neighbour). So where clients do not trust each other,
-`kernel-timeout-ms` should be as short as their longest command allows. And a kernel that accesses invalid memory need not
-fail: there, it goes on with zeros, and the client gets no error.
+`kernel-timeout-ms` should be as short as their longest command allows. ROCm never ends a hang by itself. And a kernel that
+accesses invalid memory need not fail: on Intel it goes on with zeros, and the client gets no error.
 
 ### 3.6 Confinement
 
@@ -272,8 +273,11 @@ A backend serves one context, so it needs no handles for contexts.
 1. **`MockBackend` (Phase 1, required for CI):** buffers in host memory, and built-in kernels: `vec_add`, `saxpy`, `copy`,
    `fill`, `sleep_ms`, `hang` and `crash`. It runs **in the worker process too**, so that CI tests the path that kills it.
 2. **`OpenCLBackend` (Phase 3):** ROCm or Mesa Rusticl on AMD, and NVIDIA's OpenCL. It compiles OpenCL C, so clients need no
-   compiler. `clCreateBuffer` may allocate only at the first use: filling the buffer with zeros and waiting for that makes
-   the allocation real, reports `ENOMEM` in time, and clears what another context has left there.
+   compiler. New buffers are filled with zeros, which clears what another context has left there. That does **not** report
+   `ENOMEM` in time: on AMD, the drivers [use the host's memory](gpu-process-spike.md#25-buffers-until-memory-runs-out) when the
+   GPU's is full. Only the quotas prevent that.
+   **ROCm is the choice for AMD.** With Rusticl, a kernel that hangs can [spoil the results of other
+   contexts](gpu-process-spike.md#22-a-hang-that-nobody-kills-for-15-s), and both are told that all went well.
 3. **`VulkanBackend` (Phase 6):** headless Vulkan compute with SPIR-V, for hosts without OpenCL.
 
 ---

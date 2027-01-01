@@ -3,19 +3,30 @@
 This document has the measurements of the throwaway Phase 0 spike ([spike/](../spike/)). It checks what
 [architecture.md](architecture.md#3-the-worker-process) expects of one `9p-gpu-worker` process for each context.
 
-> **Status:** measured on **Intel Iris Xe (NEO)**, except for memory that runs out and for a kernel that hangs for longer than
-> 0.5 s. **AMD** and **NVIDIA** are still to be measured, and Phase 0 is open until then.
+> **Status:** measured on **Intel Iris Xe (NEO)** and on an **AMD Radeon RX 6400**, there with ROCm and with Mesa's Rusticl.
+> **NVIDIA** is still to be measured, and Phase 0 is open until then.
 
-| Question | Intel | AMD | NVIDIA |
-| --- | --- | --- | --- |
-| Is a killed process gone, and its memory back, within 5 s? | **Yes**, 256 MiB in 8 to 123 ms | — | — |
-| Does that disturb others on the GPU? | **No**, but [a kernel that hangs does](#11-sigkill-with-a-buffer-of-256-mib-beside-a-neighbour) | — | — |
-| Does the driver reset the GPU? | Not within 0.5 s. **Open** for longer | — | — |
-| What does an access to invalid memory do? | **Nothing, not even an error** | — | — |
-| What does a context cost? | 38 to 47 MiB of the host, 30 ms to start | — | — |
-| Does an error come in time when memory runs out? | **Open**, can not be tried safely | — | — |
-| Does the copy through shared memory cost too much? | **No**, if the processor is not busy | — | — |
-| Does Landlock work? | **Yes**, with three paths | — | — |
+| Question | Intel, NEO | AMD, ROCm | AMD, Rusticl | NVIDIA |
+| --- | --- | --- | --- | --- |
+| Is a killed process gone, and its memory back, within 5 s? | **Yes**, in 8 to 123 ms | **Yes**, in 19 to 40 ms | **Yes**, but up to 1.7 s after a long kernel | — |
+| Does that disturb others on the GPU? | No | No | **Yes: wrong results**, after a hang that fills the GPU | — |
+| How long does a hang stop the others? | Until it is killed | Until it is killed, if it fills the GPU | 2 s, if it fills the GPU | — |
+| Does the driver stop a hang by itself? | Not within 0.5 s. Open for longer | **No**, not in 15 s | **Yes**, after 2 s, and reports success | — |
+| What does an access to invalid memory do? | Nothing, no error | **Ends the process** (`SIGABRT`) after 1 s | 2 s of waiting, then success is reported | — |
+| Host memory of a context | 38 to 47 MiB | 27 MiB | 59 to 62 MiB | — |
+| Memory of the GPU for a context | Hardly any | **about 155 MiB** | 14 to 24 MiB | — |
+| Does an error come when the GPU's memory is full? | Open | **No**, the host's is used | **No**, the host's is used | — |
+| Is the copy through shared memory fast enough? | Yes, if the processor is not busy | Yes, 2.7 GiB/s and more | Yes, 1.5 GiB/s and more | — |
+| Does Landlock work? | Yes, three paths | Yes, four | Yes, three | — |
+
+**What follows for the design:**
+
+1. `SIGKILL` holds what the [worker process](architecture.md#3-the-worker-process) promises, with all three drivers.
+2. **On AMD, use ROCm when clients do not trust each other.** With Rusticl, one client can make the results of another wrong,
+   and nobody is told.
+3. Nothing but `vram-mib` limits the GPU's memory: the drivers on AMD give no error when it is full. It has to leave room for
+   what each context takes by itself, with ROCm 155 MiB.
+4. `kernel-timeout-ms` is how long one client can stop the others. Only `9p-gpud` ends a hang with ROCm.
 
 ## How to Run on Another Host
 
@@ -131,20 +142,99 @@ then compiles and runs a kernel, and checks the result. Landlock has ABI v7 here
 
 ---
 
-## 2. AMD GPU (ROCm / Mesa Rusticl) — *pending*
+## 2. AMD Radeon RX 6400 — ROCm and Mesa Rusticl
 
-What to look for, besides the table at the top:
-- `hang`, also with `--hang-ms 15000`: does `amdgpu` reset the whole GPU, and what happens to the neighbour?
-- Invalid memory: ROCm's runtime is reported to abort the process.
-- Memory that runs out: `amdgpu` can move buffers to the host. The test shows VRAM and the sum with that.
-- Landlock: `/dev/kfd` and `/sys/class/kfd`.
+### Environment
+- **OS / Kernel:** Ubuntu 26.10, Linux 7.3.0-27-generic (`x86_64`), Core i7-14700. A server without a screen, and quiet
+- **GPU:** AMD Navi 24 `[Radeon RX 6400]` (`1002:743f`, 12 CUs, 4 GiB of GDDR6). An Intel GPU is in the same computer
+- **ROCm:** Ubuntu's `rocm-opencl-icd` 10.0, driver `3581.0 (HSA1.1,LC)`. AMD does not support this card, but it works, also
+  without `HSA_OVERRIDE_GFX_VERSION`. All results below are without it
+- **Rusticl:** Mesa 26.2.4 with `RUSTICL_ENABLE=radeonsi`. It warns that Ubuntu's `libclc` lacks Mesa's patches
+- **Memory probe:** `mem_info_vram_used` and `mem_info_gtt_used` of the card. Back means within 8 MiB
+- **The card needs `amdgpu.runpm=0` in this computer.** Otherwise the kernel cuts its power when it is idle, and it does not
+  come back until the next boot: `retraining failed`, then `resume failed (-110)`. The bus also reported 27 errors that it
+  corrected during the tests
+
+### 2.1 `SIGKILL` with a buffer of 256 MiB, beside a neighbour
+
+Lowest and highest of at least three runs. Each process was gone after 7 to 28 ms, with both drivers.
+
+| State when killed | ROCm: memory back | Neighbour's longest round | Rusticl: memory back | Neighbour's longest round |
+| --- | ---: | ---: | ---: | ---: |
+| `idle` | 22 to 26 ms | 1 to 3 ms | 20 to 21 ms | 2 ms |
+| `transfer` | 29 to 40 ms | 10 to 15 ms | 30 to 39 ms | 33 to 39 ms |
+| `compile` | 20 to 22 ms | 1 to 2 ms | 21 to 22 ms | 1 to 4 ms |
+| `long-kernel` | 24 to 36 ms | 385 to 387 ms | **1.6 to 1.7 s** | 749 to 824 ms |
+| `hang`, 1,024 work items | 21 to 30 ms | 1 to 3 ms | **1.5 to 1.6 s** | 1 to 2 ms |
+| `hang` that fills the GPU | 19 to 29 ms | 494 to 500 ms | **1.5 s** | **2.0 s** |
+
+- With Rusticl, the kernel driver first waits for what the process had begun, and resets that queue after 2 s.
+- A small hang leaves room for others on this GPU. One that fills it stops them, as on Intel.
+
+### 2.2 A hang that nobody kills for 15 s
+
+- **ROCm:** it ran for all of the 15 s, and the neighbour waited for as long. Then it was killed, and the neighbour went on with
+  right results. Nothing in the kernel's log.
+- **Rusticl:** after 2 s the kernel's log has `ring comp_1.1.0 timeout`, a reset of that queue, and `device wedged, but no
+  recovery needed`. **`clFinish` of the kernel that hung returned `CL_SUCCESS`.**
+
+**With Rusticl, a hang that fills the GPU can spoil the work of others.** In 3 of 5 runs the neighbour's kernel, which only
+waited for its turn, was stopped as well. It too was told `CL_SUCCESS`, and its results were wrong. With ROCm that did not
+happen in 5 runs. Killing the process after 500 ms does not help: it happened in two of those 3 runs.
+
+### 2.3 Invalid memory
+
+Writes and reads, at an address that belongs to nothing and at 8 GiB past a buffer. The kernel's log has a `page fault` for
+each, and the neighbour was not disturbed.
+
+- **ROCm** ends the process with `SIGABRT` after 1.1 s. So it is right that the daemon does not load it.
+- **Rusticl** waits for 2 s, until the queue is reset. Then `clFinish` returns `CL_SUCCESS`, although after a read the rest of the
+  kernel did not run.
+
+### 2.4 Cost of a context
+
+| | Ready after | Private host memory, from the second on | Memory of the GPU |
+| --- | ---: | ---: | ---: |
+| ROCm, idle | 31 to 57 ms | 27 MiB | 154 MiB |
+| ROCm, after one kernel | 30 to 95 ms | 27 MiB | 156 MiB |
+| Rusticl, idle | 44 to 51 ms | 59 MiB | 14 to 16 MiB |
+| Rusticl, after one kernel | 53 to 143 ms | 61 to 62 MiB | 22 to 26 MiB |
+
+`max-contexts: 16` would take 2.4 GiB of the GPU with ROCm, more than half of this card.
+
+### 2.5 Buffers until memory runs out
+
+Buffers of 256 MiB were made and filled, up to 125% of the card's memory. **Neither driver gave an error.** What did not fit went
+to the memory of the host, and all content was there when it was read. ROCm's part of that is not even in
+`mem_info_gtt_used`. So to fill new buffers with zeros clears them, but does not tell that memory is short.
+
+### 2.6 Transfers
+
+Median of 7 runs in GiB/s, direct and through the `memfd`. These differ less between runs than on the laptop.
+
+| Chunk | ROCm, to the GPU | From the GPU | Rusticl, to the GPU | From the GPU |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 MiB | 5.8, `memfd` 4.4 | 6.2, `memfd` 4.7 | 5.1, `memfd` 4.5 | 2.1, `memfd` 1.5 |
+| 4 MiB | 6.0, `memfd` 2.9 | 6.3, `memfd` 2.7 | 5.2, `memfd` 4.3 | 2.9, `memfd` 2.9 |
+| 16 MiB | 6.1, `memfd` 3.0 | 6.5, `memfd` 3.1 | 5.2, `memfd` 4.2 | 3.0, `memfd` 1.7 |
+
+All are above the 1.16 GiB/s of 10 GbE. Chunks of 1 MiB lose the least with ROCm.
+
+### 2.7 Landlock
+
+ABI v11. TCP, abstract sockets and signals were denied, and a secret file, with both drivers.
+
+- **Rusticl:** `/lib`, `/etc/OpenCL`, `/dev/dri`. It complains that it can not read `/sys`, and works.
+- **ROCm:** `/lib`, `/dev/dri`, `/dev/kfd`, and read `/sys/devices/virtual`, where the list of GPUs is. It was unpacked to a
+  directory of its own here, which had to be allowed too. Installed, it needs `/etc/OpenCL` instead.
+
+---
 
 ## 3. NVIDIA GPU (proprietary / open kernel modules) — *pending*
 
 - `hang` as above. The kernel's log has lines with `Xid`.
 - VRAM of a context without buffers, so that the advice for `vram-mib` is right.
-- Memory that runs out: does `clCreateBuffer` already fail, or the first use?
+- Memory that runs out: does `clCreateBuffer` already fail, or the first use, or nothing as on AMD?
 - Landlock: `/dev/nvidia*`, and `/proc/driver/nvidia`.
 
-The probes for both (sysfs and NVML) were only tested with stand-ins for these drivers. If one does not see a buffer, the
-spike says so.
+The probe for it (NVML) was only tested with a stand-in. If it does not see a buffer, the spike says so.

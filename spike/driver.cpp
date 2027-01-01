@@ -18,6 +18,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -499,6 +500,8 @@ testCost(Options const& o, Probe const& probe) {
 			          << pm.pssKiB / 1024 << " private=" << pm.privateKiB / 1024 << " MiB | of the GPU: fdinfo="
 			          << pm.drmResidentKiB / 1024 << " MiB, all together=" << mib(probe.used(), base) << " MiB\n";
 		}
+		procs.clear();
+		std::this_thread::sleep_for(std::chrono::seconds(2));  // Their memory comes back later than they end
 	}
 }
 
@@ -576,22 +579,28 @@ testKill(Options const& o, Probe const& probe) {
 		std::cout << "  neighbour alone: " << neighbor->end() << "\n";
 	}
 
-	struct Scenario { std::string mode; int runMs; };
+	struct Scenario { std::string mode; int runMs; std::string items; };
 	std::vector<Scenario> scenarios;
-	if (o.test != "hang") { scenarios = {{"idle", 100}, {"transfer", 300}, {"compile", 250}, {"long-kernel", 400}}; }
-	if (!o.skipHang) { scenarios.push_back({"hang", o.hangMs}); }
+	if (o.test != "hang") { scenarios = {{"idle", 100, ""}, {"transfer", 300, ""}, {"compile", 250, ""}, {"long-kernel", 400, ""}}; }
+	if (!o.skipHang) { 
+		scenarios.push_back({"hang", o.hangMs, "1024"});
+		scenarios.push_back({"hang", o.hangMs, "1048576"});  // Enough to fill any GPU, so that nothing runs beside it
+	}
 
 	for (auto const& sc : scenarios) {
+		auto const name = sc.mode + (sc.items == "1048576" ? " full" : "");
 		auto const base = probe.used();
-		auto wp = spawn(o, sc.mode, {std::to_string(o.vramBytes)});
+		std::vector<std::string> args = {std::to_string(o.vramBytes)};
+		if (!sc.items.empty()) { args.push_back(sc.items); }
+		auto wp = spawn(o, sc.mode, args);
 		auto why = wp ? expect(*wp, spike::MsgKind::Ready, 20000) : std::string("not started");
 		if (neighbor) { neighbor->begin(); }
 		if (why.empty() && sc.mode != "idle") { why = expect(*wp, spike::MsgKind::Running, 20000); }
-		if (!why.empty()) { problem(sc.mode + ": " + why); continue; }
+		if (!why.empty()) { problem(name + ": " + why); continue; }
 		std::this_thread::sleep_for(std::chrono::milliseconds(sc.runMs));
 
 		auto const k = killAndMeasure(*wp, probe, base);
-		std::cout << "  [" << std::left << std::setw(11) << sc.mode << "] killed after " << sc.runMs << " ms: gone="
+		std::cout << "  [" << std::left << std::setw(11) << name << "] killed after " << sc.runMs << " ms: gone="
 		          << (k.isGone ? "yes" : "NO") << " after " << k.exitMs << " ms | memory +" << k.roseMiB << " MiB, back="
 		          << (k.isReturned ? "yes" : "NO") << " after " << k.returnMs << " ms, left " << k.leftMiB << " MiB";
 		std::optional<Neighbor::Window> w;
@@ -600,9 +609,9 @@ testKill(Options const& o, Probe const& probe) {
 			std::cout << " | neighbour: " << *w;
 		}
 		std::cout << "\n";
-		judge(sc.mode, *wp, k, o.vramBytes);
+		judge(name, *wp, k, o.vramBytes);
 		if (w) {
-			judge(sc.mode, *w);
+			judge(name, *w);
 			if (w->died || w->err != 0 || w->recoveryMs < 0) { startNeighbor(); }
 		}
 	}
@@ -677,6 +686,7 @@ testAlloc(Options const& o, Probe const& probe) {
 		          << (m->status != 0 ? "then an ERROR: " : "LIMIT OF THE TEST, no error: ") << m->text
 		          << "\n               the GPU has +" << mib(probe.used(), base) << " MiB, of them in VRAM +"
 		          << mib(probe.usedVram(), baseVram) << " MiB | fdinfo=" << pm.drmResidentKiB / 1024 << " MiB\n";
+		if (!std::string_view{m->text}.ends_with("content=0")) { problem(mode + ": success was reported, but content is missing"); }
 		if (hasNeighbor) {
 			auto const w = neighbor.end();
 			std::cout << "               neighbour: " << w << "\n";
@@ -686,7 +696,9 @@ testAlloc(Options const& o, Probe const& probe) {
 		std::cout << "               killed: gone after " << k.exitMs << " ms, memory back=" << (k.isReturned ? "yes" : "NO")
 		          << " after " << k.returnMs << " ms\n";
 		if (!k.isGone || !k.isReturned) { problem(mode + ": not all came back"); }
-		if (mode == "alloc-zero" && m->status == 0) {
+		if (m->status == 0 && !o.isUnified && m->val1 > o.globalMemBytes) {
+			std::cout << "               NO ERROR, although this is more than the GPU has\n";
+		} else if (mode == "alloc-zero" && m->status == 0) {
 			problem("whether an error comes in time when memory runs out is NOT ANSWERED: the limit of the test came first");
 		}
 	}
@@ -788,7 +800,7 @@ struct Confinement {
 		// Nothing else of this process's environment, as architecture.md demands
 		std::vector<std::string> env = {"HOME=" + cache, "TMPDIR=" + cache, "XDG_CACHE_HOME=" + cache, "NEO_CACHE_DIR=" + cache,
 		                                "MESA_SHADER_CACHE_DIR=" + cache, "CUDA_CACHE_PATH=" + cache};
-		for (char const* const name : {"LD_LIBRARY_PATH", "OCL_ICD_VENDORS", "RUSTICL_ENABLE"}) {
+		for (char const* const name : {"LD_LIBRARY_PATH", "OCL_ICD_VENDORS", "RUSTICL_ENABLE", "HSA_OVERRIDE_GFX_VERSION"}) {
 			if (auto const* const value = std::getenv(name)) { env.push_back(std::string(name) + "=" + value); }
 		}
 		auto wp = spawnWorker(o.worker, "landlock", o.platform, o.device,
@@ -823,6 +835,8 @@ testLandlock(Options const& o) {
 		"w/dev/shm", "w/dev/null", "r/dev/urandom"}) {
 		if (fs::exists(rule + 1)) { rules.emplace_back(rule); }
 	}
+
+	if (auto const* const extra = std::getenv("SPIKE_ALLOW")) { rules.push_back(std::string("r") + extra); }  // A driver elsewhere
 
 	Confinement const confined;
 	bool withScopes = true;
@@ -889,9 +903,12 @@ testSelf(Options const& o, Probe const& probe) {
 		}
 	}
 	{
-		auto wp = spawn(o, "fault", {std::to_string(16ULL << 20), "wild-write"});
-		std::this_thread::sleep_for(std::chrono::milliseconds(1500));
-		if (wp) { expect(*wp, spike::MsgKind::Ready, 1000); check("a worker that had finished before it was killed", !killAndMeasure(*wp, probe, probe.used()).early.empty()); }
+		auto wp = spawn(o, "info");  // It answers and ends by itself
+		if (wp && expect(*wp, spike::MsgKind::InfoReply, 20000).empty() && wp->waitExit(10000)) {
+			check("a worker that had finished before it was killed", !killAndMeasure(*wp, probe, probe.used()).early.empty());
+		} else {
+			problem("self test: no worker that finishes");
+		}
 	}
 	for (bool const isKilled : {false, true}) {
 		Neighbor neighbor;

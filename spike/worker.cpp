@@ -472,7 +472,7 @@ __kernel void burn(__global uint* out, uint n, uint iters) {
 }
 
 int
-runHang(int sockFd, ClEnv& env, size_t vramBytes) {
+runHang(int sockFd, ClEnv& env, size_t vramBytes, cl_uint n) {
 	cl_int err = CL_SUCCESS;
 	cl_mem buf = allocZeroedBuffer(env, vramBytes, err);
 	if (!buf) {
@@ -503,7 +503,6 @@ __kernel void hang_forever(__global volatile uint* buf, uint n) {
 		return 1;
 	}
 	cl_kernel kern = clCreateKernel(prog, "hang_forever", &err);
-	cl_uint const n = 1024;
 	clSetKernelArg(kern, 0, sizeof(cl_mem), &buf);
 	clSetKernelArg(kern, 1, sizeof(cl_uint), &n);
 
@@ -716,8 +715,8 @@ runAllocTest(int sockFd, ClEnv& env, bool zeroFill, size_t chunkBytes, size_t ma
 			break;
 		}
 		if (zeroFill) {
-			uint32_t const zero = 0;
-			err = clEnqueueFillBuffer(env.queue, buf, &zero, sizeof(zero), 0, chunkBytes, 0, nullptr, nullptr);
+			uint32_t const mark = static_cast<uint32_t>(i) + 1;  // So that it can be told whether it is there
+			err = clEnqueueFillBuffer(env.queue, buf, &mark, sizeof(mark), 0, chunkBytes, 0, nullptr, nullptr);
 			if (err == CL_SUCCESS) {
 				err = clFinish(env.queue);
 			}
@@ -732,14 +731,24 @@ runAllocTest(int sockFd, ClEnv& env, bool zeroFill, size_t chunkBytes, size_t ma
 		bufs.push_back(buf);
 	}
 
+	// A driver can report success for what it did not do
+	size_t lost = 0;
+	for (size_t i = 0; zeroFill && i < bufs.size(); ++i) {
+		uint32_t ends[2]{};
+		bool const isRead =
+			clEnqueueReadBuffer(env.queue, bufs[i], CL_TRUE, 0, 4, &ends[0], 0, nullptr, nullptr) == CL_SUCCESS &&
+			clEnqueueReadBuffer(env.queue, bufs[i], CL_TRUE, chunkBytes - 4, 4, &ends[1], 0, nullptr, nullptr) == CL_SUCCESS;
+		if (!isRead || ends[0] != i + 1 || ends[1] != i + 1) { ++lost; }
+	}
+
 	spike::Msg done{};
 	done.kind   = spike::MsgKind::Done;
 	done.status = failErr;
 	done.val0   = bufs.size();                  // chunks succeeded
 	done.val1   = bufs.size() * chunkBytes;     // bytes succeeded
 	done.val2   = failStep;
-	std::snprintf(done.text, sizeof(done.text), "stage=%s err=%s chunks=%zu/%zu",
-	              failStage.c_str(), clErrName(failErr).c_str(), bufs.size(), maxChunks);
+	std::snprintf(done.text, sizeof(done.text), "stage=%s err=%s chunks=%zu/%zu, without their content=%zu",
+	              failStage.c_str(), clErrName(failErr).c_str(), bufs.size(), maxChunks, lost);
 	spike::sendMsg(sockFd, done);
 
 	// Wait for driver to inspect RSS/VRAM before releasing.
@@ -975,7 +984,8 @@ main(int argc, char** argv) {
 	}
 	if (mode == "hang") {
 		size_t const bytes = argc >= 6 ? std::strtoull(argv[5], nullptr, 10) : (64ULL << 20);
-		return runHang(sockFd, env, bytes);
+		auto const items = argc >= 7 ? std::strtoul(argv[6], nullptr, 10) : 1024UL;
+		return runHang(sockFd, env, bytes, static_cast<cl_uint>(std::min<size_t>(items, bytes / sizeof(cl_uint))));
 	}
 	if (mode == "fault") {
 		size_t const bytes = argc >= 6 ? std::strtoull(argv[5], nullptr, 10) : (16ULL << 20);
