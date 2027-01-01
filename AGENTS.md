@@ -40,8 +40,10 @@ test code. Require C++23 or newer.
 - **Never perform slow GPU work inside `lookup`, `stat`, `readDirectory`, or `setAttributes`.** `libapsio` runs those
   on the server's reactor thread.
 - **Keep worker waits bounded and cancellable.** `apsio::Server::run()` only returns when no worker thread is still
-  running a task for it. Waits for the GPU (`events`, `Tfsync` of `submit`) belong into parked requests of libapsio.
-  Until it has them, at most half of `gpu-threads` may wait, for 5 s at most, and the end of the context wakes them.
+  running a task for it. Waits for the GPU (`events`, `Tfsync` of `submit`) are parked requests of libapsio, and never take a
+  thread.
+- **Only the supervisor reads the sockets of workers,** and it keeps the last reference to a context. On `SIGTERM`, it
+  first stops starting workers and kills those that start, or they delay the end. It still reaps until the daemon ends.
 - **A wait that ends never changes a queue.** Only the supervisor enforces `kernel-timeout-ms`, for each command.
 - **Order:** libapsio can overlap `Twrite`s. Batches run in the order of `batch_seq`, never in that of their arrival.
 - **A `fileId` is never 0**, which means "none" to libapsio, and has 56 bits.

@@ -84,7 +84,8 @@ driver takes, and one more copy of bulk data. Phase 0 of the [roadmap](roadmap.m
 
 1. `prepare`, on the server's thread, reserves a place under `max-contexts`.
 2. `run` starts `9p-gpu-worker <backend> <selector>` with `posix_spawn`. The daemon has threads, so it never runs code of
-   its own between `fork` and `exec`. The worker inherits one end of a `SOCK_SEQPACKET` socket pair and a `memfd`, and
+   its own between `fork` and `exec`. The daemon blocks signals for its control thread, and a worker would inherit that, so its
+   signal mask is cleared. The worker inherits one end of a `SOCK_SEQPACKET` socket pair and a `memfd`, and
    nothing else. Its environment has only what the driver needs.
 3. The worker creates the backend's context and default queue, and reports that it is ready. This takes at most 10 s.
 4. `take` adds the context to `GpuFS`. If the session has ended, the task is destroyed instead, which ends the context as
@@ -92,16 +93,22 @@ driver takes, and one more copy of bulk data. Phase 0 of the [roadmap](roadmap.m
 
 At start-up, and for `--check`, the daemon starts a worker once per share to read the device's properties for `info`.
 
+**Where the program is:** `../libexec/9p-gpu/9p-gpu-worker`, relative to the daemon's own program. The build directory has the same
+layout. There is no setting and no environment variable for it, as either could name another program.
+
 ### 3.3 Protocol between daemon and worker
 
 - Small fixed-size messages with a request number go over the socket pair. Bulk data goes through the shared memory of
   `staging-mib`, which the daemon divides into slots. Both programs come from one build: the first message has a version,
   and any difference is an error.
+- **Only the supervisor reads the sockets.** It checks each reply, gives it to the request with that number, and wakes the thread
+  that waits for it. So a context that is cancelled can wake its waiters even if its process is stuck in the kernel.
 - The `memfd` is sealed against shrinking, so that a worker can not cause `SIGBUS` in the daemon.
 - **The daemon does not trust the worker.** It checks each size, id and state in a reply, and copies what it checks out of
   the shared memory first. An invalid reply ends the context.
 - The worker answers control messages on a thread that never calls the driver. When the socket closes, that thread calls
-  `_exit`, so workers do not outlive a daemon that crashed.
+  `_exit`, so workers do not outlive a daemon that crashed. `PR_SET_PDEATHSIG` is not used: it is sent when the *thread* ends
+  that started the worker.
 - The worker reports each completed command. The supervisor uses that as the sign of progress.
 
 ### 3.4 End
@@ -115,6 +122,14 @@ resources of a process that has ended. So the path that matters after a crash is
 2. The supervisor polls the `pidfd`s. When a process has ended, it reaps it and gives its VRAM and place back to the quota.
 3. A process can be stuck in the kernel driver and survive for a while. Its quota **stays charged** until it is gone. After
    5 s, this is logged and `stats` counts it in `workers-stuck`.
+
+**Who frees a context:** its last reference unmaps the shared memory and closes descriptors, which must not happen on the server's
+thread. So the supervisor keeps a reference until the process was reaped. After that, the last one is its own, or that of a
+thread that still worked for the context.
+
+**`SIGTERM` while a worker starts:** `Server::run` returns only when no thread works for it, and there is no context yet that could
+be closed. So the control thread first has the supervisor kill the workers that are starting, and refuse new ones. Only then does
+it stop the server. The supervisor goes on to kill and reap the others until the daemon [ends it](#lifetime).
 
 ### 3.5 Time limits
 
@@ -209,6 +224,8 @@ before it uses another one.
   `takeChanges`, as it does for completed batches.
 - An operation that is under way when its context ends gets `ECANCELED`, or `EIO` if the context was lost. It does not wait
   for the process to end.
+- **A stuck worker holds the threads that wait for it,** until the time limit. A session has at most 8 requests at work, so there are 16
+  `gpu-threads` by default: one client alone can not hold them all. Two sessions can, but all belong to one user.
 
 ### 4.4 Waiting for the GPU
 
@@ -216,9 +233,9 @@ before it uses another one.
 a single client could take them all, and stop the transfers of everybody. libapsio also does not cancel work that has begun
 when it gets a `Tflush`, so a program that was killed would hang in the kernel's 9P client until the wait is over.
 
-**The solution belongs into libapsio and libkasofs: parked requests**, like its waits for news and locks. The
-[proposal](https://github.com/abbyssoul/libapsio/blob/master/docs/proposals/parked-requests.md) is built in both, and was tried
-with the Linux kernel's client: a program that is killed while it waits is gone in less than 10 ms.
+**The solution is in libapsio and libkasofs: [parked requests](https://github.com/abbyssoul/libapsio/blob/master/docs/proposals/parked-requests.md)**,
+like libapsio's waits for news and locks. They were tried with the Linux kernel's client: a program that is killed while it waits is
+gone in less than 10 ms. `9p-gpud` uses them from the start, and has no other way to wait.
 In short:
 
 - `GpuFS` says that a request has to wait, and signals an `eventfd` when batches are done. libapsio then asks who is ready.
@@ -229,9 +246,6 @@ In short:
 On Linux, only a signal that ends a program ends its wait. One that it handles, as Python does with Ctrl-C, has to wait for the
 answer. Linux also asks for the rest after a short answer, before the program gets anything. So `readAtOnce` of `events` has to
 [end the file once](filesystem-spec.md#queueqidevents-0444) after each, or a program would see a record only with the next one.
-
-**Without it**, as with an older libapsio, these waits would run on `Workers::files` with two limits: at most half of the `gpu-threads` may wait at
-once, and others get `EBUSY`. And each wait ends after 5 s, with `EAGAIN` for `Tfsync` or a [record that says so](filesystem-spec.md#queueqidevents-0444) for `events`.
 
 The end of a *wait* never changes the state of a queue. Only the supervisor decides that a *command* took too long.
 
@@ -271,7 +285,8 @@ public:
 A backend serves one context, so it needs no handles for contexts.
 
 1. **`MockBackend` (Phase 1, required for CI):** buffers in host memory, and built-in kernels: `vec_add`, `saxpy`, `copy`,
-   `fill`, `sleep_ms`, `hang` and `crash`. It runs **in the worker process too**, so that CI tests the path that kills it.
+   `fill`, `sleep_ms`, `hang` and `crash`. They belong to [program `0`](filesystem-spec.md#37-ctxcidprogpid--compute-kernels), and
+   `hang` blocks transfers of its context too, as real drivers do. It runs **in the worker process too**, so that CI tests the path that kills it.
 2. **`OpenCLBackend` (Phase 3):** ROCm on AMD, and NVIDIA's OpenCL. It compiles OpenCL C, so clients need no
    compiler. New buffers are filled with zeros, which clears what another context has left there. With
    NVIDIA, that also makes the allocation real and brings `ENOMEM` in time. On AMD it does **not**: the drivers [use the host's memory](gpu-process-spike.md#25-buffers-until-memory-runs-out) when the

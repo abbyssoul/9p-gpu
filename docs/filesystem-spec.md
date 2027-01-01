@@ -55,7 +55,7 @@ exposed by `9p-gpud` via `libapsio` and `libkasofs`.
 ### Naming & Identity Rules
 
 - `<cid>`, `<bid>`, `<pid>`, `<qid>` are increasing decimal integers (`1`, `2`, `3`, ...; the default queue
-  is `0`), and are not reused while the daemon runs. A context id has at most 26 bits, the others 25. They fit into the
+  is `0`, and so is the [program of built-in kernels](#37-ctxcidprogpid--compute-kernels)), and are not reused while the daemon runs. A context id has at most 26 bits, the others 25. They fit into the
   64-bit fields of the binary formats. When they run out, `clone` or the command fails with `ENOSPC`.
 - Every synthetic node has a stable, unique `INode::fileId` that is never 0
   ([encoded](architecture.md#41-inodefileid) from kind and ids), so `libkasofs` `TreeNodes` and 9P Qids never collide.
@@ -236,6 +236,9 @@ last-error: none
 
 ### 3.7 `ctx/<cid>/prog/<pid>/` — Compute Kernels
 
+**Program `0`** stands for the kernels that a backend brings along. It has no directory and can not be freed. Only `mock` has one,
+with `vec_add`, `saxpy`, `copy`, `fill`, `sleep_ms`, `hang` and `crash`. With other backends, it is unknown: `ENOENT`.
+
 1. **`source` (0660):**
    - Write the complete kernel source (UTF-8 OpenCL C) or binary (SPIR-V module) via one or more `Twrite` calls.
    - At most 16 MiB, kept in the context's shared memory (`staging-mib`).
@@ -372,8 +375,6 @@ Offset  Size  Field
   ended returns 0 bytes, once, and whatever its `count` is. The Linux kernel sends that one by itself, and gives the program
   nothing [before it is answered](https://github.com/abbyssoul/libapsio/blob/master/docs/proposals/parked-requests.md#what-linux-does). Programs on a mount do not
   notice. Clients that speak 9P themselves always read at offset 0, so for them 0 bytes only mean the end of the context.
-- Until libapsio has [parked requests](architecture.md#44-waiting-for-the-gpu), a wait ends after 5 s with a record of
-  `status` `EAGAIN`, whose `batch_seq` is the last batch that is done: read again.
 - **`9P2000.L+changes`:** clients can watch `queue/<qid>/fence` with bit 63 of `Tgetattr`, and read the news from `/changes`.
   That tells them that batches are done, without a waiting read for each queue.
 
@@ -474,8 +475,6 @@ exec 4>&-
 exec 3<&-
 ```
 
-Until libapsio has parked requests, `sync` fails with `EAGAIN` if the kernel takes more than 5 s. Run it again then.
-
 ---
 
 ## 6. Error Mapping
@@ -491,6 +490,5 @@ Until libapsio has parked requests, `sync` fails with `EAGAIN` if the kernel tak
 | A batch failed, or one before it, and the queue was not `reset` | `ECANCELED`, or the first error | For `Tfsync` of `submit` |
 | A time limit, a GPU fault, or the end of the worker | `EIO` | The context is `lost`, `status` has the reason |
 | Wait ended by `cancel`, `destroy`, or the end of the context | `ECANCELED` | `events` returns 0 bytes |
-| Too many requests wait for the GPU | `EBUSY` | With parked requests, more than 64 of a session |
+| Too many requests wait for the GPU | `EBUSY` | More than 64 of a session |
 | The client has given up a parked request with `Tflush` | `EINTR` | — |
-| The GPU is still at work after 5 s | `EAGAIN` | Only until libapsio has parked requests. Ask again |

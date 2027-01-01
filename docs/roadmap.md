@@ -33,13 +33,15 @@ reconsidered before Phase 1.
 
 **Goal:** one complete path through all layers, over a Unix socket.
 
+The [plan](phase-1-plan.md) has the steps and the decisions.
+
 ### Deliverables
 - Build as in `apsiod`: `CMakeLists.txt`, `conanfile.py`, `Makefile.in`, `configure`, `.clang-format`, `CPPLINT.cfg`,
   `ci/export-deps.sh`, `LICENSE`.
 - A minimal daemon: command line, strict settings with `--check`, log, signals, `gpu-threads`, and a Unix socket.
 - `9p-gpu-worker` with `MockBackend`, the protocol between both, and the supervisor with its time limits.
 - `GpuFS` with `version`, `info`, `clone`, `ctx/<cid>/{ctl,status}`, `mem/<bid>`, and `queue/0/{ctl,submit}`: text `dispatch`,
-  and `fsync` to wait.
+  and `fsync` to wait, as a parked request of libapsio.
 - Tests over a socket:
   - `clone` → `alloc` → write → `dispatch` → `fsync` → read → `clunk`
   - A client that goes away during `sleep_ms` and `hang`, and a worker that ends by `crash`: the quota is back, and other
@@ -59,8 +61,6 @@ run from a shell on `mount.9ps -o cache=none`, with a built-in kernel of `MockBa
 **Goal:** the whole v1 schema, for clients on the network.
 
 ### Deliverables
-- **Parked requests in libapsio and libkasofs**, see [waiting for the GPU](architecture.md#44-waiting-for-the-gpu): they are
-  built, and tested [with Linux](https://github.com/abbyssoul/libapsio/blob/master/docs/proposals/parked-requests.md#what-linux-does). What is left is to use them.
 - Programs (`source`, `build`, `log`), more queues, `fence`, `events`, `stats`, and change notifications.
 - Binary `9PGQ` batches, with a fuzzer for the parser.
 - All quotas, and a test for each.
