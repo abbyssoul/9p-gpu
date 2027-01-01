@@ -15,7 +15,7 @@ ifdef CONAN_PROFILE
     CONAN_INSTALL_PROFILE = --profile:host "$(CONAN_PROFILE)"
 endif
 
-.PHONY: all build-config daemon tests test test-integration install
+.PHONY: all build-config daemon tests test test-threads test-integration install
 all: daemon
 
 # Unreleased dependencies must be in the Conan cache first: see ci/export-deps.sh.
@@ -39,6 +39,15 @@ tests: build-config
 
 test: tests
 	cd $(BUILD_DIR) && ctest --output-on-failure --timeout 300
+
+# Races in what has several threads. It needs the packages that build-config gets
+test-threads: build-config
+	cmake -S . -B build/Threads -G "$(GENERATOR)" \
+		-DCMAKE_TOOLCHAIN_FILE=$(CURDIR)/$(BUILD_DIR)/generators/conan_toolchain.cmake \
+		-DCMAKE_CXX_STANDARD=$(CPPSTD) -DCMAKE_BUILD_TYPE=$(BUILD_TYPE) \
+		-DGPUD_THREAD_SANITIZER=ON -DGPUD_BUILD_TESTS=ON
+	cmake --build build/Threads --target test_workers --parallel
+	TSAN_OPTIONS=halt_on_error=1 build/Threads/bin/test_workers
 
 # The daemon with real 9P clients, see test/integration.
 test-integration: daemon

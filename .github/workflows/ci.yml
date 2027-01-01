@@ -105,3 +105,30 @@ jobs:
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: make test-integration CONAN_FLAGS="$SKIP_TESTS"
       - run: make codecheck CONAN_FLAGS="$SKIP_TESTS"
+
+  # Races between the supervisor, the threads that start workers, and those that end them
+  threads:
+    name: ThreadSanitizer
+    runs-on: ubuntu-24.04
+    env:
+      CC: clang
+      CXX: clang++
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install conan==2.34.0 ninja==1.13.0
+      - run: conan profile detect --force
+
+      - name: Cache Conan packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.conan2/p
+          key: conan-2.34-ubuntu-24.04-clang++-23-Debug-${{ hashFiles('conanfile.py', 'ci/export-deps.sh') }}
+
+      - run: bash ci/export-deps.sh
+      - run: ./configure --enable-debug
+      - run: make test-threads CONAN_FLAGS="$SKIP_TESTS"

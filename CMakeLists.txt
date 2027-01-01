@@ -20,12 +20,18 @@ endif()
 
 option(COVERAGE "Generate coverage data" OFF)
 option(SANITIZE "Enable 'sanitize' compiler flag" OFF)
+option(GPUD_THREAD_SANITIZER "Look for races. Libraries that were built without it can cause false alarms" OFF)
 option(PROFILE "Enable profile information" OFF)
 option(GPUD_BUILD_TESTS "Build unit tests (requires GTest)" ON)
 
 include(cmake/compile_flags.cmake)
 include(GNUInstallDirs)
+if(GPUD_THREAD_SANITIZER)
+  add_compile_options(-fsanitize=thread)
+  add_link_options(-fsanitize=thread)
+endif()
 
+find_package(Threads REQUIRED)
 find_package(libapsio CONFIG REQUIRED)
 find_package(libclime CONFIG REQUIRED)
 find_package(libkvic CONFIG REQUIRED)

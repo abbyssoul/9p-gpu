@@ -17,6 +17,7 @@ bash ci/export-deps.sh
 make
 make test
 make test-integration
+make test-threads   # with ThreadSanitizer
 ```
 
 `./configure --enable-debug --enable-sanitizer` is for AddressSanitizer and UndefinedBehaviorSanitizer. The program is
@@ -37,7 +38,7 @@ auth: local
 - Before you send it:
 
   ```shell
-  make test test-integration
+  make test test-threads test-integration
   make codecheck
   python3 ci/check-links.py
   make -C spike   # only after changes to it

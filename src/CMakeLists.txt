@@ -1,19 +1,37 @@
+# Worker processes and who looks after them. Apart from the rest, so that ThreadSanitizer can have it alone
+add_library(${PROJECT_NAME}_workers STATIC
+        gpuContext.cpp
+        signals.cpp
+        supervisor.cpp
+        workerProcess.cpp
+    )
+target_compile_features(${PROJECT_NAME}_workers PUBLIC cxx_std_23)
+target_include_directories(${PROJECT_NAME}_workers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(${PROJECT_NAME}_workers PUBLIC libapsio::libapsio)
+
+# The daemon finds it relative to its own program, so both have to stay where they are, see findWorkerProgram
+add_executable(9p-gpu-worker worker/main.cpp worker/mockBackend.cpp)
+target_compile_features(9p-gpu-worker PRIVATE cxx_std_23)
+target_link_libraries(9p-gpu-worker PRIVATE Threads::Threads -Wl,-z,relro,-z,now)
+set_target_properties(9p-gpu-worker PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/libexec/9p-gpu")
+install(TARGETS 9p-gpu-worker RUNTIME DESTINATION libexec/9p-gpu COMPONENT daemon)
+
 # All but main(), for the tests
 add_library(${PROJECT_NAME}_core STATIC
         config.cpp
         daemon.cpp
         log.cpp
-        signals.cpp
         threadPool.cpp
     )
 target_compile_features(${PROJECT_NAME}_core PUBLIC cxx_std_23)
 target_include_directories(${PROJECT_NAME}_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(${PROJECT_NAME}_core
-        PUBLIC libapsio::libapsio liblogq::liblogq
+        PUBLIC ${PROJECT_NAME}_workers libapsio::libapsio liblogq::liblogq
         PRIVATE libkvic::libkvic
     )
 
 add_executable(${PROJECT_NAME} main.cpp)
+add_dependencies(${PROJECT_NAME} 9p-gpu-worker)
 target_link_libraries(${PROJECT_NAME} PRIVATE
         ${PROJECT_NAME}_core
         libclime::libclime

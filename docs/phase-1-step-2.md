@@ -1,6 +1,6 @@
 # Step 2 of Phase 1: Worker, Protocol, and Supervisor
 
-**Status:** accepted, January 2027, with all [decisions](#decisions). It has the details for [step 2 of the plan](phase-1-plan.md#2-worker-protocol-and-supervisor).
+**Status:** accepted, January 2027, with all [decisions](#decisions). **Part 1 of 5 is built.** It has the details for [step 2 of the plan](phase-1-plan.md#2-worker-protocol-and-supervisor).
 
 ## In short
 
@@ -75,10 +75,10 @@ The first reason stays. It decides what clients see:
 `end(reason)` is `noexcept`, for any thread, and may be called often:
 
 1. With the mutex: if there is a reason already, return. Otherwise note this one.
-2. If there is a process, send `SIGKILL` through its `pidfd`. This took 23 µs.
+2. If there is a process, send `SIGKILL` through its `pidfd`.
 3. Link the context into the supervisor's list, by a node that is part of it, and write to the `eventfd`.
 
-Only the first caller gets to step 3, so one node is enough. **While a worker starts,** there may be no process yet. So the starting
+A start uses the same node, so it is only linked if it is not in the list already, and still known to the supervisor. All three took 12 µs. **While a worker starts,** there may be no process yet. So the starting
 thread notes the `pidfd` and looks for a reason, both with the mutex. Whoever comes second sees the other, and kills.
 
 ### Who keeps it alive
@@ -87,8 +87,12 @@ The supervisor holds a `shared_ptr` from before the process exists until it was 
 the context, and are closed with its last reference. So nobody can send to a descriptor that was closed and used again for
 something else.
 
-One trap: `epoll` can return two events for the same context at once. If the first one reaps it, the second has a dangling pointer. So
-references are only dropped after all events of a round.
+Two traps, as events of `epoll` have a pointer to the context:
+
+- There can be two events for the same context at once. If the first one reaps it, the second has a dangling pointer. So references
+  are only dropped after all events of a round.
+- A socket stays in `epoll` until somebody closes it, which can be long after the supervisor has dropped its reference. So it is taken out
+  when the context ends, and not put in if that was before there was a process. ThreadSanitizer found this one.
 
 ## Messages
 
@@ -152,7 +156,8 @@ On one of the `gpu-threads`:
 
 1. Charge a place to the quota. Make the socket pair, the `memfd`, and the context, and tell the supervisor.
 2. `posix_spawn` with these descriptors only: 0 to 2 are `/dev/null`, 3 is the socket, 4 the `memfd`, and 5 the program. All
-   above are closed. The signal mask and the environment are empty.
+   above are closed. The signal mask and the environment are empty. It has a session of its own, so that Ctrl-C in the daemon's
+   terminal does not end it.
 3. `pidfd_open`. This is safe, as nobody else reaps the process. Note it, and look whether the context was ended meanwhile.
 4. Wait for the supervisor to say `Active`, or why not.
 
@@ -180,6 +185,7 @@ If a process ends, the supervisor first reads what is left in its socket. So wha
 | File | Content |
 | --- | --- |
 | `src/workerProtocol.hpp` | The message, its kinds, and the limits. It includes nothing of the daemon |
+| `src/descriptor.hpp` | A file descriptor that is closed by its owner |
 | `src/workerProcess.{hpp,cpp}` | System calls: start, kill, reap. An interface, so that a test can have a process that does not end |
 | `src/gpuContext.{hpp,cpp}` | State, requests, commands, places, `end` |
 | `src/supervisor.{hpp,cpp}` | The thread, its lists, limits |
@@ -193,7 +199,7 @@ If a process ends, the supervisor first reads what is left in its socket. So wha
 
 Each is a commit with its tests:
 
-1. **Start and end:** protocol, process, supervisor, `Ready`, kill and reap. Tests: each way to fail to start, `end` at any moment of a
+1. **Start and end, done:** protocol, process, supervisor, `Ready`, kill and reap. Tests: each way to fail to start, `end` at any moment of a
    start, the daemon's process is killed, a process that does not end, and no allocation in `end`.
 2. **Requests:** places, `Allocate`, `Free`, `Write`, `Read`, and the quota. Tests: parallel transfers, more threads than requests and
    places, and the end of a context during each.
