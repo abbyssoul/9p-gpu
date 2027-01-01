@@ -73,8 +73,7 @@ TEST(TestConfig, parsesMinimalValidConfigWithDefaults) {
 	ASSERT_EQ(1U, config.shares.size());
 	EXPECT_TRUE(config.shares[0].name.equals("gpu0"));
 	EXPECT_TRUE(config.shares[0].backend.equals("mock"));
-	EXPECT_TRUE(config.shares[0].selector.equals("0"));
-	EXPECT_TRUE(config.shares[0].device.equals("mock:0"));
+	EXPECT_EQ(0U, config.shares[0].device);
 
 	EXPECT_TRUE(config.acceptsLocalUsers);
 	EXPECT_EQ(16U, config.maxClients);
@@ -102,7 +101,8 @@ TEST(TestConfig, parsesAllSupportedSettings) {
 
 	auto const& config = *parsed;
 	EXPECT_EQ(2U, config.endpoints.size());
-	EXPECT_EQ(2U, config.shares.size());
+	ASSERT_EQ(2U, config.shares.size());
+	EXPECT_EQ(1U, config.shares[1].device);
 	EXPECT_EQ(64U, config.maxClients);
 	EXPECT_EQ(128U, config.memoryMiB);
 	ASSERT_TRUE(config.gpuThreads);
@@ -132,12 +132,33 @@ TEST(TestConfig, parsesAllLogLevels) {
 }
 
 
-TEST(TestConfig, allowsZeroGpuThreads) {
-	auto const text	  = std::string{Minimal.data(), Minimal.size()} + "gpu-threads: 0\n";
-	auto const parsed = parseConfig(StringView{text.data(), text.size()});
+TEST(TestConfig, acceptsSmallestAndLargestNumbers) {
+	for (auto const count : {1, 256}) {
+		auto const text = std::string{Minimal.data(), Minimal.size()} + "gpu-threads: " + std::to_string(count) + "\n";
+		auto const parsed = parseConfig(StringView{text.data(), text.size()});
+		ASSERT_TRUE(parsed) << describe(parsed.getError());
+		ASSERT_TRUE((*parsed).gpuThreads);
+		EXPECT_EQ(count, *(*parsed).gpuThreads);
+	}
+
+	auto const parsed = parseConfig("listen: unix:/run/s\nshare: gpu0 mock:255\nauth: local\n");
 	ASSERT_TRUE(parsed) << describe(parsed.getError());
-	ASSERT_TRUE((*parsed).gpuThreads);
-	EXPECT_EQ(0U, *(*parsed).gpuThreads);
+	EXPECT_EQ(255U, (*parsed).shares[0].device);
+}
+
+
+TEST(TestConfig, rejectsSocketsThatCanNotBeMade) {
+	auto const withPath = [](size_t size) {
+		return "listen: unix:/" + std::string(size - 1, 'x') + "\nshare: gpu0 mock:0\nauth: local\n";
+	};
+	auto const longest = withPath(107);
+	auto const parsed  = parseConfig(StringView{longest.data(), longest.size()});
+	EXPECT_TRUE(parsed) << describe(parsed.getError());
+
+	auto const tooLong = withPath(108);
+	expectProblem(StringView{tooLong.data(), tooLong.size()}, 1, "listen");
+
+	expectProblem("listen: unix:/run/s\nlisten: unix:/run/t\nlisten: unix:/run/s\n", 3, "listen");
 }
 
 
@@ -212,6 +233,11 @@ TEST(TestConfig, rejectsUnsupportedAndInvalidShares) {
 	expectProblem("listen: unix:/run/s\nshare: gpu0 mock:0 extra\nauth: local\n", 2, "share");
 	expectProblem("listen: unix:/run/s\nshare: gpu0 mock:0\nshare: gpu0 mock:1\nauth: local\n", 3, "share");
 	expectProblem("listen: unix:/run/s\nshare: gpu0 mock:0\nshare: gpu1 mock:0\nauth: local\n", 3, "share");
+	expectProblem("listen: unix:/run/s\nshare: gpu0 mock:0\nshare: gpu1 mock:00\nauth: local\n", 3, "share");
+	for (auto const* const device : {"banana", "-1", "+1", "0x1", "1:2", "1,2", "256", "99999999999"}) {
+		auto const text = std::string{"listen: unix:/run/s\nshare: gpu0 mock:"} + device + "\nauth: local\n";
+		expectProblem(StringView{text.data(), text.size()}, 2, "share");
+	}
 }
 
 
@@ -227,6 +253,7 @@ TEST(TestConfig, rejectsInvalidNumbersAndLogLevels) {
 	expectProblemWithMinimal("max-clients: -1\n", 4, "max-clients");
 	expectProblemWithMinimal("memory-mib: 15\n", 4, "memory-mib");
 	expectProblemWithMinimal("memory-mib: 2000000\n", 4, "memory-mib");
+	expectProblemWithMinimal("gpu-threads: 0\n", 4, "gpu-threads");  // The server's thread would wait for workers
 	expectProblemWithMinimal("gpu-threads: 257\n", 4, "gpu-threads");
 	expectProblemWithMinimal("gpu-threads: lots\n", 4, "gpu-threads");
 	expectProblemWithMinimal("log-level: verbose\n", 4, "log-level");

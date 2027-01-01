@@ -1,6 +1,6 @@
 # Plan for Phase 1: Thin Slice with `MockBackend`
 
-**Status:** accepted, January 2027, with all [decisions](#decisions). Nothing of it is built yet. It says how to do
+**Status:** accepted, January 2027, with all [decisions](#decisions). **Step 1 is done.** It says how to do
 [Phase 1 of the roadmap](roadmap.md#phase-1--thin-slice-with-mockbackend).
 Steps 1 to 3 are planned in detail, and the others only as far as they can be now.
 
@@ -45,7 +45,7 @@ These follow from the code. They are in [architecture.md](architecture.md) now, 
 
 ## Steps
 
-### 1. Build and an empty daemon
+### 1. Build and an empty daemon — done
 
 **Result:** `9p-gpud --check` and `--version` work. It listens on a Unix socket, lets its own user in, shows an empty tree, and ends
 on `SIGTERM`.
@@ -57,9 +57,10 @@ on `SIGTERM`.
 | Later | Gateway, TLS, memory guard, metrics, systemd, packages |
 
 - **Dependencies:** libsolace, libtextparse, libstyxe, libkasofs, libapsio, libkvic, libclime, and liblogq, pinned to the commits that
-  `apsiod` uses. They were tested together, and have parked requests.
+  `apsiod` uses. They were tested together, and have parked requests. Move both when one needs something newer.
 - **Settings:** `listen` (`unix:` only), `auth: local`, `share` (`mock:` only), `max-clients`, `memory-mib`, `gpu-threads`, and
-  `log-level`. A setting arrives with the code that obeys it.
+  `log-level`. A setting arrives with the code that obeys it. What can be seen to fail without trying, such as a
+  path that is too long, is found by `--check` too.
 - **CI:** build and test with GCC and Clang, `make codecheck`, and the existing job for links and the spike.
 
 **Tests:** each wrong setting stops the start, with its line. Root is refused. A client attaches and lists an empty directory. The

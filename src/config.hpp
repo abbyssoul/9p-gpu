@@ -35,12 +35,11 @@
 
 namespace gpud {
 
-/// A GPU share name and its backend device selector (e.g., "mock:0").
+/// A GPU, and the name that clients attach to, such as "gpu0 mock:0".
 struct Share {
 	Solace::StringView name;
 	Solace::StringView backend;
-	Solace::StringView selector;
-	Solace::StringView device;
+	Solace::uint16	   device{0};  //!< Its number, as the backend counts them
 };
 
 
@@ -53,6 +52,8 @@ struct Config {
 	static constexpr Solace::uint32 MaxShares	 = 64;
 	static constexpr Solace::uint32 MostClients	 = 16 * 1024 * 1024;  //!< Largest value for "max-clients"
 
+	/// "gpu-threads": at least one, as the server's own thread would wait for workers otherwise.
+	static constexpr Solace::uint16 MinGpuThreads	  = 1;
 	static constexpr Solace::uint16 DefaultGpuThreads = 16;
 
 	Solace::InplaceVector<Solace::DialString, MaxEndpoints> endpoints;
@@ -71,7 +72,7 @@ struct Config {
 /// Why a text is not a valid configuration.
 struct Problem {
 	Solace::uint32		  line{0};  //!< From 1, or 0 if it is not about one line
-	Solace::StringView	  key;      //!< Setting it is about, or empty
+	Solace::StringView	  key;  //!< Setting it is about, or empty
 	Solace::StringLiteral reason;
 };
 

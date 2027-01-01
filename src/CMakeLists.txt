@@ -19,7 +19,6 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
         libclime::libclime
         -Wl,-z,relro,-z,now
     )
-target_compile_definitions(${PROJECT_NAME}_core PRIVATE GPUD_VERSION="${GPUD_FULL_VERSION}")
 target_compile_definitions(${PROJECT_NAME} PRIVATE
         GPUD_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
         GPUD_VERSION_MINOR=${PROJECT_VERSION_MINOR}

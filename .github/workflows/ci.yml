@@ -88,7 +88,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: '3.12'
-      - run: python -m pip install conan==2.34.0 ninja==1.13.0 cpplint
+      - run: python -m pip install conan==2.34.0 ninja==1.13.0 cpplint==1.6.1
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cppcheck
       - run: conan profile detect --force
 
@@ -101,5 +101,7 @@ jobs:
       - run: bash ci/export-deps.sh
       - run: ./configure --enable-debug --enable-sanitizer
       - run: make test CONAN_FLAGS="$SKIP_TESTS"
+      # A test makes itself root in a user namespace, which Ubuntu does not allow by default
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: make test-integration CONAN_FLAGS="$SKIP_TESTS"
       - run: make codecheck CONAN_FLAGS="$SKIP_TESTS"

@@ -55,6 +55,18 @@ def as_user():
     return {"user": USER.pw_uid, "group": USER.pw_gid, "extra_groups": []} if IS_ROOT else {}
 
 
+def command_as_root():
+    """What to put before a command to run it as root, or None. A user namespace makes anybody root, if it is allowed."""
+    if IS_ROOT:
+        return []
+    command = ["unshare", "--map-root-user"]
+    try:
+        made = subprocess.run([*command, "id", "-u"], capture_output=True, text=True, timeout=DEADLINE, check=False)
+    except FileNotFoundError:
+        return None
+    return command if made.returncode == 0 and made.stdout.strip() == "0" else None
+
+
 class RemoteError(Exception):
     def __init__(self, code):
         self.code = code
@@ -226,9 +238,8 @@ class DaemonTest(unittest.TestCase):
             f"{extra}"
         )
 
-    def run_daemon(self, *args, run_as_root=False):
-        kwargs = {} if run_as_root else as_user()
-        return subprocess.run([DAEMON, *args], capture_output=True, text=True, timeout=DEADLINE, check=False, **kwargs)
+    def run_daemon(self, *args):
+        return subprocess.run([DAEMON, *args], capture_output=True, text=True, timeout=DEADLINE, check=False, **as_user())
 
     def start_daemon(self, config_text, name="9p-gpud.conf"):
         config_path = self.write_config(config_text, name)
@@ -296,6 +307,10 @@ class DaemonTest(unittest.TestCase):
             ("tls-listen", "listen: tls:[::]:5641\nshare: gpu0 mock:0\nauth: local\n", "line 1"),
             ("opencl-share", f"listen: unix:{self.socket_path}\nshare: gpu0 opencl:0\nauth: local\n", "line 2"),
             ("cert-auth", f"listen: unix:{self.socket_path}\nshare: gpu0 mock:0\nauth: certificate\n", "line 3"),
+            ("no-threads", f"listen: unix:{self.socket_path}\nshare: gpu0 mock:0\nauth: local\ngpu-threads: 0\n", "line 4"),
+            ("device-name", f"listen: unix:{self.socket_path}\nshare: gpu0 mock:banana\nauth: local\n", "line 2"),
+            ("long-path", f"listen: unix:/{'x' * 150}\nshare: gpu0 mock:0\nauth: local\n", "line 1"),
+            ("same-path", f"listen: unix:{self.socket_path}\nlisten: unix:{self.socket_path}\n", "line 2"),
             ("missing-share", f"listen: unix:{self.socket_path}\nauth: local\n", "'share'"),
         ]
         for label, text, expected in bad_cases:
@@ -305,12 +320,20 @@ class DaemonTest(unittest.TestCase):
                 self.assertEqual(78, checked.returncode, checked)  # EX_CONFIG
                 self.assertIn(expected, checked.stderr)
 
-    @unittest.skipUnless(IS_ROOT, "requires root")
     def test_refuses_root(self):
+        as_root = command_as_root()
+        if as_root is None:
+            # In CI it must not go unnoticed that this was not tested
+            (self.fail if os.environ.get("CI") else self.skipTest)("nobody can be root here")
+
         cfg = self.write_config(self.default_config())
-        res = self.run_daemon("--check", "--config", cfg, run_as_root=True)
-        self.assertNotEqual(0, res.returncode)
-        self.assertIn("root", res.stderr)
+        for arguments in (["--check"], []):
+            with self.subTest(arguments=arguments):
+                res = subprocess.run([*as_root, DAEMON, *arguments, "--config", cfg], capture_output=True, text=True,
+                                     timeout=DEADLINE, check=False)
+                self.assertEqual(1, res.returncode, res)
+                self.assertIn("not as root", res.stderr)
+                self.assertFalse(os.path.exists(self.socket_path))
 
     def test_attach_and_list_empty_directory(self):
         cfg = self.default_config("share: gpu1 mock:1\n")

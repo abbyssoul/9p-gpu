@@ -25,6 +25,8 @@
 #include <concepts>
 #include <ostream>
 
+#include <sys/un.h>
+
 using namespace Solace;
 using namespace gpud;
 
@@ -41,6 +43,13 @@ constexpr uint32 MinMemoryMiB = 16;
 
 /// Most worker threads.
 constexpr uint16 MaxThreads = 256;
+
+/// Largest number of a device. No computer has so many: a larger one is a mistake.
+constexpr uint16 MaxDevice = 255;
+
+/// Longest path of a Unix socket, without the zero at its end.
+constexpr size_t MaxSocketPath = sizeof(sockaddr_un::sun_path) - 1;
+static_assert(MaxSocketPath == 107, "A message below has this number");
 
 
 struct LevelName {
@@ -118,7 +127,7 @@ struct Reader {
 			return readNumber(value, MinMemoryMiB, MaxMemoryMiB, config.memoryMiB);
 		}
 		if (key.equals("gpu-threads")) {
-			return readNumber(value, uint16{0}, MaxThreads, config.gpuThreads);
+			return readNumber(value, Config::MinGpuThreads, MaxThreads, config.gpuThreads);
 		}
 		if (key.equals("log-level")) {
 			return readLevel(value);
@@ -143,6 +152,12 @@ struct Reader {
 		if (!isAbsolutePath((*endpoint).address)) {
 			return "the path of a socket has to be absolute";
 		}
+		if ((*endpoint).address.size() > MaxSocketPath) {
+			return "the path of a socket is too long: the system allows 107 bytes";
+		}
+		if (std::ranges::contains(config.endpoints, (*endpoint).address, &DialString::address)) {
+			return "it is given twice";
+		}
 
 		return config.endpoints.push_back(*endpoint) ? StringLiteral{} : StringLiteral{"there are too many"};
 	}
@@ -157,31 +172,35 @@ struct Reader {
 			return "it has to begin with a name, which can not have a '/'";
 		}
 		if (device.empty() || std::ranges::any_of(device, isBlank)) {
-			return "it has to be a name and mock:<selector>";
+			return "it has to be a name and mock:<number of the device>";
 		}
 
 		auto const colon = device.indexOf(':');
 		if (!colon) {
-			return "it has to be a name and mock:<selector>";
+			return "it has to be a name and mock:<number of the device>";
 		}
 
-		auto const backend	= device.substring(0, *colon);
-		auto const selector = device.substring(*colon + 1);
-		if (selector.empty()) {
-			return "the device selector is missing";
-		}
+		auto const backend = device.substring(0, *colon);
 		if (!backend.equals("mock")) {
 			return "only the 'mock' backend is supported yet";
+		}
+		auto number = uint16{0};
+		if (auto const reason = readNumber(device.substring(*colon + 1), uint16{0}, MaxDevice, number);
+			!reason.empty()) {
+			return "the device has to be a number from 0 to 255";
 		}
 		if (std::ranges::contains(config.shares, name, &Share::name)) {
 			return "another one has the same name";
 		}
-		if (std::ranges::contains(config.shares, device, &Share::device)) {
+		auto const isSame = [&](Share const& other) noexcept {
+			return other.backend.equals(backend) && other.device == number;
+		};
+		if (std::ranges::any_of(config.shares, isSame)) {
 			return "another one uses the same device";
 		}
 
-		return config.shares.push_back(Share{name, backend, selector, device}) ? StringLiteral{}
-																			   : StringLiteral{"there are too many"};
+		return config.shares.push_back(Share{name, backend, number}) ? StringLiteral{}
+																	 : StringLiteral{"there are too many"};
 	}
 
 	StringLiteral readAuth(StringView value) noexcept {

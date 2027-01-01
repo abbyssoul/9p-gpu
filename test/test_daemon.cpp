@@ -21,8 +21,6 @@
 
 #include <gtest/gtest.h>
 
-#include <solace/posixErrorDomain.hpp>
-
 #include <unistd.h>
 
 using namespace Solace;
@@ -36,22 +34,6 @@ constexpr StringLiteral ValidConfig{"listen: unix:/tmp/9p-gpud-unit-test-unused.
 									"auth: local\n"};
 
 }  // anonymous namespace
-
-
-TEST(TestDaemon, refusesRootInCheckAndServeModes) {
-	auto const parsed = parseConfig(ValidConfig);
-	ASSERT_TRUE(parsed);
-
-	auto log = Log{apsio::LogLevel::Failure};
-
-	auto const checked = Daemon::make(*parsed, log, Daemon::Mode::Check, uid_t{0});
-	ASSERT_FALSE(checked);
-	EXPECT_EQ(makeError(GenericError::PERM, "user"), checked.getError());
-
-	auto const served = Daemon::make(*parsed, log, Daemon::Mode::Serve, uid_t{0});
-	ASSERT_FALSE(served);
-	EXPECT_EQ(makeError(GenericError::PERM, "user"), served.getError());
-}
 
 
 TEST(TestDaemon, checkModeSucceedsForUnprivilegedUserWithoutBindingSocket) {

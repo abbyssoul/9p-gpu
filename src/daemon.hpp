@@ -31,13 +31,10 @@
 
 #include <kasofs/vfs.hpp>
 #include <solace/memoryManager.hpp>
-#include <solace/optional.hpp>
 
 #include <memory>
 #include <optional>
 #include <string>
-
-#include <sys/types.h>
 
 
 namespace gpud {
@@ -68,9 +65,7 @@ public:
 
 	/// Get everything ready: check account, create shares, and listen.
 	/// @param log Has to outlive the daemon.
-	/// @param effectiveUid Override of geteuid(), for unit tests.
-	static apsio::Result<std::unique_ptr<Daemon>> make(Config const& config, Log& log, Mode mode = Mode::Serve,
-													   Solace::Optional<uid_t> effectiveUid = Solace::none);
+	static apsio::Result<std::unique_ptr<Daemon>> make(Config const& config, Log& log, Mode mode = Mode::Serve);
 
 	Daemon(PassKey, Config const& config, Log& log, User user, Mode mode);
 

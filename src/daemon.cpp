@@ -144,8 +144,8 @@ Daemon::makeServer() {
 
 
 apsio::Result<std::unique_ptr<Daemon>>
-Daemon::make(Config const& config, Log& log, Mode mode, Optional<uid_t> effectiveUid) {
-	auto const uid = effectiveUid ? *effectiveUid : ::geteuid();
+Daemon::make(Config const& config, Log& log, Mode mode) {
+	auto const uid = ::geteuid();
 	if (uid == 0) {
 		log.error("Run it as an unprivileged user, not as root");
 		return makeError(GenericError::PERM, "user");
