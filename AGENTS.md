@@ -9,7 +9,7 @@ When in doubt about daemon structure, configuration, logging, metrics, threading
 
 ## Coding Conventions
 
-Apply [libsolace's C++ coding conventions](../libapsio/docs/coding_convention.md) to all library, daemon, client, and
+Apply [libsolace's C++ coding conventions](https://github.com/abbyssoul/libapsio/blob/master/docs/coding_convention.md) to all library, daemon, client, and
 test code. Require C++23 or newer.
 
 - Follow the library design principles: prefer fixed-size storage for known counts; the application owns threads,

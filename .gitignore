@@ -1,0 +1,43 @@
+# Built
+/build/
+/spike/gpu-spike-driver
+/spike/gpu-spike-worker
+*.o
+*.a
+*.so
+*.so.*
+*.d
+compile_commands.json
+CMakeUserPresets.json
+# Made by ./configure from Makefile.in
+/Makefile
+
+# Logs and results of runs
+*.log
+core
+core.*
+*.core
+coverage.info
+
+# Keys and local settings must never get into the repository. Tests make their own keys
+*.key
+*.pem
+*.crt
+*.p12
+.env
+.env.*
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Editors and systems
+*~
+.*.swp
+.idea/
+.vscode/
+.cache/
+*.user
+.DS_Store
+.claude/settings.local.json

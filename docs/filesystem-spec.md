@@ -7,8 +7,8 @@ exposed by `9p-gpud` via `libapsio` and `libkasofs`.
 
 - **Wire protocol:** `9P2000.L` (via `libstyxe` and `libapsio`).
 - **Recommended extensions:** `9P2000.L+ordered+changes` (see `libapsio`'s
-  [ordered requests](../../libapsio/docs/ordered-requests.md) and
-  [change notifications](../../libapsio/docs/change-news.md)). The Linux kernel's client (`v9fs`, via
+  [ordered requests](https://github.com/abbyssoul/libapsio/blob/master/docs/ordered-requests.md) and
+  [change notifications](https://github.com/abbyssoul/libapsio/blob/master/docs/change-news.md)). The Linux kernel's client (`v9fs`, via
   `mount.9ps`) works without extensions, with more round trips. `mount.9pfuse` is
   [not supported](architecture.md#71-mounts).
 - **Mount caching rule:** When mounting via Linux `v9fs`, clients **must** pass `-o cache=none`. Synthetic control,
@@ -370,7 +370,7 @@ Offset  Size  Field
   bytes when the context ends. Waiting does nothing to the queue, however long it takes.
 - **After an answer with fewer bytes than `count`,** the next `Tread` of the same open file at exactly the offset where it
   ended returns 0 bytes, once, and whatever its `count` is. The Linux kernel sends that one by itself, and gives the program
-  nothing [before it is answered](../../libapsio/docs/proposals/parked-requests.md#what-linux-does). Programs on a mount do not
+  nothing [before it is answered](https://github.com/abbyssoul/libapsio/blob/master/docs/proposals/parked-requests.md#what-linux-does). Programs on a mount do not
   notice. Clients that speak 9P themselves always read at offset 0, so for them 0 bytes only mean the end of the context.
 - Until libapsio has [parked requests](architecture.md#44-waiting-for-the-gpu), a wait ends after 5 s with a record of
   `status` `EAGAIN`, whose `batch_seq` is the last batch that is done: read again.

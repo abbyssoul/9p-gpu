@@ -58,7 +58,7 @@ run from a shell on `mount.9ps -o cache=none`, with a built-in kernel of `MockBa
 
 ### Deliverables
 - **Parked requests in libapsio and libkasofs**, see [waiting for the GPU](architecture.md#44-waiting-for-the-gpu): they are
-  built, and tested [with Linux](../../libapsio/docs/proposals/parked-requests.md#what-linux-does). What is left is to use them.
+  built, and tested [with Linux](https://github.com/abbyssoul/libapsio/blob/master/docs/proposals/parked-requests.md#what-linux-does). What is left is to use them.
 - Programs (`source`, `build`, `log`), more queues, `fence`, `events`, `stats`, and change notifications.
 - Binary `9PGQ` batches, with a fuzzer for the parser.
 - All quotas, and a test for each.

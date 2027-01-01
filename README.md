@@ -1,11 +1,15 @@
 # 9p-gpu
 
+[![CI](https://github.com/abbyssoul/9p-gpu/actions/workflows/ci.yml/badge.svg)](https://github.com/abbyssoul/9p-gpu/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
+
 A Plan 9-style synthetic 9P filesystem server for remote GPU compute, built on
 [libapsio](https://github.com/abbyssoul/libapsio) and [libkasofs](https://github.com/abbyssoul/libkasofs), modeled
 after [apsiod](https://github.com/abbyssoul/apsiod).
 
-> **Design phase.** This repository currently holds the project specification, architecture, 9P filesystem schema, and
-> roadmap. No server or client code has been implemented yet.
+> **Design phase.** This repository has the specification, the architecture, the roadmap, and a [spike](spike/README.md) that
+> tries on real GPUs what the design depends on. There is no server or client yet. Results of the spike for AMD and NVIDIA
+> GPUs are [welcome](CONTRIBUTING.md).
 
 ## Idea
 
@@ -73,8 +77,9 @@ Clients can interact with a remote homelab GPU using plain file I/O (via `mount.
 - [Server & Client Architecture](docs/architecture.md) — the worker processes, how `GpuFS` plugs into `libkasofs` and
   `libapsio`, threading, quotas and security, backends, and the OpenCL ICD mapping.
 - [Roadmap](docs/roadmap.md) — phases ordered by risk, from a spike on real GPUs over a mock backend to the OpenCL ICD.
+- [Results of the spike](docs/gpu-process-spike.md) — what GPU drivers do when their process is killed.
 - [Example Configuration](docs/example.conf) — sample `9p-gpud.conf` (`libkvic` format).
 
 ## License
 
-Apache 2.0 (matching `apsiod` and `libapsio`).
+[Apache 2.0](LICENSE), as `apsiod` and `libapsio`. To report a vulnerability, see [SECURITY.md](SECURITY.md).
