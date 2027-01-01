@@ -126,7 +126,7 @@ Over Ethernet, the interconnect is orders of magnitude slower than local PCIe:
 2. **Crash safety:** When a client is killed or closes its connection during a kernel, even one that never ends, all of its
    VRAM is back within 5 s. The same holds after `kernel-timeout-ms` for a kernel that takes too long. The daemon and the
    connections of others go on, and so do their contexts, unless the driver resets the GPU. A client that only falls silent
-   is noticed by keepalive, within about two and a half minutes. Phase 0 has to confirm the 5 s for each driver.
+   is noticed by keepalive, within about two and a half minutes. Phase 0 [confirmed](gpu-process-spike.md) the 5 s: it took 1.7 s at most.
 3. **Throughput & latency:** Bulk VRAM upload/readback saturates >= 80% of available 1 GbE / 10 GbE TLS link
    bandwidth; a batch of 100 dispatches completes in one network round trip.
 4. **OpenCL interoperability:** Standard OpenCL compute benchmarks (e.g., `clinfo`, vector addition, SGEMM, and a real

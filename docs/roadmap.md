@@ -7,6 +7,8 @@ runs, and with CI that needs no GPU.
 
 ## Phase 0 — Spike: What GPU Drivers Do When They Are Killed
 
+**Done,** January 2027: see the [results](gpu-process-spike.md). The worker process holds what the design promises.
+
 **Goal:** find out on real AMD and NVIDIA hardware whether the [worker process](architecture.md#3-the-worker-process) holds
 what the design promises. The code is thrown away: one small OpenCL program, and one that starts and kills it.
 

@@ -128,11 +128,11 @@ A queue can not be rescued after a time limit, as the kernel still runs. The cli
 share the GPU, so a command can also be slow because of others: the limit must leave room for that.
 
 Some drivers reset the whole GPU if they can not stop a kernel. Then other contexts are lost too, but the daemon and its
-connections survive. Phase 0 finds out which drivers do this.
+connections survive. None of those [that were measured](gpu-process-spike.md) did, but with Mesa's Rusticl others can be harmed.
 
-**Until the limit, a kernel that hangs can stop all contexts on the GPU.** On Intel, [another process waited until it was
+**Until the limit, a kernel that hangs can stop all contexts on the GPU.** On Intel and AMD, but not on NVIDIA, [another process waited until it was
 killed](gpu-process-spike.md#11-sigkill-with-a-buffer-of-256-mib-beside-a-neighbour). So where clients do not trust each other,
-`kernel-timeout-ms` should be as short as their longest command allows. ROCm never ends a hang by itself. And a kernel that
+`kernel-timeout-ms` should be as short as their longest command allows. ROCm and NVIDIA's driver do not end a hang by themselves. And a kernel that
 accesses invalid memory need not fail: on Intel it goes on with zeros, and the client gets no error.
 
 ### 3.6 Confinement
@@ -272,9 +272,9 @@ A backend serves one context, so it needs no handles for contexts.
 
 1. **`MockBackend` (Phase 1, required for CI):** buffers in host memory, and built-in kernels: `vec_add`, `saxpy`, `copy`,
    `fill`, `sleep_ms`, `hang` and `crash`. It runs **in the worker process too**, so that CI tests the path that kills it.
-2. **`OpenCLBackend` (Phase 3):** ROCm or Mesa Rusticl on AMD, and NVIDIA's OpenCL. It compiles OpenCL C, so clients need no
-   compiler. New buffers are filled with zeros, which clears what another context has left there. That does **not** report
-   `ENOMEM` in time: on AMD, the drivers [use the host's memory](gpu-process-spike.md#25-buffers-until-memory-runs-out) when the
+2. **`OpenCLBackend` (Phase 3):** ROCm on AMD, and NVIDIA's OpenCL. It compiles OpenCL C, so clients need no
+   compiler. New buffers are filled with zeros, which clears what another context has left there. With
+   NVIDIA, that also makes the allocation real and brings `ENOMEM` in time. On AMD it does **not**: the drivers [use the host's memory](gpu-process-spike.md#25-buffers-until-memory-runs-out) when the
    GPU's is full. Only the quotas prevent that.
    **ROCm is the choice for AMD.** With Rusticl, a kernel that hangs can [spoil the results of other
    contexts](gpu-process-spike.md#22-a-hang-that-nobody-kills-for-15-s), and both are told that all went well.
@@ -302,7 +302,7 @@ Quotas are checked and charged before a worker is asked, and given back when the
 
 - **Daemons do not know of each other.** If several use one GPU, the administrator has to choose each `vram-mib` so that the
   sum fits. Two shares of one daemon for the same device are refused at the start.
-- The driver's own VRAM for a context is not counted. Leave room for it: Phase 0 measures how much.
+- The driver's own VRAM for a context is not counted. Leave room for it: [155 MiB with ROCm, 83 MiB with NVIDIA](gpu-process-spike.md).
 - The memory of worker processes is not in `memory-mib`, but the `MemoryGuard` sees it. `max-contexts` limits it.
 
 ---

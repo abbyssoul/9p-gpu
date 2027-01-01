@@ -3,30 +3,34 @@
 This document has the measurements of the throwaway Phase 0 spike ([spike/](../spike/)). It checks what
 [architecture.md](architecture.md#3-the-worker-process) expects of one `9p-gpu-worker` process for each context.
 
-> **Status:** measured on **Intel Iris Xe (NEO)** and on an **AMD Radeon RX 6400**, there with ROCm and with Mesa's Rusticl.
-> **NVIDIA** is still to be measured, and Phase 0 is open until then.
+> **Status:** complete, January 2027. Measured on **Intel Iris Xe (NEO)**, an **AMD Radeon RX 6400** with ROCm and with Mesa's
+> Rusticl, and an **NVIDIA GeForce RTX 3050**. Open is only what Intel's driver does with a kernel that hangs for longer than
+> 0.5 s, and when memory runs out. Other cards and drivers can differ: results are [welcome](../CONTRIBUTING.md).
 
 | Question | Intel, NEO | AMD, ROCm | AMD, Rusticl | NVIDIA |
 | --- | --- | --- | --- | --- |
-| Is a killed process gone, and its memory back, within 5 s? | **Yes**, in 8 to 123 ms | **Yes**, in 19 to 46 ms | **Yes**, but up to 1.7 s after a long kernel | — |
-| Does that disturb others on the GPU? | No | No | **Yes: wrong results**, after a hang that fills the GPU | — |
-| How long does a hang stop the others? | Until it is killed | Until it is killed, if it fills the GPU | 2 s, if it fills the GPU | — |
-| Does the driver stop a hang by itself? | Not within 0.5 s. Open for longer | **No**, not in 15 s | **Yes**, after 2 s, and reports success | — |
-| What does an access to invalid memory do? | Nothing, no error | **Ends the process** (`SIGABRT`) after 1 s | 2 s of waiting, then success is reported | — |
-| Host memory of a context | 38 to 47 MiB | 27 MiB | 59 to 62 MiB | — |
-| Memory of the GPU for a context | Hardly any | **about 155 MiB** | 14 to 24 MiB | — |
-| Does an error come when the GPU's memory is full? | Open | **No**, the host's is used | **No**, the host's is used | — |
-| Is the copy through shared memory fast enough? | Yes, if the processor is not busy | Yes, 2.7 GiB/s and more | Yes, 1.5 GiB/s and more | — |
-| Does Landlock work? | Yes, three paths | Yes, five | Yes, three | — |
+| Is a killed process gone, and its memory back, within 5 s? | **Yes**, in 8 to 123 ms | **Yes**, in 19 to 46 ms | **Yes**, but up to 1.7 s after a long kernel | **Yes**, in 44 to 65 ms |
+| Does that disturb others on the GPU? | No | No | **Yes: wrong results**, after a hang that fills the GPU | No |
+| How long does a hang stop the others? | Until it is killed | Until it is killed, if it fills the GPU | 2 s, if it fills the GPU | **Not at all** |
+| Does the driver stop a hang by itself? | Not within 0.5 s. Open for longer | **No**, not in 15 s | **Yes**, after 2 s, and reports success | **No**, not in 15 s |
+| What does an access to invalid memory do? | Nothing, no error | **Ends the process** (`SIGABRT`) after 1 s | 2 s of waiting, then success is reported | **An error**, and the context can not be used any more |
+| Host memory of a context | 38 to 47 MiB | 27 MiB | 59 to 62 MiB | 84 to 93 MiB |
+| Memory of the GPU for a context | Hardly any | **about 155 MiB** | 14 to 24 MiB | **about 83 MiB** |
+| Does an error come when the GPU's memory is full? | Open | **No**, the host's is used | **No**, the host's is used | **Yes, at the first use** |
+| Is the copy through shared memory fast enough? | Yes, if the processor is not busy | Yes, 2.7 GiB/s and more | Yes, 1.5 GiB/s and more | Yes, 2.7 GiB/s and more |
+| Does Landlock work? | Yes, three paths | Yes, five | Yes, three | Yes, six |
 
 **What follows for the design:**
 
-1. `SIGKILL` holds what the [worker process](architecture.md#3-the-worker-process) promises, with all three drivers.
+1. `SIGKILL` holds what the [worker process](architecture.md#3-the-worker-process) promises, with all four drivers. Nothing has to be
+   reconsidered before Phase 1.
 2. **On AMD, use ROCm when clients do not trust each other.** With Rusticl, one client can make the results of another wrong,
    and nobody is told.
-3. Nothing but `vram-mib` limits the GPU's memory: the drivers on AMD give no error when it is full. It has to leave room for
-   what each context takes by itself, with ROCm 155 MiB.
-4. `kernel-timeout-ms` is how long one client can stop the others. Only `9p-gpud` ends a hang with ROCm.
+3. Nothing but `vram-mib` limits the GPU's memory on AMD. It has to leave room for what each context takes by itself: 155 MiB
+   with ROCm, 83 MiB with NVIDIA.
+4. New buffers have to be filled when they are made. With NVIDIA, only that brings the error in time.
+5. `kernel-timeout-ms` is how long one client can stop the others, on Intel and AMD. Neither ROCm nor NVIDIA's driver ends a
+   hang by itself, so `9p-gpud` has to.
 
 ## How to Run on Another Host
 
@@ -230,11 +234,65 @@ ABI v11. TCP, abstract sockets and signals were denied, and a secret file, with 
 
 ---
 
-## 3. NVIDIA GPU (proprietary / open kernel modules) — *pending*
+## 3. NVIDIA GeForce RTX 3050
 
-- `hang` as above. The kernel's log has lines with `Xid`.
-- VRAM of a context without buffers, so that the advice for `vram-mib` is right.
-- Memory that runs out: does `clCreateBuffer` already fail, or the first use, or nothing as on AMD?
-- Landlock: `/dev/nvidia*`, and `/proc/driver/nvidia`.
+### Environment
+- **OS / Kernel:** Ubuntu 26.04.1, Linux 7.0.0-56-generic (`x86_64`), Core i7-9700T
+- **GPU:** NVIDIA GeForce RTX 3050 (`10de:2584`, 6 GB, 18 compute units). It also draws a login screen, 13 MiB
+- **Driver:** 595.112.13 with the open kernel modules, and its OpenCL
+- **Memory probe:** NVML. Back means within 8 MiB. Other programs that compute were stopped
 
-The probe for it (NVML) was only tested with a stand-in. If it does not see a buffer, the spike says so.
+### 3.1 `SIGKILL` with a buffer of 256 MiB, beside a neighbour
+
+Lowest and highest of four runs, and three for `hang`. The memory was back as soon as the process was gone.
+
+| State when killed | Process gone, memory back | Neighbour's longest round | Neighbour harmed |
+| --- | ---: | ---: | --- |
+| `idle` | 45 to 52 ms | 0.5 to 0.6 ms | no |
+| `transfer` | 62 to 65 ms | 1.2 to 1.4 ms | no |
+| `compile` | 47 to 49 ms | 0.4 to 0.5 ms | no |
+| `long-kernel` | 49 to 51 ms | 0.4 to 0.5 ms | no |
+| `hang`, small, and one that fills the GPU | 45 to 49 ms | 0.4 to 1.5 ms | no |
+| The same, killed after 15 s | 45 to 49 ms | 0.6 ms | no |
+
+- **A hang does not stop the others here.** In 15 s, the neighbour did 959 rounds, as many as alone. This driver seems to take the
+  GPU away from a kernel that runs, and the others do not. The hang did run: it was not finished when it was killed, and the
+  card got warmer, from 78 to 86 °C.
+- The driver does not end it by itself, and the kernel's log has nothing.
+
+### 3.2 Invalid memory
+
+- **All four accesses give an error after 16 ms.** `clFinish` returns `CL_INVALID_COMMAND_QUEUE` (-36), and a read after that
+  `CL_OUT_OF_RESOURCES`. So the context is lost, but the process lives, and the worker can report it.
+- The kernel's log has `Xid 31`, an `MMU Fault`, with the address and the process. The neighbour notices nothing.
+
+### 3.3 Cost of a context
+
+| | Ready after | Private host memory, from the second on | Memory of the GPU |
+| --- | ---: | ---: | ---: |
+| Idle | 90 to 128 ms | 84 MiB | 82 MiB |
+| After one kernel | 125 to 211 ms | 93 MiB | 84 MiB |
+
+`max-contexts: 16` takes 1.3 GiB of the GPU, and 1.5 GiB of the host.
+
+### 3.4 Buffers until memory runs out
+
+- **`clCreateBuffer` alone promises what is not there:** 7 GiB on a card with 5.67 GiB, without an error, and none of it was
+  taken.
+- **Filled with zeros, and waited for, the error comes in time:** `CL_MEM_OBJECT_ALLOCATION_FAILURE` for the 22nd buffer of 256
+  MiB, after 5.25 GiB. All buffers before it kept their content. So this is what the worker has to do.
+
+### 3.5 Transfers
+
+Median of 7 runs in GiB/s. The card has 8 lanes of PCIe.
+
+| Chunk | To the GPU, direct | Through `memfd` | From the GPU, direct | Through `memfd` |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 MiB | 4.6 | 3.3 | 4.1 | 2.7 |
+| 4 MiB | 5.5 | 4.0 | 5.4 | 3.6 |
+| 16 MiB | 5.7 | 4.2 | 5.9 | 4.1 |
+
+### 3.6 Landlock
+
+ABI v8. TCP, abstract sockets, signals and a secret file were denied. Needed are `/lib`, `/etc/OpenCL`, `/proc/self`,
+`/dev/nvidiactl`, `/dev/nvidia-uvm` and `/dev/nvidia0`. Not needed are `/sys`, the rest of `/proc`, and the other devices.
