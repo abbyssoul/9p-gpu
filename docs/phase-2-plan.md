@@ -17,7 +17,7 @@ Each is a commit or more, with its tests, and CI stays green.
 | | Step | Phase | Result |
 | --- | --- | --- | --- |
 | 1 | Programs with the mock *(done)* | 2 | `prog/<pid>/{source,build,log}`, `prog` and `free-prog`. The whole walkthrough runs |
-| 2 | TLS | 2 | `listen: tls:…`, client certificates, pinned keys, `SIGHUP`, `send-threads`, the memory guard. The walkthrough runs with `mount.9ps` |
+| 2 | TLS *(done)* | 2 | `listen: tls:…`, client certificates, pinned keys, `SIGHUP`, `send-threads`, the memory guard. The walkthrough runs with `mount.9ps` |
 | 3 | `OpenCLBackend` | 3 | Devices, `info`, buffers, builds, kernels. The same tests as for the mock, where there is an OpenCL |
 | 4 | Confinement | 3 | `no_new_privs`, limits, and Landlock in the worker, and a daemon that can not be read by it |
 | 5 | Package | 6 | `.deb` with the daemon, its worker, a systemd unit, manual pages, and `mount.9ps` as a package of its own. A release on GitHub, made by CI from a tag |
@@ -61,7 +61,11 @@ Phase 3: whether somebody needs them beside PoCL-Remote.
 ## TLS
 
 From `apsiod`, with its settings and tests: `tls-certificate`, `tls-key`, `tls-user-ca`, `tls-user-domain`, `tls-revoked`, `tls-pinned-keys`, `tls-kernel`,
-`reserve-mib`, and `send-threads`. Only the user who runs the daemon gets in, whatever other certificates the authority has signed.
+`reserve-mib`, and `send-threads` (2, as others would wait for a large read otherwise). Only the user who runs the daemon gets in, whatever other certificates the authority has signed.
+
+The memory guard also refuses new contexts while less than `reserve-mib` is left, with `ENOMEM`: each is a process with a driver, which takes more than many clients.
+
+All tests with a mount run over TLS too, with `mount.9ps`, and some with its option `ktls`.
 
 ## OpenCL
 

@@ -43,6 +43,17 @@ struct Share {
 };
 
 
+/// Files of TLS endpoints, as absolute paths. Those that are not set are empty.
+struct TlsFiles {
+	Solace::StringView certificate;
+	Solace::StringView key;
+	Solace::StringView userAuthorities;
+	Solace::StringView userDomain;  //!< Not a file: domain of the email addresses in certificates
+	Solace::StringView revoked;
+	Solace::StringView pinnedKeys;
+};
+
+
 /**
  * Settings of the daemon. All text is a view of what was parsed, and lives as long as that.
  * Only settings implemented by the current phase are accepted; any others fail startup.
@@ -56,14 +67,23 @@ struct Config {
 	static constexpr Solace::uint16 MinGpuThreads	  = 1;
 	static constexpr Solace::uint16 DefaultGpuThreads = 16;
 
+	/// "send-threads": they encrypt and send what is large, so that others need not wait for it.
+	static constexpr Solace::uint16 DefaultSendThreads = 2;
+
 	Solace::InplaceVector<Solace::DialString, MaxEndpoints> endpoints;
 	Solace::InplaceVector<Share, MaxShares>					shares;
 
-	bool acceptsLocalUsers{false};  //!< "auth: local"
+	bool	 acceptsCertificates{false};  //!< "auth: certificate"
+	bool	 acceptsLocalUsers{false};  //!< "auth: local"
+	TlsFiles tls;
+
+	Solace::Optional<bool> usesKernelTls;  //!< "tls-kernel": yes if it is not given
 
 	Solace::uint32					 maxClients{16};
 	Solace::uint32					 memoryMiB{512};
+	Solace::Optional<Solace::uint32> reserveMiB;  //!< "reserve-mib": MemoryGuard::defaultReserve if omitted
 	Solace::Optional<Solace::uint16> gpuThreads;  //!< "gpu-threads": DefaultGpuThreads if omitted
+	Solace::Optional<Solace::uint16> sendThreads;  //!< "send-threads": DefaultSendThreads if omitted
 
 	// For each share
 	Solace::Optional<Solace::uint32> vramMiB;  //!< "vram-mib": if omitted, all that the device has

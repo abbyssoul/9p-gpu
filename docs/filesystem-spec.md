@@ -7,8 +7,7 @@ exposed by `9p-gpud` via `libapsio` and `libkasofs`.
 
 | Missing | Comes with |
 | --- | --- |
-| `tls:` endpoints | [Phase 2](phase-2-plan.md), step 2 |
-| Lines of `info` about the device, but for its memory. The backend `opencl` | Step 3 |
+| Lines of `info` about the device, but for its memory. The backend `opencl` | [Phase 2](phase-2-plan.md), step 3 |
 | Other queues than `0`, `submit` with binary batches, `fence`, `events`, and `cancel` | Step 7 |
 | `stats`, and anything about `+changes` | Step 8 |
 
@@ -23,6 +22,9 @@ exposed by `9p-gpud` via `libapsio` and `libkasofs`.
 - **Mount caching rule:** When mounting via Linux `v9fs`, clients **must** pass `-o cache=none`. Synthetic control,
   clone, fence, and event files produce dynamic responses per `OpenFID` and must never be served from the client page
   cache.
+- **Not every Linux can do that.** With 6.8, which is the original kernel of Ubuntu 24.04, each `read` of a file whose size is 0 gives nothing, and so do
+  `clone`, `ctl`, and all other control files. Nothing that a server answers helps. 6.17 works, which `linux-generic-hwe-24.04` has. To find out:
+  `cat version` has to print `9p-gpu 1`.
 - **Shares (following `apsiod`):** Each configured `share: <name> <backend>:<selector>` mounts one `GpuFS`
   (`kasofs::TreeFilesystem`) instance at `/<name>` under the VFS root.
   - Attaching with `aname = "gpu0"` roots the client directly at that GPU's synthetic tree.

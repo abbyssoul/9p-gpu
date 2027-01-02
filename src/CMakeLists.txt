@@ -31,6 +31,8 @@ add_library(${PROJECT_NAME}_core STATIC
         config.cpp
         daemon.cpp
         log.cpp
+        memoryGuard.cpp
+        serviceManager.cpp
         threadPool.cpp
     )
 target_compile_features(${PROJECT_NAME}_core PUBLIC cxx_std_23)

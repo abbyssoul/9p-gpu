@@ -19,6 +19,8 @@
  ******************************************************************************/
 #include "config.hpp"
 
+#include <apsio/server.hpp>
+
 #include <gtest/gtest.h>
 
 #include <sstream>
@@ -183,13 +185,11 @@ TEST(TestConfig, rejectsSocketsThatCanNotBeMade) {
 TEST(TestConfig, rejectsUnknownAndUnimplementedSettingsWithLineNumber) {
 	for (StringLiteral const key : {
 			 StringLiteral{"unknown-setting"},
-			 StringLiteral{"tls-certificate"},
 			 StringLiteral{"vram-per-context-mib"},
 			 StringLiteral{"max-queues-per-context"},
-			 StringLiteral{"send-threads"},
 			 StringLiteral{"worker-confinement"},
 			 StringLiteral{"telemetry"},
-			 StringLiteral{"reserve-mib"},
+			 StringLiteral{"gateway-user"},
 		 }) {
 		auto const text = std::string{Minimal.data(), Minimal.size()} + "\n" + key.data() + ": 123\n";
 		expectProblem(StringView{text.data(), text.size()}, 5, key);
@@ -233,7 +233,9 @@ TEST(TestConfig, rejectsMalformedSyntax) {
 
 
 TEST(TestConfig, rejectsUnsupportedAndInvalidEndpoints) {
-	expectProblem("listen: tls:[::]:5641\nshare: gpu0 mock:0\nauth: local\n", 1, "listen");
+	expectProblem("listen: tls:[::]\nshare: gpu0 mock:0\nauth: certificate\n", 1, "listen");
+	expectProblem("listen: tls::5641\nshare: gpu0 mock:0\nauth: certificate\n", 1, "listen");
+	expectProblem("listen: tls:[::]:5641\nlisten: tls:[::]:5641\n", 2, "listen");
 	expectProblem("listen: tcp:127.0.0.1:5641\nshare: gpu0 mock:0\nauth: local\n", 1, "listen");
 	expectProblem("listen: systemd\nshare: gpu0 mock:0\nauth: local\n", 1, "listen");
 	expectProblem("listen: unix:relative/socket\nshare: gpu0 mock:0\nauth: local\n", 1, "listen");
@@ -267,9 +269,63 @@ TEST(TestConfig, rejectsUnsupportedAndInvalidShares) {
 
 
 TEST(TestConfig, rejectsUnsupportedAuth) {
-	expectProblem("listen: unix:/run/s\nshare: gpu0 mock:0\nauth: certificate\n", 3, "auth");
+	expectProblem("listen: unix:/run/s\nshare: gpu0 mock:0\nauth: certificate\n", 0, "auth");
 	expectProblem("listen: unix:/run/s\nshare: gpu0 mock:0\nauth: gateway\n", 3, "auth");
-	expectProblem("listen: unix:/run/s\nshare: gpu0 mock:0\nauth: local, certificate\n", 3, "auth");
+	expectProblem("listen: unix:/run/s\nshare: gpu0 mock:0\nauth: local,\n", 3, "auth");
+	expectProblem("listen: unix:/run/s\nshare: gpu0 mock:0\nauth: local, certificate\n", 0, "auth");
+	expectProblem("listen: tls:[::]:5641\nshare: gpu0 mock:0\nauth: local\n", 0, "auth");
+	expectProblem("listen: tls:[::]:5641\nshare: gpu0 mock:0\nauth: local, certificate\n", 0, "auth");
+	expectProblem("listen: unix:/run/s\nlisten: tls:[::]:5641\nshare: gpu0 mock:0\nauth: certificate\n", 0, "auth");
+}
+
+
+TEST(TestConfig, parsesTls) {
+	auto const parsed = parseConfig(
+		"listen: unix:/run/s\nlisten: tls:[::]:5641\nlisten: tls:127.0.0.1:5641\nshare: gpu0 mock:0\n"
+		"auth: local, certificate\ntls-certificate: /a\ntls-key: /b\ntls-user-ca: /c\ntls-user-domain: example.org\n"
+		"tls-revoked: /d\ntls-pinned-keys: /e\ntls-kernel: no\nsend-threads: 0\nreserve-mib: 0\n");
+	ASSERT_TRUE(parsed) << describe(parsed.getError());
+	auto const& config = *parsed;
+	EXPECT_EQ(3U, config.endpoints.size());
+	EXPECT_EQ(apsio::kProtocolTLS, config.endpoints[1].protocol);
+	EXPECT_TRUE(config.endpoints[1].service.equals("5641"));
+	EXPECT_TRUE(config.acceptsLocalUsers);
+	EXPECT_TRUE(config.acceptsCertificates);
+	EXPECT_TRUE(config.tls.certificate.equals("/a"));
+	EXPECT_TRUE(config.tls.key.equals("/b"));
+	EXPECT_TRUE(config.tls.userAuthorities.equals("/c"));
+	EXPECT_TRUE(config.tls.userDomain.equals("example.org"));
+	EXPECT_TRUE(config.tls.revoked.equals("/d"));
+	EXPECT_TRUE(config.tls.pinnedKeys.equals("/e"));
+	ASSERT_TRUE(config.usesKernelTls);
+	EXPECT_FALSE(*config.usesKernelTls);
+	ASSERT_TRUE(config.sendThreads);
+	EXPECT_EQ(0U, *config.sendThreads);
+	ASSERT_TRUE(config.reserveMiB);
+	EXPECT_EQ(0U, *config.reserveMiB);
+}
+
+
+/// Nobody is to think that files protect a server that does not use them.
+TEST(TestConfig, rejectsFilesOfTlsThatDoNotFit) {
+	auto const with = [](std::string const& lines, uint32 line, StringView key) {
+		auto const text = "listen: tls:[::]:5641\nshare: gpu0 mock:0\nauth: certificate\n" + lines;
+		expectProblem(StringView{text.data(), text.size()}, line, key);
+	};
+	auto const files = std::string{"tls-certificate: /a\ntls-key: /b\n"};
+	with("", 0, "tls-certificate");
+	with("tls-certificate: /a\n", 0, "tls-key");
+	with(files, 0, "tls-user-ca");
+	with(files + "tls-user-ca: /c\n", 0, "tls-user-domain");
+	with(files + "tls-pinned-keys: /c\ntls-user-domain: a\n", 0, "tls-user-domain");
+	with(files + "tls-pinned-keys: /c\ntls-revoked: /d\n", 0, "tls-revoked");
+	with("tls-key: b\n", 4, "tls-key");
+	with("tls-kernel: maybe\n", 4, "tls-kernel");
+	with("tls-key: /a\ntls-key: /b\n", 5, "tls-key");
+	for (auto const* const line : {"tls-certificate: /a", "tls-user-domain: a", "tls-kernel: yes"}) {
+		auto const colon = StringView{line}.indexOf(':');
+		expectProblemWithMinimal(line, 0, StringView{line}.substring(0, *colon));
+	}
 }
 
 
@@ -281,6 +337,8 @@ TEST(TestConfig, rejectsInvalidNumbersAndLogLevels) {
 	expectProblemWithMinimal("gpu-threads: 0\n", 4, "gpu-threads");  // The server's thread would wait for workers
 	expectProblemWithMinimal("gpu-threads: 257\n", 4, "gpu-threads");
 	expectProblemWithMinimal("gpu-threads: lots\n", 4, "gpu-threads");
+	expectProblemWithMinimal("send-threads: 257\n", 4, "send-threads");
+	expectProblemWithMinimal("reserve-mib: -1\n", 4, "reserve-mib");
 	expectProblemWithMinimal("log-level: verbose\n", 4, "log-level");
 }
 

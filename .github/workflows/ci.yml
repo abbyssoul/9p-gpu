@@ -162,7 +162,8 @@ jobs:
       - name: Get a kernel and the virtual machine
         run: |
           sudo apt-get update
-          version=$(apt-cache depends linux-image-generic | sed -n 's/.*Depends: linux-image-\([0-9].*-generic\)$/\1/p')
+          # Not the original kernel of 24.04: 6.8 reads nothing from files without a size, see "Mounting" in the specification
+          version=$(apt-cache depends linux-image-generic-hwe-24.04 | sed -n 's/.*Depends: linux-image-\([0-9].*-generic\)$/\1/p')
           sudo apt-get install -y --no-install-recommends "linux-image-$version" "linux-modules-$version" \
             qemu-system-x86 busybox-static cpio zstd zsh libssl-dev
           sudo install -m 644 "/boot/vmlinuz-$version" build/vmlinuz
@@ -185,5 +186,5 @@ jobs:
           # Another user runs the daemon in the machine, and can not read the directory of this one
           sudo mkdir /opt/9p-gpu
           sudo cp -r build/Release/bin build/Release/libexec test docs /opt/9p-gpu/
-          NINEP_GPUD=/opt/9p-gpu/bin/9p-gpud SERIAL_9P=$PWD/build/9p-serial KERNEL=$PWD/build/vmlinuz TIMEOUT=300 \
+          NINEP_GPUD=/opt/9p-gpu/bin/9p-gpud SERIAL_9P=$PWD/build/9p-serial KERNEL=$PWD/build/vmlinuz TIMEOUT=600 \
             /opt/9p-gpu/test/vm/run.sh

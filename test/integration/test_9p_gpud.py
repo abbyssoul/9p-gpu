@@ -19,6 +19,7 @@
 
 import array
 import errno
+import hashlib
 import os
 import pwd
 import random
@@ -27,12 +28,15 @@ import select
 import shutil
 import signal
 import socket
+import ssl
 import struct
 import subprocess
 import tempfile
 import threading
 import time
 import unittest
+
+from certificates import Certificates
 
 DAEMON = os.path.abspath(os.environ["NINEP_GPUD"])
 WORKER = os.path.join(os.path.dirname(DAEMON), "../libexec/9p-gpu/9p-gpu-worker")
@@ -264,6 +268,14 @@ class Client:
         finally:
             self.clunk(scratch_fid)
 
+    def list_dir_of(self, *names, fid=7):
+        """What is in a directory, by its name."""
+        self.walk(0, fid, *names)
+        try:
+            return self.list_dir(fid)
+        finally:
+            self.clunk(fid)
+
 
 class DaemonTest(unittest.TestCase):
     """What tests need to run the daemon."""
@@ -369,9 +381,10 @@ class ServingTest(DaemonTest):
         bad_cases = [
             ("unknown-key", self.default_config("no-such-setting: 1024\n"), "line 5"),
             ("out-of-range", self.default_config("max-contexts: 0\n"), "max-contexts"),
-            ("tls-listen", "listen: tls:[::]:5641\nshare: gpu0 mock:0\nauth: local\n", "line 1"),
+            ("tls-auth", "listen: tls:[::]:5641\nshare: gpu0 mock:0\nauth: local\n", "'auth'"),
+            ("tls-files", "listen: tls:[::]:5641\nshare: gpu0 mock:0\nauth: certificate\n", "'tls-certificate'"),
             ("opencl-share", f"listen: unix:{self.socket_path}\nshare: gpu0 opencl:0\nauth: local\n", "line 2"),
-            ("cert-auth", f"listen: unix:{self.socket_path}\nshare: gpu0 mock:0\nauth: certificate\n", "line 3"),
+            ("cert-auth", f"listen: unix:{self.socket_path}\nshare: gpu0 mock:0\nauth: certificate\n", "'auth'"),
             ("no-threads", f"listen: unix:{self.socket_path}\nshare: gpu0 mock:0\nauth: local\ngpu-threads: 0\n", "line 4"),
             ("device-name", f"listen: unix:{self.socket_path}\nshare: gpu0 mock:banana\nauth: local\n", "line 2"),
             ("long-path", f"listen: unix:/{'x' * 150}\nshare: gpu0 mock:0\nauth: local\n", "line 1"),
@@ -1338,6 +1351,239 @@ class QueueTest(WorkerTest):
                 finally:
                     for client in clients:
                         client.connection.close()
+
+
+class TlsTest(DaemonTest):
+    """Over the network, with certificates."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.directory_of_keys = tempfile.mkdtemp(prefix="9p-gpud-keys-")
+        cls.addClassCleanup(shutil.rmtree, cls.directory_of_keys)
+        os.chmod(cls.directory_of_keys, 0o755)
+        cls.keys = Certificates(cls.directory_of_keys, USER.pw_name)
+        for name in os.listdir(cls.directory_of_keys):
+            if IS_ROOT:
+                os.chown(cls.keys[name], USER.pw_uid, USER.pw_gid)
+
+    def tls_config(self, extra="", listen="127.0.0.1", **changes):
+        with socket.create_server((listen.strip("[]"), 0),
+                                  family=socket.AF_INET6 if ":" in listen else socket.AF_INET) as probe:
+            self.port = probe.getsockname()[1]
+        files = {"tls-certificate": self.keys["server.crt"], "tls-key": self.keys["server.key"],
+                 "tls-user-ca": self.keys["users.crt"], "tls-user-domain": "example.org"}
+        files.update({name.replace("_", "-"): value for name, value in changes.items()})
+        # The socket comes last, as it is what start_daemon waits for
+        return (f"listen: tls:{listen}:{self.port}\nlisten: unix:{self.socket_path}\nshare: gpu0 mock:0\n"
+                "auth: local, certificate\n"
+                + "".join(f"{name}: {value}\n" for name, value in files.items() if value) + extra)
+
+    def connect_tls(self, certificate="user", address="127.0.0.1", dialect="9P2000.L+ordered"):
+        context = ssl.create_default_context(cafile=self.keys["servers.crt"])
+        if certificate:
+            context.load_cert_chain(self.keys[f"{certificate}.crt"], self.keys[f"{certificate}.key"])
+        plain = socket.create_connection((address, self.port), DEADLINE)
+        try:
+            client = Client(context.wrap_socket(plain, server_hostname=address))
+        except OSError:
+            plain.close()
+            raise
+        try:
+            client.version(dialect=dialect)
+        except (OSError, EOFError):
+            client.connection.close()
+            raise
+        return client
+
+    def assertDenied(self, certificate="user", tree="gpu0", user=USER.pw_name, uid=NOFID):
+        with self.assertRaises((OSError, EOFError, RemoteError)):
+            with self.connect_tls(certificate) as client:
+                client.attach(tree, user, uid)
+
+    def wait_for_log(self, daemon, text, count=1):
+        end = time.monotonic() + DEADLINE
+        while self._read_log(daemon).count(text) < count:
+            self.assertLess(time.monotonic(), end, f"No '{text}' in: {self._read_log(daemon)}")
+            time.sleep(0.01)
+
+    def stop(self, daemon):
+        daemon.send_signal(signal.SIGTERM)
+        self.assertEqual(0, daemon.wait(DEADLINE), self._read_log(daemon))
+
+    def assertRefused(self, config, reason):
+        """It neither passes a check nor starts."""
+        path = self.write_config(config)
+        for arguments in (["--check"], []):
+            done = self.run_daemon(*arguments, "--config", path)
+            self.assertEqual(1, done.returncode, done)
+            self.assertIn(reason, done.stderr)
+
+    def compute(self, client):
+        """Build a kernel, run it, and compare the results."""
+        client.attach("gpu0", uid=NOFID)
+        client.open(1, "clone", flags=os.O_RDWR)
+        number = client.read(1).decode().split()[0]
+        path = ("ctx", number)
+        deadline = time.monotonic() + DEADLINE
+        while "state: active" not in client.read_text(*path, "status"):
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+        client.open(2, *path, "ctl", flags=os.O_RDWR)
+        self.assertEqual("ok 1\n", client.command(2, "prog"))
+        client.open(3, *path, "prog", "1", "source", flags=os.O_WRONLY)
+        client.write(3, b"kernel void vec_add(global float const* a, global float const* b, global float* c) {}")
+        client.open(4, *path, "prog", "1", "build", flags=os.O_RDWR)
+        self.assertEqual("ok\n", client.command(4, "format=opencl-c"))
+        count = 1_000_000
+        a = array.array("f", (random.randrange(1000) for _ in range(count)))
+        b = array.array("f", (random.randrange(1000) for _ in range(count)))
+        for i, data in ((1, a), (2, b), (3, None)):
+            self.assertEqual(f"ok {i}\n", client.command(2, f"alloc {4 * count}"))
+            client.open(10 + i, *path, "mem", str(i), flags=os.O_RDWR)
+            if data:
+                raw = data.tobytes()
+                client.transfer(10 + i, [(at, raw[at:at + 800_000]) for at in range(0, 4 * count, 800_000)])
+        client.open(5, *path, "queue", "0", "ctl", flags=os.O_RDWR)
+        client.open(6, *path, "queue", "0", "submit", flags=os.O_WRONLY)
+        self.assertEqual("ok 1\n", client.command(5, f"dispatch 1 vec_add {count} --args buf:1 buf:2 buf:3\n"))
+        client.fsync(6)
+        found = b"".join(client.transfer(13, [(at, 800_000) for at in range(0, 4 * count, 800_000)]))
+        self.assertTrue(found == array.array("f", (x + y for x, y in zip(a, b))).tobytes(), "wrong results")
+        return number
+
+    def test_compute(self):
+        """With and without the kernel's encryption, and with and without threads that send."""
+        for listen, address, extra in (("127.0.0.1", "127.0.0.1", ""), ("[::1]", "::1", "tls-kernel: no\n"),
+                                       ("127.0.0.1", "127.0.0.1", "send-threads: 0\n")):
+            with self.subTest(listen=listen, extra=extra):
+                daemon = self.start_daemon(self.tls_config(extra, listen))
+                with self.connect_tls(address=address) as client:
+                    self.compute(client)
+                with self.connect() as client:  # Both kinds of endpoint at once
+                    client.attach("gpu0")
+                self.stop(daemon)
+
+    def test_others_are_denied(self):
+        daemon = self.start_daemon(self.tls_config())
+        for certificate in ("guest", "stranger", "foreign", None):
+            with self.subTest(certificate):
+                self.assertDenied(certificate)
+        self.assertDenied("guest", user="somebody-else")  # Its certificate is valid, but nobody else gets in
+        self.assertDenied("other", user="nobody")
+        self.assertDenied("other", user="nobody", tree="")
+        self.assertDenied(user="root")
+        plain = socket.create_connection(("127.0.0.1", self.port), DEADLINE)
+        with Client(plain) as client:  # No encryption
+            self.assertRaises((OSError, EOFError), client.version)
+        with self.connect_tls() as client:
+            client.attach("gpu0", uid=NOFID)
+        self.stop(daemon)
+
+    def test_pinned_key(self):
+        key = subprocess.run(["openssl", "x509", "-in", self.keys["foreign.crt"], "-noout", "-pubkey"], check=True,
+                             capture_output=True).stdout
+        der = subprocess.run(["openssl", "pkey", "-pubin", "-outform", "DER"], input=key, check=True,
+                             capture_output=True).stdout
+        pins = self.write_config(f"{hashlib.sha256(der).hexdigest()} {USER.pw_name}\n", "pins")
+        self.start_daemon(self.tls_config(tls_pinned_keys=pins, tls_user_ca=None, tls_user_domain=None))
+        with self.connect_tls("foreign") as client:
+            client.attach("gpu0", uid=NOFID)
+        self.assertDenied()
+
+    def test_files(self):
+        key = os.path.join(self.directory, "server.key")
+        shutil.copy(self.keys["server.key"], key)
+        if IS_ROOT:
+            os.chown(key, USER.pw_uid, -1)
+        os.chmod(key, 0o604)
+        self.assertRefused(self.tls_config(tls_key=key), "is accessible to everybody")
+        os.chmod(key, 0o640)
+        config = self.write_config(self.tls_config(tls_key=key))
+        self.assertEqual(0, self.run_daemon("--check", "--config", config).returncode)
+        missing = os.path.join(self.directory, "none")
+        self.assertRefused(self.tls_config(tls_key=missing), "No such file")
+        self.assertRefused(self.tls_config(tls_key=self.keys["user.key"]), "Can not listen")
+        for setting in ("tls-certificate", "tls-user-ca", "tls-revoked", "tls-pinned-keys"):
+            with self.subTest(setting):
+                self.assertRefused(self.tls_config(**{setting: missing}), "Can not listen")
+
+    def test_check_beside_a_running_daemon(self):
+        config = self.tls_config()
+        daemon = self.start_daemon(config)
+        checked = self.run_daemon("--check", "--config", self.write_config(config, "same.conf"))
+        self.assertEqual(0, checked.returncode, checked)
+        self.stop(daemon)
+
+    def test_reload(self):
+        """A revoked client is closed at once, and its context ends."""
+        revoked = os.path.join(self.directory, "revoked")
+        self.keys.revocation_list(revoked)
+        daemon = self.start_daemon(self.tls_config(tls_revoked=revoked))
+        with self.connect() as local, self.connect_tls() as client:
+            local.attach("gpu0")
+            number = self.compute(client)
+            self.keys.revocation_list(revoked, "guest")
+            daemon.send_signal(signal.SIGHUP)
+            self.wait_for_log(daemon, "Certificates were read again")
+            self.assertIn("state: active\n", client.read_text("ctx", number, "status"))
+
+            self.keys.revocation_list(revoked, "user")
+            daemon.send_signal(signal.SIGHUP)
+            self.wait_for_log(daemon, "Certificates were read again", 2)
+            self.assertRaises((OSError, EOFError), client.walk, 2, 20)
+            deadline = time.monotonic() + DEADLINE
+            while local.list_dir_of("ctx"):
+                self.assertLess(time.monotonic(), deadline, "The context is still there")
+                time.sleep(0.01)
+        self.assertDenied()
+
+        with open(revoked, "w", encoding="ascii") as file:
+            file.write("damaged")
+        daemon.send_signal(signal.SIGHUP)
+        self.wait_for_log(daemon, "Certificates were NOT read again")
+        self.assertDenied()
+        self.keys.revocation_list(revoked)
+        daemon.send_signal(signal.SIGHUP)
+        self.wait_for_log(daemon, "Certificates were read again", 3)
+        self.connect_tls().connection.close()
+        self.stop(daemon)
+
+    def test_client_that_is_gone_frees_its_context(self):
+        daemon = self.start_daemon(self.tls_config())
+        with self.connect() as local:
+            local.attach("gpu0")
+            client = self.connect_tls()
+            self.compute(client)
+            self.assertEqual(1, len(local.list_dir_of("ctx")))
+            client.connection.close()
+            deadline = time.monotonic() + DEADLINE
+            while local.list_dir_of("ctx"):
+                self.assertLess(time.monotonic(), deadline, "The context is still there")
+                time.sleep(0.01)
+        self.stop(daemon)
+
+    def test_no_contexts_without_memory(self):
+        """No computer has as much memory left as is asked for here, so there always is too little."""
+        daemon = self.start_daemon(self.default_config("reserve-mib: 1048576\n"))
+        self.wait_for_log(daemon, "no new contexts for now")
+        with self.connect() as client:
+            client.attach("gpu0")
+            self.assertEqual("9p-gpu 1\n", client.read_text("version"))
+            with self.assertRaises(RemoteError) as caught:
+                client.open(1, "clone", flags=os.O_RDWR)
+            self.assertEqual(errno.ENOMEM, caught.exception.code)
+        self.stop(daemon)
+
+    def test_tells_the_service_manager(self):
+        path = os.path.join(self.directory, "notify")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notifications:
+            notifications.bind(path)
+            os.chmod(path, 0o666)
+            notifications.settimeout(DEADLINE)
+            daemon = self.start_daemon(self.default_config(), env={**os.environ, "NOTIFY_SOCKET": path})
+            self.assertEqual(b"READY=1", notifications.recv(100))
+            self.stop(daemon)
+            self.assertEqual(b"STOPPING=1", notifications.recv(100))
 
 
 if __name__ == "__main__":

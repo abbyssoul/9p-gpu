@@ -24,6 +24,7 @@
 
 #include "config.hpp"
 #include "log.hpp"
+#include "memoryGuard.hpp"
 #include "signals.hpp"
 #include "supervisor.hpp"
 #include "threadPool.hpp"
@@ -34,8 +35,10 @@
 #include <kasofs/vfs.hpp>
 #include <solace/memoryManager.hpp>
 
+#include <chrono>
 #include <memory>
 #include <optional>
+#include <semaphore>
 #include <string>
 
 
@@ -62,7 +65,7 @@ private:
 public:
 	enum class Mode {
 		Serve,
-		Check  //!< Validate configuration and environment, devices included, without listening
+		Check  //!< Find mistakes only, devices and certificates included: no client can connect
 	};
 
 	/// Get everything ready: check account, ask the devices, create shares, and listen.
@@ -76,7 +79,7 @@ public:
 	Daemon(Daemon const&)			  = delete;
 	Daemon& operator= (Daemon const&) = delete;
 
-	/// Serve until SIGTERM or SIGINT.
+	/// Serve until SIGTERM or SIGINT. SIGHUP reads the certificates again.
 	/// @param signals Made before the log, and so before any thread.
 	void run(Signals const& signals);
 
@@ -90,20 +93,59 @@ private:
 
 	apsio::Result<void> listen(Config const& config, Solace::DialString const& endpoint);
 
-	/// Wait for signals until the server has to stop.
+	/// Wait for signals, and look after the memory of the computer, until the server has to stop.
 	void control(Signals const& signals) noexcept;
 
-	Log& _log;
-	User _user;
+	/// Have the server's thread do something, and wait for that. It can take long if that thread has much to do.
+	template <typename Function>
+	void onServer(Function&& function) noexcept;
+
+	/// Read the certificates again.
+	void reload() noexcept;
+
+	/// Look how much memory the computer has left. If it is too little, there are no new contexts, and if clients take
+	/// it, some are closed. On the server's thread.
+	/// @return How long to wait before the next time. None if the system does not tell.
+	Solace::Optional<std::chrono::milliseconds> guardMemory() noexcept;
+	void										guardContexts(Solace::uint64 available) noexcept;
+
+	/// Give memory that was freed back to the system, on one of the threads.
+	void returnMemory() noexcept;
+
+	/// What a thread does for returnMemory.
+	struct Trimming final : public apsio::Task {
+		explicit Trimming(HeapTrimmer& heap) noexcept
+			: trimmer{heap} {}
+
+		void run() noexcept override { trimmer.run(); }
+
+		HeapTrimmer& trimmer;
+	};
+
+	Log&		_log;
+	User		_user;
+	std::string _keyFile;  //!< Private key, or empty
 
 	// Destruction order matters: the server ends before its threads and VFS, as they have its work. All of them have
 	// contexts, so the supervisor comes after them.
 	Solace::MemoryManager		   _memory;
 	WorkerProcesses				   _processes;
 	std::unique_ptr<Supervisor>	   _supervisor;
+	HeapTrimmer					   _trimmer;
+	Trimming					   _trimming{_trimmer};
 	kasofs::Vfs					   _vfs;
-	std::optional<ThreadPool>	   _gpuThreads;
+	std::optional<ThreadPool>	   _sendThreads;  //!< They encrypt and send what is large
+	std::optional<ThreadPool>	   _gpuThreads;  //!< They wait for workers
 	std::unique_ptr<apsio::Server> _server;
+
+	SystemMemory						  _systemMemory;
+	MemoryGuard							  _guard;
+	bool								  _refusesClients{false};
+	bool								  _refusesContexts{false};
+	size_t								  _closedClients{0};  //!< Since that was logged
+	std::chrono::steady_clock::time_point _loggedClosedAt{};
+
+	std::binary_semaphore _isDone{0};  //!< What onServer asked for
 };
 
 }  // End of namespace gpud

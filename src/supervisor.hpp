@@ -99,6 +99,12 @@ public:
 	/// before the server is stopped, as that waits for its threads.
 	void stop() noexcept;
 
+	/// Whether new contexts fail for now, as the computer has too little memory. Each is a process. Any thread can call
+	/// it.
+	void refuseContexts(bool isShortOfMemory) noexcept {
+		_isShortOfMemory.store(isShortOfMemory, std::memory_order_relaxed);
+	}
+
 	Limits const& limits() const noexcept { return _limits; }
 
 	/// Number of processes that were killed, and are still there after Limits::reap.
@@ -141,6 +147,7 @@ private:
 	Descriptor const _event;  //!< Wakes its thread
 
 	std::atomic<Solace::uint32> _stuckCount{0};
+	std::atomic<bool>			_isShortOfMemory{false};
 
 	/// Somebody waits for something that has a limit. Any thread can set it, and its own clears it.
 	std::atomic<bool> _hasLimits{false};

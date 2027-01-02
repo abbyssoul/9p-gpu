@@ -16,6 +16,7 @@
 #include "daemon.hpp"
 
 #include "gpuFs.hpp"
+#include "serviceManager.hpp"
 #include "shareQuota.hpp"
 
 #include <solace/output_utils.hpp>
@@ -23,8 +24,10 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <exception>
 #include <sstream>
 #include <thread>
+#include <utility>  // std::exchange
 
 #include <pwd.h>
 #include <sys/resource.h>
@@ -80,6 +83,23 @@ allowManyFiles() noexcept {
 	return setrlimit(RLIMIT_NOFILE, &limit) == 0 ? limit.rlim_cur : allowed;
 }
 
+/// Whoever can read the key can pretend to be this server.
+apsio::Result<void>
+checkKeyFile(std::string const& path, Log& log) {
+	struct stat status;
+	if (::stat(path.c_str(), &status) != 0) {
+		auto const error = errno;
+		log.error("Can not use the key '{}': {}", path, std::generic_category().message(error));
+		return makeSystemError(error, "tls-key");
+	}
+	if (status.st_mode & S_IRWXO) {
+		log.error("The key '{}' is accessible to everybody: use chmod to protect it", path);
+		return makeError(GenericError::PERM, "tls-key");
+	}
+
+	return Ok();
+}
+
 /// Remove the socket of a daemon that was killed. One that somebody listens on, or another kind of file, stays.
 void
 removeStaleSocket(StringView path) noexcept {
@@ -104,11 +124,16 @@ removeStaleSocket(StringView path) noexcept {
 	::close(fd);
 }
 
-/// Accept only the user that runs the daemon, verified by Unix socket peer credentials.
+/// Accept only the user that runs the daemon. A certificate tells who it is, or for a Unix socket the kernel.
 apsio::Result<apsio::Auth::Policy>
-makePolicy(std::string const& userName) {
-	auto strategy = std::make_unique<apsio::Auth::PeerCredentials>(apsio::Auth::PeerCredentials::Root::Anyone);
-	auto rules	  = makeArrayOf<apsio::Auth::Policy::ACL>(
+makePolicy(std::string const& userName, bool isLocal) {
+	auto strategy = std::unique_ptr<apsio::Auth::Strategy>{};
+	if (isLocal) {
+		strategy = std::make_unique<apsio::Auth::PeerCredentials>(apsio::Auth::PeerCredentials::Root::Anyone);
+	} else {
+		strategy = std::make_unique<apsio::Auth::CertificateUsers>();
+	}
+	auto rules = makeArrayOf<apsio::Auth::Policy::ACL>(
 		apsio::Auth::Policy::ACL{{StringView{userName.data(), userName.size()}, "*"}, mv(strategy)});
 	if (!rules) {
 		return rules.moveError();
@@ -117,13 +142,34 @@ makePolicy(std::string const& userName) {
 	return Ok(apsio::Auth::Policy{rules.moveResult()});
 }
 
+apsio::TlsConfig
+toTlsConfig(Config const& config) {
+	auto const& files = config.tls;
+
+	return apsio::TlsConfig{
+		.certificateChainFile = toString(files.certificate),
+		.privateKeyFile		  = toString(files.key),
+		.userAuthoritiesFile  = toString(files.userAuthorities),
+		.userDomain			  = toString(files.userDomain),
+		.revocationListFile	  = toString(files.revoked),
+		.pinnedKeysFile		  = toString(files.pinnedKeys),
+		.usesKernel			  = !config.usesKernelTls || *config.usesKernelTls,
+	};
+}
+
+/// Threads of one kind. A check serves nobody.
 uint16
-countThreads(Config const& config, Daemon::Mode mode) noexcept {
+countThreads(Daemon::Mode mode, Optional<uint16> const& wanted, uint16 byDefault) noexcept {
 	if (mode == Daemon::Mode::Check) {
 		return 0;
 	}
 
-	return config.gpuThreads ? *config.gpuThreads : Config::DefaultGpuThreads;
+	return wanted ? *wanted : byDefault;
+}
+
+uint64
+reserveOf(Config const& config, uint64 total) noexcept {
+	return config.reserveMiB ? *config.reserveMiB * MiB : MemoryGuard::defaultReserve(total);
 }
 
 
@@ -143,11 +189,15 @@ limitsFor(Config const& config) noexcept {
 Daemon::Daemon(PassKey, Config const& config, Log& log, User user, Mode mode)
 	: _log{log}
 	, _user{mv(user)}
+	, _keyFile{toString(config.tls.key)}
 	, _memory{MemoryManager::size_type{config.memoryMiB} * 1024 * 1024}
 	, _vfs{kasofs::User{0, 0}, kasofs::FilePermissions{0755}}  // Nobody attaches as root, so only startup writes here
-{
-	if (auto const count = countThreads(config, mode); count > 0) {
+	, _guard{reserveOf(config, _systemMemory.total())} {
+	if (auto const count = countThreads(mode, config.gpuThreads, Config::DefaultGpuThreads); count > 0) {
 		_gpuThreads.emplace(count);
+	}
+	if (auto const count = countThreads(mode, config.sendThreads, Config::DefaultSendThreads); count > 0) {
+		_sendThreads.emplace(count);
 	}
 }
 
@@ -178,7 +228,7 @@ apsio::Result<void>
 Daemon::makeServer() {
 	auto const workers = apsio::Workers{
 		.files = _gpuThreads ? &*_gpuThreads : nullptr,
-		.sends = nullptr,
+		.sends = _sendThreads ? &*_sendThreads : nullptr,
 	};
 	auto server = apsio::Server::make(_vfs, _memory, workers, &_log);
 	if (!server) {
@@ -229,11 +279,17 @@ Daemon::make(Config const& config, Log& log, Mode mode) {
 		}
 	}
 
-	if (mode == Mode::Serve) {
-		for (auto const& endpoint : config.endpoints) {
-			if (auto listening = daemon->listen(config, endpoint); !listening) {
-				return listening.moveError();
+	for (auto endpoint : config.endpoints) {
+		if (mode == Mode::Check) {
+			if (endpoint.protocol != apsio::kProtocolTLS) {
+				continue;
 			}
+			// The real address may be in use, by the daemon that is to be restarted
+			endpoint.address = StringLiteral{"127.0.0.1"};
+			endpoint.service = StringLiteral{"0"};
+		}
+		if (auto listening = daemon->listen(config, endpoint); !listening) {
+			return listening.moveError();
 		}
 	}
 
@@ -306,18 +362,25 @@ Daemon::share(Config const& config, Share const& share) {
 
 apsio::Result<void>
 Daemon::listen(Config const& config, DialString const& endpoint) {
-	auto policy = makePolicy(_user.name);
+	auto const isLocal = endpoint.protocol == kProtocolUnix;
+	auto	   policy  = makePolicy(_user.name, isLocal);
 	if (!policy) {
 		return policy.moveError();
 	}
-
-	removeStaleSocket(endpoint.address);
 
 	apsio::Server::Config settings{};
 	settings.authPolicy		= policy.moveResult();
 	settings.maxConnections = config.maxClients;
 	settings.maxFids		= MaxFids;
 	settings.logsMessages	= config.logLevel == apsio::LogLevel::Debug;
+	if (isLocal) {
+		removeStaleSocket(endpoint.address);
+	} else {
+		if (auto checked = checkKeyFile(_keyFile, _log); !checked) {
+			return checked;
+		}
+		settings.tls = toTlsConfig(config);
+	}
 
 	auto listening = _server->listen(endpoint, mv(settings));
 	if (!listening) {
@@ -332,7 +395,12 @@ void
 Daemon::run(Signals const& signals) {
 	_log.info("Serving GPU shares for '{}'", _user.name);
 
+	if (_guard.reserve() > 0 && !_systemMemory.available()) {
+		_log.warning("Can not see how much memory is left. If it runs out, this can be ended with all clients");
+	}
+
 	auto controller = std::thread{[&]() noexcept { control(signals); }};
+	notifyServiceManager("READY=1");
 	_server->run();
 	controller.join();
 }
@@ -340,18 +408,131 @@ Daemon::run(Signals const& signals) {
 
 void
 Daemon::control(Signals const& signals) noexcept {
+	using Clock = std::chrono::steady_clock;
+
+	auto lookAt = _guard.reserve() > 0 ? Optional<Clock::time_point>{Clock::now()} : none;
 	while (true) {
-		auto const signal = signals.wait(none);
+		auto const signal = signals.wait(lookAt ? Optional<std::chrono::nanoseconds>{*lookAt - Clock::now()} : none);
 		if (!signal) {
+			if (lookAt && Clock::now() >= *lookAt) {
+				auto pause = Optional<std::chrono::milliseconds>{};
+				onServer([&]() noexcept { pause = guardMemory(); });
+				lookAt = pause ? Optional<Clock::time_point>{Clock::now() + *pause} : none;
+			}
 			continue;
 		}
 		if (*signal == SIGHUP) {
-			_log.info("Nothing to reload");
+			reload();
 			continue;
 		}
 		_log.info("Stopping");
+		notifyServiceManager("STOPPING=1");
 		_supervisor->stop();  // First: the server waits for its threads, and those can wait for workers
 		_server->stop();
 		return;
+	}
+}
+
+
+template <typename Function>
+void
+Daemon::onServer(Function&& function) noexcept {
+	struct Call final : public apsio::Task {
+		Call(Function& toCall, std::binary_semaphore& toTell) noexcept
+			: function{toCall}
+			, isDone{toTell} {}
+
+		void run() noexcept override {
+			function();
+			isDone.release();  // This can be gone now
+		}
+
+		Function&			   function;
+		std::binary_semaphore& isDone;
+	};
+
+	auto call = Call{function, _isDone};
+	_server->post(call);  // Only the thread that calls this stops the server, so it still runs
+	_isDone.acquire();
+}
+
+
+Optional<std::chrono::milliseconds>
+Daemon::guardMemory() noexcept {
+	auto const available = _systemMemory.available();
+	if (!available) {
+		return none;
+	}
+
+	auto const decision = _guard.decide(*available, _server->clientCount());
+	auto const leftMiB	= *available / (1024 * 1024);
+	if (decision.refusesClients != _refusesClients) {
+		_refusesClients = decision.refusesClients;
+		_server->refuseClients(_refusesClients);
+		if (_refusesClients) {
+			_log.warning("The system has only {} MiB of memory left: no more clients than {} for now", leftMiB,
+						 _server->clientCount());
+		} else {
+			_log.info("The system has {} MiB of memory left: accepting clients again", leftMiB);
+		}
+	}
+
+	guardContexts(*available);
+
+	_closedClients += _server->shedClients(decision.clientsToClose);
+	if (_refusesClients) {
+		returnMemory();
+	}
+
+	auto const now = std::chrono::steady_clock::now();
+	if (_closedClients > 0 && now - _loggedClosedAt >= std::chrono::seconds{1}) {
+		_log.warning("Closed the connections of {} clients to get memory back. {} MiB were left, {} clients are",
+					 std::exchange(_closedClients, 0), leftMiB, _server->clientCount());
+		_loggedClosedAt = now;
+	}
+
+	return decision.nextLook;
+}
+
+
+void
+Daemon::guardContexts(uint64 available) noexcept {
+	auto const least = _refusesContexts ? _guard.reserve() + _guard.reserve() / 2 : _guard.reserve();
+	if ((available < least) == _refusesContexts) {
+		return;
+	}
+	_refusesContexts = !_refusesContexts;
+	_supervisor->refuseContexts(_refusesContexts);
+	if (_refusesContexts) {
+		_log.warning("The system has only {} MiB of memory left: no new contexts for now", available / MiB);
+	} else {
+		_log.info("The system has {} MiB of memory left: there can be new contexts again", available / MiB);
+	}
+}
+
+
+void
+Daemon::returnMemory() noexcept {
+	if (!_trimmer.begin(HeapTrimmer::Clock::now())) {
+		return;
+	}
+	_gpuThreads->execute(_trimming);  // There is only one at a time
+}
+
+
+void
+Daemon::reload() noexcept {
+	auto isReloaded = false;
+	try {
+		if (_keyFile.empty() || checkKeyFile(_keyFile, _log)) {
+			onServer([&]() noexcept { isReloaded = _server->reloadCredentials().isOk(); });
+		}
+	} catch (std::exception const&) {  // No memory
+	}
+
+	if (isReloaded) {
+		_log.info("Certificates were read again. Other settings need a restart");
+	} else {
+		_log.error("Certificates were NOT read again: the old ones stay in use");
 	}
 }

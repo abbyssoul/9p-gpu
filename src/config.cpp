@@ -72,6 +72,20 @@ constexpr size_t MaxSocketPath = sizeof(sockaddr_un::sun_path) - 1;
 static_assert(MaxSocketPath == 107, "A message below has this number");
 
 
+/// Setting of one text.
+struct TextSetting {
+	StringLiteral key;
+	StringView TlsFiles::* member{nullptr};
+	bool				   isPath{true};
+};
+
+constexpr TextSetting TlsSettings[] = {
+	{"tls-certificate", &TlsFiles::certificate, true}, {"tls-key", &TlsFiles::key, true},
+	{"tls-user-ca", &TlsFiles::userAuthorities, true}, {"tls-user-domain", &TlsFiles::userDomain, false},
+	{"tls-revoked", &TlsFiles::revoked, true},		   {"tls-pinned-keys", &TlsFiles::pinnedKeys, true},
+};
+
+
 struct LevelName {
 	StringLiteral	name;
 	apsio::LogLevel level;
@@ -146,6 +160,12 @@ struct Reader {
 		if (key.equals("memory-mib")) {
 			return readNumber(value, MinMemoryMiB, MaxMemoryMiB, config.memoryMiB);
 		}
+		if (key.equals("reserve-mib")) {
+			return readNumber(value, uint32{0}, MaxMemoryMiB, config.reserveMiB);
+		}
+		if (key.equals("send-threads")) {
+			return readNumber(value, uint16{0}, MaxThreads, config.sendThreads);
+		}
 		if (key.equals("gpu-threads")) {
 			return readNumber(value, Config::MinGpuThreads, MaxThreads, config.gpuThreads);
 		}
@@ -173,6 +193,24 @@ struct Reader {
 		if (key.equals("log-level")) {
 			return readLevel(value);
 		}
+		if (key.equals("tls-kernel")) {
+			auto const isYes = value.equals("yes");
+			if (!isYes && !value.equals("no")) {
+				return "it has to be yes or no";
+			}
+			config.usesKernelTls = isYes;
+			return {};
+		}
+
+		for (auto const& setting : TlsSettings) {
+			if (key.equals(setting.key)) {
+				if (setting.isPath && !isAbsolutePath(value)) {
+					return "it has to be an absolute path";
+				}
+				config.tls.*setting.member = value;
+				return {};
+			}
+		}
 
 		return "there is no such setting";
 	}
@@ -180,23 +218,29 @@ struct Reader {
 	StringLiteral readEndpoint(StringView value) noexcept {
 		auto const endpoint = tryParseDialString(value);
 		if (!endpoint || (*endpoint).address.empty()) {
-			return "it has to be unix:<path>";
+			return "it has to be tls:<address>:<port> or unix:<path>";
 		}
 
 		auto const protocol = (*endpoint).protocol;
 		if (protocol == kProtocolTCP) {
-			return "tcp has no encryption";
+			return "tcp has no encryption: use tls";
 		}
-		if (protocol != kProtocolUnix) {
-			return "only unix:<path> endpoints are supported yet";
-		}
-		if (!isAbsolutePath((*endpoint).address)) {
+		if (protocol == apsio::kProtocolTLS) {
+			if ((*endpoint).service.empty()) {
+				return "the port is missing";
+			}
+		} else if (protocol != kProtocolUnix) {
+			return "it has to be tls:<address>:<port> or unix:<path>";
+		} else if (!isAbsolutePath((*endpoint).address)) {
 			return "the path of a socket has to be absolute";
-		}
-		if ((*endpoint).address.size() > MaxSocketPath) {
+		} else if ((*endpoint).address.size() > MaxSocketPath) {
 			return "the path of a socket is too long: the system allows 107 bytes";
 		}
-		if (std::ranges::contains(config.endpoints, (*endpoint).address, &DialString::address)) {
+		auto const isSame = [&](DialString const& other) noexcept {
+			return other.protocol == protocol && other.address.equals((*endpoint).address) &&
+				   other.service.equals((*endpoint).service);
+		};
+		if (std::ranges::any_of(config.endpoints, isSame)) {
 			return "it is given twice";
 		}
 
@@ -245,11 +289,19 @@ struct Reader {
 	}
 
 	StringLiteral readAuth(StringView value) noexcept {
-		if (!value.equals("local")) {
-			return "only 'local' is supported yet";
-		}
-		config.acceptsLocalUsers = true;
-		return {};
+		auto problem = StringLiteral{};
+		value.split(',', [&](StringView item) {
+			auto const mechanism = item.trim();
+			if (mechanism.equals("certificate")) {
+				config.acceptsCertificates = true;
+			} else if (mechanism.equals("local")) {
+				config.acceptsLocalUsers = true;
+			} else {
+				problem = "the mechanisms are: certificate, local";
+			}
+		});
+
+		return problem;
 	}
 
 	StringLiteral readLevel(StringView value) noexcept {
@@ -286,16 +338,65 @@ canRepeat(StringView key) noexcept {
 }
 
 
+/// Check that the files for TLS fit to each other.
+Optional<Problem>
+findMismatch(TlsFiles const& tls) noexcept {
+	if (tls.certificate.empty()) {
+		return Problem{.key = "tls-certificate", .reason = "a tls endpoint needs it"};
+	}
+	if (tls.key.empty()) {
+		return Problem{.key = "tls-key", .reason = "a tls endpoint needs it"};
+	}
+	if (tls.userAuthorities.empty() && tls.pinnedKeys.empty()) {
+		return Problem{.key = "tls-user-ca", .reason = "a tls endpoint needs it, or tls-pinned-keys"};
+	}
+	if (tls.userAuthorities.empty() != tls.userDomain.empty()) {
+		return Problem{.key = "tls-user-domain", .reason = "it and tls-user-ca need each other"};
+	}
+	if (tls.userAuthorities.empty() && !tls.revoked.empty()) {
+		return Problem{.key = "tls-revoked", .reason = "it has no effect without tls-user-ca"};
+	}
+
+	return none;
+}
+
+
+/// Check that settings fit to each other. @return What does not, or none.
 Optional<Problem>
 findMismatch(Config const& config) noexcept {
+	auto const isTls   = [](DialString const& endpoint) noexcept { return endpoint.protocol == apsio::kProtocolTLS; };
+	auto const hasTls  = std::ranges::any_of(config.endpoints, isTls);
+	auto const hasUnix = !std::ranges::all_of(config.endpoints, isTls);
 	if (config.endpoints.empty()) {
 		return Problem{.key = "listen", .reason = "it is missing: there is no default"};
 	}
 	if (config.shares.empty()) {
 		return Problem{.key = "share", .reason = "it is missing: there is nothing to serve"};
 	}
-	if (!config.acceptsLocalUsers) {
+	if (!config.acceptsCertificates && !config.acceptsLocalUsers) {
 		return Problem{.key = "auth", .reason = "it is missing: there is no default"};
+	}
+	if (hasTls != config.acceptsCertificates) {
+		return Problem{.key	   = "auth",
+					   .reason = hasTls ? StringLiteral{"a tls endpoint needs 'certificate'"}
+										: StringLiteral{"'certificate' needs a tls endpoint"}};
+	}
+	if (hasUnix != config.acceptsLocalUsers) {
+		return Problem{.key	   = "auth",
+					   .reason = hasUnix ? StringLiteral{"a unix endpoint needs 'local'"}
+										 : StringLiteral{"'local' needs a unix endpoint"}};
+	}
+
+	if (hasTls) {
+		return findMismatch(config.tls);
+	}
+	for (auto const& setting : TlsSettings) {
+		if (!(config.tls.*setting.member).empty()) {
+			return Problem{.key = setting.key, .reason = "it has no effect without a tls endpoint"};
+		}
+	}
+	if (config.usesKernelTls) {
+		return Problem{.key = "tls-kernel", .reason = "it has no effect without a tls endpoint"};
 	}
 
 	return none;

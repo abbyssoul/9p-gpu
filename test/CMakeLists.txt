@@ -5,6 +5,7 @@ set(TEST_SOURCE_FILES
         test_command.cpp
         test_config.cpp
         test_daemon.cpp
+        test_memoryGuard.cpp
         test_nodeId.cpp
         test_signals.cpp
         test_threadPool.cpp

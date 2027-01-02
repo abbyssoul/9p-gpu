@@ -125,6 +125,10 @@ Supervisor::~Supervisor() {
 
 gpud::Result<std::shared_ptr<GpuContext>>
 Supervisor::makeContext(GpuContext::Settings const& settings, ShareQuota::Charge&& charge) {
+	if (_isShortOfMemory.load(std::memory_order_relaxed)) {
+		return makeError(GenericError::NOMEM, "the computer has too little memory");
+	}
+
 	int sockets[2];
 	if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets) != 0) {
 		return makeErrno("context:socket");

@@ -8,7 +8,7 @@ GPUs as synthetic trees.
 It differs from `apsiod` in one important way: **the daemon never loads a GPU driver.** Each context has a worker process
 that does, and that can be killed.
 
-**It is the goal for version 1.** Missing so far, with the steps of the [plan](phase-2-plan.md): TLS, `send-threads`, and the memory guard (2), `OpenCLBackend` (3),
+**It is the goal for version 1.** Missing so far, with the steps of the [plan](phase-2-plan.md): `OpenCLBackend` (3),
 [confinement](#36-confinement), but for core dumps (4), binary batches and more than one queue (7), changes for `+changes` (8), metrics (Phase 6), and all
 [clients](#7-clients) but the mount.
 
@@ -46,7 +46,7 @@ Workstation (no GPU required)                 GPU host (AMD / NVIDIA)
 | `daemon.{hpp,cpp}` | Owns everything below |
 | `log.{hpp,cpp}` + `liblogq` | Non-blocking log (`discard_new`, never `stderr` directly) |
 | `metrics.{hpp,cpp}`, `telemetry.{hpp,cpp}` + `libmetriq` | Fixed-size metrics, exported by a thread of their own |
-| `memoryGuard.{hpp,cpp}` | Watches the host's memory (`reserve-mib`), and refuses or closes the newest clients |
+| `memoryGuard.{hpp,cpp}` | Watches the host's memory (`reserve-mib`), refuses new contexts, and refuses or closes the newest clients |
 | `signals.{hpp,cpp}` | Control thread: `SIGTERM`/`SIGINT` stop the server, `SIGHUP` reloads credentials |
 | `threadPool.{hpp,cpp}` | `apsio::Executor` pools for `Workers::files` and `Workers::sends` |
 | `gpuFs.{hpp,cpp}` | `GpuFS`: the tree, and who has which file open |
@@ -347,7 +347,8 @@ Quotas are checked and charged before a worker is asked, and given back when the
 - **Daemons do not know of each other.** If several use one GPU, the administrator has to choose each `vram-mib` so that the
   sum fits. Two shares of one daemon for the same device are refused at the start.
 - The driver's own VRAM for a context is not counted. Leave room for it: [155 MiB with ROCm, 83 MiB with NVIDIA](gpu-process-spike.md).
-- The memory of worker processes is not in `memory-mib`, but the `MemoryGuard` sees it. `max-contexts` limits it.
+- The memory of worker processes is not in `memory-mib`, but the `MemoryGuard` sees it. While less than `reserve-mib` is left, `clone` fails with
+  `ENOMEM`. `max-contexts` limits it too.
 
 ---
 

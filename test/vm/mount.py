@@ -776,5 +776,43 @@ for what, expected in (("destroy", errno.ECANCELED), ("crash", errno.EIO), ("han
                          [line if "file" in line else line.rsplit(" ", 1)[0] for line in found.splitlines()])
 
 
+class TlsMountTest(gpud.TlsTest, MountTest):
+    """The same, and over the network: mount.9ps encrypts for the kernel's client, which can not do that."""
+
+    TLS = ""  # More options for mount.9ps
+
+    def default_config(self, extra="", threads=2):
+        return self.tls_config(f"gpu-threads: {threads}\n{extra}")
+
+    def mount(self, name="gpu0", at=None):
+        at = at or self.mount_point
+        keys = ",".join(f"{option}={self.keys[file]}" for option, file in
+                        (("cert", "user.crt"), ("key", "user.key"), ("ca", "servers.crt")))
+        done = subprocess.run([os.environ["MOUNT_9PS"], f"127.0.0.1:/{name}", at, "-o",
+                               f"port={self.port},{keys},access=any,cache=none,msize=1048576{self.TLS}"],
+                              capture_output=True, text=True, timeout=gpud.DEADLINE, check=False)
+        self.assertEqual(0, done.returncode, done)
+        self.addCleanup(self.unmount, at)
+
+
+class KernelTlsMountTest(TlsMountTest):
+    """Here the client's kernel encrypts."""
+
+    TLS = ",ktls"
+
+
+def load_tests(loader, tests, _):
+    """Those of TlsTest run without a mount, and some of MountTest are enough with the last one."""
+    chosen = unittest.TestSuite()
+    for case in (test for group in tests for test in group):
+        name = case.id().rsplit(".", 1)[1]
+        if isinstance(case, TlsMountTest) and not hasattr(MountTest, name):
+            continue
+        if isinstance(case, KernelTlsMountTest) and name not in ("test_walkthrough", "test_eight_programs"):
+            continue
+        chosen.addTest(case)
+    return chosen
+
+
 if __name__ == "__main__":
     unittest.main()
