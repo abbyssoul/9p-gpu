@@ -1,6 +1,6 @@
 # Step 3 of Phase 1: `GpuFS` with Contexts
 
-**Status:** accepted, January 2027, with all [decisions](#decisions). **Part 1 of [6](#order-of-work) is built.** It has the details for
+**Status:** accepted, January 2027, with all [decisions](#decisions). **Parts 1 and 2 of [6](#order-of-work) are built.** It has the details for
 [step 3 of the plan](phase-1-plan.md#3-gpufs-with-contexts).
 
 **Result:** `version`, `info`, `clone`, and `ctx/<cid>/` with `ctl` (`alloc`, `free`, `destroy`) and `status`, for programs and for shells
@@ -173,7 +173,7 @@ New settings, each refused if it is out of range:
 
 | Setting | Range | Default |
 | --- | --- | --- |
-| `vram-mib` | 1 to what the device has | See decision 5 |
+| `vram-mib` | 1 to what the device has. The parser only knows that it is at most 16 TiB, and a worker tells the rest | See decision 5 |
 | `max-contexts` | 1 to 1024 | 16 |
 | `max-buffers-per-context` | 1 to 65536 | 256 |
 | `staging-mib` | 1 to 1024 | 32 |
@@ -197,7 +197,9 @@ Each is a commit with its tests:
 
 1. **The supervisor** *(done)*: the five changes above. Tests: a start that nobody waits for, a context that is dropped after it was lost, all of it
    without memory, and `stop` while threads wait for answers, requests, and places. 14 faults that were caused on purpose were all noticed.
-2. **Without threads:** `fileId`, the parser, and the settings. Tests: all kinds differ, and none is 0. Each malformed command, with random bytes too.
+2. **Without threads** *(done)*: `fileId`, the parser, and the settings. Nothing uses them before parts 3 to 5: until then there are no contexts that
+   the settings could limit. Tests: all kinds differ, and none is 0. Each malformed command, with random bytes too, and
+   compared with a second parser. 20 faults that were caused on purpose were all noticed.
 3. **The tree:** `version`, `info`, `clone`, `ctx/`, and `status`, used through a `Vfs` in C++. Tests: leases in each order, a start that is slow,
    fails, or ends while somebody waits, and a wait that ends at the moment when it begins. What is gone, also by a node from before.
 4. **`ctl`:** replies read byte by byte and at any offset, commands at the same time, all quotas with their errors, and the two ways to report

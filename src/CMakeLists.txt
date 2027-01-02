@@ -19,6 +19,7 @@ install(TARGETS 9p-gpu-worker RUNTIME DESTINATION libexec/9p-gpu COMPONENT daemo
 
 # All but main(), for the tests
 add_library(${PROJECT_NAME}_core STATIC
+        command.cpp
         config.cpp
         daemon.cpp
         log.cpp

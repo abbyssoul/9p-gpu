@@ -41,6 +41,19 @@ constexpr uint32 MaxMemoryMiB = 1024 * 1024;
 /// A client that sends large messages needs up to this much, so less memory is of no use.
 constexpr uint32 MinMemoryMiB = 16;
 
+/// Largest limit for the memory of a device, 16 TiB: a larger number is a mistake. Whether the device has as much is
+/// only known when a worker has asked it.
+constexpr uint32 MaxVramMiB = 16 * 1024 * 1024;
+
+/// Each context is a process that takes 30 to 100 MiB of the host.
+constexpr uint32 MaxContexts = 1024;
+
+/// What the context needs to know of them is allocated with it.
+constexpr uint32 MaxBuffers = 65536;
+
+/// Memory that one context shares with its worker.
+constexpr uint32 MaxStagingMiB = 1024;
+
 /// Most worker threads.
 constexpr uint16 MaxThreads = 256;
 
@@ -128,6 +141,18 @@ struct Reader {
 		}
 		if (key.equals("gpu-threads")) {
 			return readNumber(value, Config::MinGpuThreads, MaxThreads, config.gpuThreads);
+		}
+		if (key.equals("vram-mib")) {
+			return readNumber(value, uint32{1}, MaxVramMiB, config.vramMiB);
+		}
+		if (key.equals("max-contexts")) {
+			return readNumber(value, uint32{1}, MaxContexts, config.maxContexts);
+		}
+		if (key.equals("max-buffers-per-context")) {
+			return readNumber(value, uint32{1}, MaxBuffers, config.maxBuffers);
+		}
+		if (key.equals("staging-mib")) {
+			return readNumber(value, uint32{1}, MaxStagingMiB, config.stagingMiB);
 		}
 		if (key.equals("log-level")) {
 			return readLevel(value);

@@ -65,6 +65,14 @@ struct Config {
 	Solace::uint32					 memoryMiB{512};
 	Solace::Optional<Solace::uint16> gpuThreads;  //!< "gpu-threads": DefaultGpuThreads if omitted
 
+	// For each share
+	Solace::Optional<Solace::uint32> vramMiB;  //!< "vram-mib": if omitted, all that the device has
+	Solace::uint32					 maxContexts{16};
+
+	// For each context
+	Solace::uint32 maxBuffers{256};  //!< "max-buffers-per-context"
+	Solace::uint32 stagingMiB{32};
+
 	apsio::LogLevel logLevel{apsio::LogLevel::Info};
 };
 

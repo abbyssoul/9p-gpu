@@ -192,6 +192,9 @@ bytes, Linux believes that the file is that long, and a `read` can fail with `EN
 
 #### Supported `ctl` commands (newline-terminated UTF-8)
 
+Spaces or tabs separate the words, and numbers are decimal, without a sign. All else gives `EINVAL`, also a second line or a word too many: nothing is
+ignored.
+
 | Command | Effect | Reply | Error cases |
 | --- | --- | --- | --- |
 | `alloc <bytes> [flags]` | Allocates VRAM buffer `<bid>` of `<bytes>`, **filled with zeros** (optional flags: `rw` default, `ro`, `wo`) | `ok <bid>\n` | `EINVAL`, `ENOMEM`, `ENOSPC` |

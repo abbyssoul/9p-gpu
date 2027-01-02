@@ -2,8 +2,10 @@ set(TEST_SOURCE_FILES
         ci/teamcity_messages.cpp
         ci/teamcity_gtest.cpp
         main_gtest.cpp
+        test_command.cpp
         test_config.cpp
         test_daemon.cpp
+        test_nodeId.cpp
         test_signals.cpp
         test_threadPool.cpp
     )

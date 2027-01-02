@@ -22,6 +22,7 @@
 #define GPUD_GPUCONTEXT_HPP
 
 #include "descriptor.hpp"
+#include "nodeId.hpp"
 #include "shareQuota.hpp"
 #include "sharedMemory.hpp"
 #include "workerProcess.hpp"
@@ -71,9 +72,6 @@ auto errorFor(EndReason reason) noexcept -> Solace::Error;
 /// Number of a buffer in its context, from 1. It is not used again.
 using BufferId	   = Solace::uint64;
 using BufferAccess = worker::BufferAccess;
-
-/// Files of buffers have this number in their fileId, which has 25 bits for it.
-constexpr BufferId MaxBufferId = (BufferId{1} << 25) - 1;
 
 
 using KernelRun		 = worker::KernelRun;
@@ -133,7 +131,7 @@ public:
 		Solace::uint32 maxBuffers{256};
 		Solace::uint64 sharedBytes{worker::PlaceSize};  //!< Size of the shared memory: a multiple of worker::PlaceSize
 		std::shared_ptr<ContextObserver> observer{};  //!< Empty if nobody wants to know
-		BufferId lastBuffer{MaxBufferId};  //!< After this one, no more can be made. Tests have a smaller one
+		BufferId lastBuffer{NodeId::MaxItem};  //!< After it, no more can be made, as files have such numbers
 	};
 
 	GpuContext(PassKey, class Supervisor& supervisor, Settings const& settings, ShareQuota::Charge&& charge,

@@ -303,7 +303,8 @@ class DaemonTest(unittest.TestCase):
         self.assertIn("no problems found", res.stdout)
 
         bad_cases = [
-            ("unknown-key", self.default_config("vram-mib: 1024\n"), "line 5"),
+            ("unknown-key", self.default_config("no-such-setting: 1024\n"), "line 5"),
+            ("out-of-range", self.default_config("max-contexts: 0\n"), "max-contexts"),
             ("tls-listen", "listen: tls:[::]:5641\nshare: gpu0 mock:0\nauth: local\n", "line 1"),
             ("opencl-share", f"listen: unix:{self.socket_path}\nshare: gpu0 opencl:0\nauth: local\n", "line 2"),
             ("cert-auth", f"listen: unix:{self.socket_path}\nshare: gpu0 mock:0\nauth: certificate\n", "line 3"),
