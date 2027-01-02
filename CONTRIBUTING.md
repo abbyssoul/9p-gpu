@@ -18,6 +18,7 @@ make
 make test
 make test-integration
 make test-threads   # with ThreadSanitizer
+make test-stress    # contexts that start and end at random, for 30 s
 ```
 
 `./configure --enable-debug --enable-sanitizer` is for AddressSanitizer and UndefinedBehaviorSanitizer. The program is

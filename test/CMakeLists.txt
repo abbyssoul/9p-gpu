@@ -26,16 +26,27 @@ add_test(
 add_executable(lying-worker EXCLUDE_FROM_ALL lyingWorker.cpp)
 target_include_directories(lying-worker PRIVATE ${PROJECT_SOURCE_DIR}/src)
 target_compile_features(lying-worker PRIVATE cxx_std_23)
+target_compile_definitions(lying-worker PRIVATE HONEST_WORKER="$<TARGET_FILE:9p-gpu-worker>")
 
 add_executable(test_workers EXCLUDE_FROM_ALL main_gtest.cpp ci/teamcity_messages.cpp ci/teamcity_gtest.cpp
     test_workers.cpp
     test_workerRequests.cpp
     test_workerCommands.cpp
+    test_workerIsolation.cpp
     )
 target_link_libraries(test_workers ${PROJECT_NAME}_workers GTest::gtest)
 target_compile_definitions(test_workers PRIVATE LYING_WORKER="$<TARGET_FILE:lying-worker>")
 add_dependencies(test_workers 9p-gpu-worker lying-worker)
 add_test(NAME test_workers COMMAND test_workers)
+
+# A few seconds, to see that it works. "make test-stress" takes longer
+add_executable(test_workersStress EXCLUDE_FROM_ALL main_gtest.cpp ci/teamcity_messages.cpp ci/teamcity_gtest.cpp
+    test_workersStress.cpp
+    )
+target_link_libraries(test_workersStress ${PROJECT_NAME}_workers GTest::gtest)
+target_compile_definitions(test_workersStress PRIVATE LYING_WORKER="$<TARGET_FILE:lying-worker>")
+add_dependencies(test_workersStress 9p-gpu-worker lying-worker)
+add_test(NAME test_workersStress COMMAND test_workersStress)
 
 # It replaces operator new, so it is a program of its own too
 add_executable(test_workersAllocation EXCLUDE_FROM_ALL test_workersAllocation.cpp)
@@ -43,4 +54,4 @@ target_link_libraries(test_workersAllocation ${PROJECT_NAME}_workers)
 add_dependencies(test_workersAllocation 9p-gpu-worker)
 add_test(NAME test_workersAllocation COMMAND test_workersAllocation)
 
-add_dependencies(test_${PROJECT_NAME} test_workers test_workersAllocation)
+add_dependencies(test_${PROJECT_NAME} test_workers test_workersAllocation test_workersStress)

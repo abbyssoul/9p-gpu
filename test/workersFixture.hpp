@@ -30,13 +30,16 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <random>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -134,6 +137,34 @@ errorOf(Result<T> const& result) {
 }
 
 
+inline KernelArgument
+bufferOf(BufferId buffer, Solace::uint64 offset = 0) {
+	return {.kind = KernelArgument::Kind::Buffer, .value = buffer, .offset = offset};
+}
+
+inline KernelArgument
+valueOf(Solace::uint32 value) {
+	return {.kind = KernelArgument::Kind::Value, .size = 4, .value = value};
+}
+
+inline KernelArgument
+valueOf(float value) {
+	return valueOf(std::bit_cast<Solace::uint32>(value));
+}
+
+inline KernelRun
+makeRun(std::string_view name, std::vector<KernelArgument> const& arguments = {}, Solace::uint64 count = 1) {
+	auto run		  = KernelRun{};
+	run.nameSize	  = static_cast<Solace::uint32>(name.size());
+	run.argumentCount = static_cast<Solace::uint32>(arguments.size());
+	run.global[0]	  = count;
+	std::ranges::copy(name, run.name.begin());
+	std::ranges::copy(arguments, run.arguments.begin());
+
+	return run;
+}
+
+
 class TestWorkers : public ::testing::Test {
 protected:
 	static constexpr Solace::uint64 MaxBytes = 16ULL * 1024 * 1024 * 1024;
@@ -191,7 +222,7 @@ protected:
 		}
 		auto const difference = std::ranges::mismatch(found, expected).in1 - found.begin();
 		return found == expected ? ::testing::AssertionSuccess()
-								 : ::testing::AssertionFailure() << "another Solace::byte at " << difference;
+								 : ::testing::AssertionFailure() << "another byte at " << difference;
 	}
 
 	/// The worker does not answer any more, until it goes on or is killed.
@@ -205,6 +236,14 @@ protected:
 			threads.emplace_back(work, i);
 		}
 		return threads;
+	}
+
+	static bool isRunning(pid_t process) {
+		auto file  = std::ifstream{"/proc/" + std::to_string(process) + "/stat"};
+		auto words = std::string{};
+		std::getline(file, words);
+		auto const end = words.rfind(')');  // Of its name. The state follows
+		return end != std::string::npos && end + 2 < words.size() && words[end + 2] != 'Z';
 	}
 
 	RecordedLog					log;

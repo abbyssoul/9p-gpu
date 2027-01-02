@@ -177,6 +177,10 @@ WorkerProcesses::kill(WorkerProcess const& process) noexcept {
 
 Optional<WorkerExit>
 WorkerProcesses::reap(WorkerProcess const& process) noexcept {
+	// Others that it has started would stay, with what they have of the GPU. They are in its group, unless they have
+	// left that. Its number belongs to nobody else, as long as it was not reaped
+	::kill(-process.id, SIGKILL);
+
 	auto info	= siginfo_t{};
 	auto result = 0;
 	do {

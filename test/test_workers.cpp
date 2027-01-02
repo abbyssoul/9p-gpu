@@ -127,6 +127,9 @@ TEST_F(TestWorkers, failsToStart) {
 			 Case{"other-magic", EndReason::Protocol, "(protocol)"},
 			 Case{"other-version", EndReason::Protocol, "(protocol)"},
 			 Case{"other-kind", EndReason::Protocol, "(protocol)"},
+			 Case{"done-first", EndReason::Protocol, "(protocol)"},
+			 Case{"finished-first", EndReason::Protocol, "(protocol)"},
+			 Case{"run-first", EndReason::Protocol, "(protocol)"},
 			 Case{"reserved", EndReason::Protocol, "(protocol)"},
 			 Case{"unused-value", EndReason::Protocol, "(protocol)"},
 			 Case{"request-number", EndReason::Protocol, "(protocol)"},
@@ -166,6 +169,30 @@ TEST_F(TestWorkers, noticesWhenAnActiveWorkerEnds) {
 		auto const isLie = std::string_view{fault} == "ready-twice" || std::string_view{fault} == "unasked";
 		EXPECT_EQ(isLie ? EndReason::Protocol : EndReason::WorkerExit, context->reason());
 	}
+}
+
+
+TEST_F(TestWorkers, endsWhatAWorkerHasStarted) {
+	begin(LYING_WORKER);
+	auto const context = make("leaves-child");
+	ASSERT_TRUE(context);
+	supervisor->start(*context);
+	auto const child = static_cast<pid_t>(context->deviceMemory().total - 1000);
+	ASSERT_LT(1, child);
+	EXPECT_TRUE(isGone(context));
+	EXPECT_TRUE(becomesTrue([&]() { return !isRunning(child); }, 500ms));
+}
+
+
+TEST_F(TestWorkers, givesNoWayToTheDaemon) {
+	begin(LYING_WORKER);
+	EXPECT_TRUE(start("can-not-resize")) << log.lines;
+
+	ASSERT_TRUE(start("is-clean"));
+	auto const before = countDescriptors();
+	auto const other  = start("sends-descriptor");
+	ASSERT_TRUE(other) << "That a message has more is not seen";
+	EXPECT_EQ(before + 3, countDescriptors()) << "Socket, memory and process, but nothing of the worker";
 }
 
 

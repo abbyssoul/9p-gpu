@@ -10,12 +10,13 @@ COVERAGE_REPORT = coverage.info
 CPPCHECK ?= cppcheck
 CONAN_FLAGS ?=
 CPPSTD ?= 23
+STRESS_SECONDS ?= 30
 
 ifdef CONAN_PROFILE
     CONAN_INSTALL_PROFILE = --profile:host "$(CONAN_PROFILE)"
 endif
 
-.PHONY: all build-config daemon tests test test-threads test-integration install
+.PHONY: all build-config daemon tests test test-threads test-stress test-integration install
 all: daemon
 
 # Unreleased dependencies must be in the Conan cache first: see ci/export-deps.sh.
@@ -46,8 +47,13 @@ test-threads: build-config
 		-DCMAKE_TOOLCHAIN_FILE=$(CURDIR)/$(BUILD_DIR)/generators/conan_toolchain.cmake \
 		-DCMAKE_CXX_STANDARD=$(CPPSTD) -DCMAKE_BUILD_TYPE=$(BUILD_TYPE) \
 		-DGPUD_THREAD_SANITIZER=ON -DGPUD_BUILD_TESTS=ON
-	cmake --build build/Threads --target test_workers --parallel
+	cmake --build build/Threads --target test_workers test_workersStress --parallel
 	TSAN_OPTIONS=halt_on_error=1 build/Threads/bin/test_workers
+	TSAN_OPTIONS=halt_on_error=1 GPUD_STRESS_SECONDS=$(STRESS_SECONDS) build/Threads/bin/test_workersStress
+
+# Contexts that are started, used and ended at random, for longer than "make test" does
+test-stress: tests
+	GPUD_STRESS_SECONDS=$(STRESS_SECONDS) $(BUILD_DIR)/bin/test_workersStress
 
 # The daemon with real 9P clients, see test/integration.
 test-integration: daemon

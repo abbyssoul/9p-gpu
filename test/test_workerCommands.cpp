@@ -19,7 +19,6 @@
  ******************************************************************************/
 #include "workersFixture.hpp"
 
-#include <bit>
 #include <cerrno>
 #include <cstring>
 #include <set>
@@ -64,33 +63,6 @@ struct Results final : public CommandObserver {
 
 	std::atomic<std::chrono::milliseconds> delay{0ms};  //!< Holds the supervisor up
 };
-
-KernelArgument
-bufferOf(BufferId buffer, uint64 offset = 0) {
-	return {.kind = KernelArgument::Kind::Buffer, .value = buffer, .offset = offset};
-}
-
-KernelArgument
-valueOf(uint32 value) {
-	return {.kind = KernelArgument::Kind::Value, .size = 4, .value = value};
-}
-
-KernelArgument
-valueOf(float value) {
-	return valueOf(std::bit_cast<uint32>(value));
-}
-
-KernelRun
-makeRun(std::string_view name, std::vector<KernelArgument> const& arguments = {}, uint64 count = 1) {
-	auto run		  = KernelRun{};
-	run.nameSize	  = static_cast<uint32>(name.size());
-	run.argumentCount = static_cast<uint32>(arguments.size());
-	run.global[0]	  = count;
-	std::ranges::copy(name, run.name.begin());
-	std::ranges::copy(arguments, run.arguments.begin());
-
-	return run;
-}
 
 template <typename T>
 Bytes

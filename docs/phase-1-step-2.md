@@ -1,6 +1,6 @@
 # Step 2 of Phase 1: Worker, Protocol, and Supervisor
 
-**Status:** accepted, January 2027, with all [decisions](#decisions). **Parts 1 to 3 of 5 are built.** It has the details for [step 2 of the plan](phase-1-plan.md#2-worker-protocol-and-supervisor).
+**Status:** accepted, January 2027, with all [decisions](#decisions). **It is built,** all 5 parts. It has the details for [step 2 of the plan](phase-1-plan.md#2-worker-protocol-and-supervisor).
 
 ## In short
 
@@ -141,6 +141,17 @@ Each of these ends the context with `Protocol`:
 - `Finished` is for the oldest command that was accepted, and its end is not before its start
 - `status` is 0, `ENOMEM`, `EINVAL`, `ENOENT`, or `EIO`. Another number would reach the client
 
+Each has a case in `test/lyingWorker.cpp`, and `test/faults.hpp` lists them. All of them run, some at the same time, beside a context that
+transfers data and runs kernels: it gets the right data, and does not wait for them.
+
+A worker can also try what is no message:
+
+- **Change the size of the shared memory.** It is sealed, or the daemon would be ended by `SIGBUS` when it uses what is gone.
+- **Send a descriptor along.** The daemon does not ask for any, so Linux drops them.
+- **Start other processes,** which would stay with what they have of the GPU when the worker is killed. As each worker has a session of its
+  own, the supervisor also kills its process group, before it reaps the worker: until then, the number belongs to nobody else. A process that
+  leaves the group escapes. Only a `seccomp` filter can prevent that, see the [roadmap](roadmap.md).
+
 A worker can send only as many good messages as were asked for, and the first bad one ends it. So it can not keep the supervisor busy.
 
 ## Shared memory
@@ -233,7 +244,7 @@ reported as failed once in some dozen runs.
 | `src/supervisor.{hpp,cpp}` | The thread, its lists, limits |
 | `src/shareQuota.hpp` | Places and bytes of a share, and what a context has charged |
 | `src/worker/{main,mockBackend}.cpp`, `gpuBackend.hpp` | `9p-gpu-worker`, in `libexec/9p-gpu/` |
-| `test/lyingWorker.cpp` | A worker with a fault that its argument names |
+| `test/lyingWorker.cpp`, `faults.hpp` | A worker with a fault that its argument names |
 
 `Supervisor` is given the path of the worker and its limits, so tests can use another program and shorter times.
 
@@ -247,9 +258,12 @@ Each is a commit with its tests:
    and places, the end of a context during each, and no allocation in transfers.
 3. **Commands, done:** `Run`, `Finished`, limits, and the kernels of the mock. Tests: a hang that is killed in time, one that the client
    ends before, a crash with commands waiting, and transfers during both.
-4. **The lying worker:** those for starts, requests and commands are done. Each rule in [what the daemon checks](#what-the-daemon-checks) has a case. Another context goes on
+4. **The lying worker, done:** Each rule in [what the daemon checks](#what-the-daemon-checks) has a case. Another context goes on
    meanwhile, and its data stays right.
-5. **Together:** 30 s with many threads that start, use and end contexts at random, then no process, descriptor, or charge is left.
+5. **Together, done:** 30 s with many threads that start, use and end contexts at random, then no process, descriptor, or charge is left.
+
+`make test` runs part 5 for 5 s, and CI for 30 s with ThreadSanitizer. `make test-stress` takes 30 s, or `STRESS_SECONDS`. It fails if a run did
+not end contexts for each reason, as it would have tested less than it says. `GPUD_STRESS_SEED` repeats the choices of a run, but not its timing.
 
 ThreadSanitizer runs from the first commit on, as a job of its own in CI. It only builds this part and its tests: libraries that were
 built without it can cause false alarms.

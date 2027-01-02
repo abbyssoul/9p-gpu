@@ -22,12 +22,15 @@
 #include <array>
 #include <cerrno>
 #include <cstdlib>
+#include <cstring>
 #include <string_view>
 
 #include <dirent.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 using namespace gpud::worker;
@@ -158,6 +161,35 @@ finishWith(std::string_view fault) noexcept {
 	return 0;
 }
 
+/// Whether the size of the shared memory can not be changed. The daemon would be ended by a signal if it used what is
+/// gone.
+bool
+canNotResize() noexcept {
+	struct stat status{};
+	return ::fstat(MemoryDescriptor, &status) == 0 && ::ftruncate(MemoryDescriptor, 0) != 0 &&
+		   ::ftruncate(MemoryDescriptor, status.st_size * 2) != 0 &&
+		   ::fcntl(MemoryDescriptor, F_ADD_SEALS, F_SEAL_WRITE) != 0 &&
+		   ::fallocate(MemoryDescriptor, 0, status.st_size, 4096) != 0;
+}
+
+/// Send a descriptor along. If the daemon took it, it could run out of them.
+void
+sendDescriptor(Message& message) noexcept {
+	auto data			  = iovec{.iov_base = &message, .iov_len = sizeof(message)};
+	auto space			  = std::array<char, CMSG_SPACE(sizeof(int))>{};
+	auto header			  = msghdr{};
+	header.msg_iov		  = &data;
+	header.msg_iovlen	  = 1;
+	header.msg_control	  = space.data();
+	header.msg_controllen = space.size();
+	auto* const control	  = CMSG_FIRSTHDR(&header);
+	control->cmsg_level	  = SOL_SOCKET;
+	control->cmsg_type	  = SCM_RIGHTS;
+	control->cmsg_len	  = CMSG_LEN(sizeof(int));
+	std::memcpy(CMSG_DATA(control), &SocketDescriptor, sizeof(int));
+	::sendmsg(SocketDescriptor, &header, MSG_NOSIGNAL);
+}
+
 /// Whether this process has got what it should, and nothing else.
 bool
 isClean() noexcept {
@@ -188,7 +220,30 @@ main(int argc, char const* argv[]) {
 	ready.kind		 = MessageKind::Ready;
 	ready.values	 = {1000, 100, 0, 0, 0};
 
-	if (fault == "says-nothing") {
+	if (fault == "mock") {  // Not a fault: so a test can have honest ones beside others
+		::execv(HONEST_WORKER, const_cast<char* const*>(argv));
+		return 10;
+	} else if (fault == "says-nothing") {
+	} else if (fault == "can-not-resize") {
+		if (!canNotResize()) {
+			return 8;
+		}
+		send(ready);
+	} else if (fault == "sends-descriptor") {
+		sendDescriptor(ready);
+	} else if (fault == "done-first" || fault == "finished-first" || fault == "run-first") {
+		ready.kind	 = fault == "done-first"	   ? MessageKind::Done
+					   : fault == "finished-first" ? MessageKind::Finished
+												   : MessageKind::Run;
+		ready.values = {};
+		send(ready);
+	} else if (fault == "floods") {
+		while (::send(SocketDescriptor, &ready, sizeof(ready), MSG_NOSIGNAL) > 0) {}
+	} else if (fault == "finishes-unasked") {
+		send(ready);
+		ready	   = Message{};
+		ready.kind = MessageKind::Finished;
+		send(ready);
 	} else if (fault == "exits") {
 		return 7;
 	} else if (fault == "crashes") {
@@ -200,13 +255,15 @@ main(int argc, char const* argv[]) {
 			::pause();
 		}
 	} else if (fault == "leaves-child") {  // That keeps the socket open
-		send(ready);
-		if (::fork() != 0) {
-			::usleep(100'000);
-			return 7;
+		auto const child = ::fork();
+		if (child == 0) {
+			::sleep(5);
+			return 0;
 		}
-		::usleep(1'000'000);
-		return 0;
+		ready.values[0] = static_cast<std::uint64_t>(child) + 1000;  // For the test
+		send(ready);
+		::usleep(100'000);
+		return 7;
 	} else if (fault == "is-clean") {
 		if (!isClean()) {
 			return 8;
