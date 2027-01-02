@@ -21,7 +21,7 @@ Each is a commit or more, with its tests, and CI stays green.
 | 3 | `OpenCLBackend` *(done)* | 3 | Devices, `info`, buffers, builds, kernels. The same tests as for the mock, where there is an OpenCL |
 | 4 | Confinement *(done)* | 3 | `no_new_privs`, limits, and Landlock in the worker, and a daemon that can not be read by it |
 | 5 | Package *(done)* | 6 | `.deb` with the daemon, its worker, a systemd unit, manual pages, and `mount.9ps` as a package of its own. A release on GitHub, made by CI from a tag |
-| 6 | **Version 0.1** | | Installed from the release page on machines with AMD and NVIDIA, and used from another one |
+| 6 | **Version 0.1** *(release candidate, see [below](#release-candidate))* | | Installed from the release page on machines with AMD and NVIDIA, and used from another one |
 | 7 | Queues and batches | 2 | `queue`, `submit` with `9PGQ` and a fuzzer, `fence`, `events`, `cancel` |
 | 8 | `stats`, and news for `+changes` | 2 | The rest of the schema |
 
@@ -94,6 +94,19 @@ Tests have a worker try what is denied, and a program that includes a file of th
   authority would need lists of revoked certificates, which expire. The server does have an authority, so that its key can be replaced while clients keep theirs.
 - **One service, one account** (`gpu9p`, as a name can not begin with a digit). All clients are this user: they share the quotas and see each other's contexts.
 - **Files are open to all** (0666): on another computer, the account does not exist, and only root could open them. The option `access=` of the mount decides.
+
+## Release candidate
+
+`v0.1.0-rc1` from the release page, 3 January 2027. The daemon ran with TLS and confinement on a computer with the GPU, and another one without any
+mounted it over the local network, with `9p-gpu-client` from the same page and Linux 6.17. The examples compare each result with that of the processor.
+
+| GPU | Driver, system | 65,536 sums | SGEMM 1024²: kernel, all | SGEMM 2048²: kernel, all |
+| --- | --- | --- | --- | --- |
+| AMD RX 6400 | ROCm (3581.0), Ubuntu 26.10, Linux 7.3 | right | right: 383 ms, 707 ms | right: 4.4 s, 5.1 s |
+| NVIDIA RTX 3050 | 595.112, Ubuntu 26.04, Linux 7.0 | right | right: 44 ms, 378 ms | right: 1.3 s, 2.0 s |
+
+On these two, the package was unpacked and the daemon run by an ordinary user, not installed as a service. CI does that on Debian 12 and 13, and Ubuntu
+22.04 and 24.04, with PoCL or the mock. What is left for 0.1.0 is the service on both computers.
 
 ## Risks
 
