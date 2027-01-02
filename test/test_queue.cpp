@@ -384,10 +384,10 @@ TEST_F(TestQueue, missesNoEnd) {
 
 
 TEST_F(TestQueue, endsWaitsWithTheContext) {
-	beginHonest({.command = 400ms});
+	beginHonest({.command = 1s});
 	mount();
 	for (auto const& [how, error, line] : {std::tuple{"destroy", ECANCELED, ""}, std::tuple{"close", ECANCELED, ""},
-										   std::tuple{"crash", EIO, "lost-reason: worker-exit"},
+										   std::tuple{"kill", EIO, "lost-reason: worker-exit"},
 										   std::tuple{"hang", EIO, "lost-reason: kernel-timeout"}}) {
 		SCOPED_TRACE(how);
 		auto const name	   = std::string{how};
@@ -398,8 +398,7 @@ TEST_F(TestQueue, endsWaitsWithTheContext) {
 		ASSERT_TRUE(silent);
 		ASSERT_EQ("ok 1\n", ask(*context->queue, "dispatch 0 sleep_ms 1 --args u32:200\n"));
 		auto good = beginSync(context->submit);
-		ASSERT_EQ("ok 2\n",
-				  ask(*context->queue, "dispatch 0 " + (line[0] != '\0' ? name : std::string{"hang"}) + " 1\n"));
+		ASSERT_EQ("ok 2\n", ask(*context->queue, "dispatch 0 hang 1\n"));
 		auto first = beginSync(context->submit);
 		ASSERT_EQ("ok 3\n", ask(*context->queue, "dispatch 0 sleep_ms 1 --args u32:1\n"));
 		auto second = beginSync(context->queue->file);
@@ -414,6 +413,8 @@ TEST_F(TestQueue, endsWaitsWithTheContext) {
 			context->context.reset();
 			context->ctl.reset();
 			EXPECT_EQ(Names{}, list("ctx"));
+		} else if (name == "kill") {  // A kernel that crashes could do it before the first wait has its result
+			ASSERT_EQ(0, ::kill(processes.lastStarted, SIGKILL));
 		}
 		auto const ended = Clock::now();
 		EXPECT_EQ(error, finish(context->submit, first));
@@ -542,6 +543,41 @@ TEST_F(TestQueue, keepsTheFirstError) {
 	auto failed = begin();
 	ready->take();
 	EXPECT_EQ(ENOMEM, errorOf(failed.wait->take())) << "Also if two commands have failed";
+}
+
+
+/// A request can be given up at any moment, also while the supervisor looks at it. Without UBSan, this only notices if
+/// that ends the process.
+TEST_F(TestQueue, givesUpWhileACommandFails) {
+	beginHonest();
+	auto const ready  = *ReadyWaits::make();
+	auto const leases = std::make_shared<ShareQuota>(1, 0);
+	auto	   made	  = gpud::Context::make(*supervisor, {.id = 1, .backend = "mock"}, ready,
+											ShareQuota::takePlace(quota).move(), ShareQuota::takePlace(leases).move());
+	ASSERT_TRUE(made);
+	auto  context = made.moveResult();
+	auto& gpu	  = context->gpu();
+	ASSERT_TRUE(becomesTrue([&]() { return gpu.state() == ContextState::Active; }));
+	for (auto i = 0; i < 2; ++i) {
+		ASSERT_TRUE(gpu.run(makeRun("hang"), 0));
+	}
+
+	auto isOver	  = std::atomic<bool>{false};
+	auto failures = std::atomic<unsigned>{0};
+	auto failing  = std::thread{[&]() noexcept {
+		while (!isOver) {
+			context->waits().onFinished(gpu, CommandResult{.number = 1, .status = EIO});
+			++failures;
+		}
+	}};
+	auto listener = Waiting{};
+	for (auto i = 0U; i < 50'000 || failures < 50'000; ++i) {
+		auto wait = CommandWait{context};
+		wait.start(*listener.listener);
+	}
+	isOver = true;
+	failing.join();
+	EXPECT_EQ(0, listener.listener->calls);
 }
 
 

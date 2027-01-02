@@ -212,6 +212,17 @@ protected:
 		}
 	}
 
+	/// By chance, a short run can have no worker that exits. Then it goes on.
+	bool hasTestedEnough() {
+		auto const lock = std::lock_guard{_mutex};
+		auto const has	= [&](EndReason reason) {
+			return std::ranges::any_of(_all,
+									   [&](auto const& item) noexcept { return item->context->reason() == reason; });
+		};
+
+		return has(EndReason::WorkerExit) && has(EndReason::Protocol);
+	}
+
 	std::mutex									 _mutex;
 	std::vector<std::string>					 _failures;
 	std::array<std::shared_ptr<Item>, SlotCount> _slots;
@@ -241,7 +252,7 @@ TEST_F(TestWorkersStress, leavesNothing) {
 	auto const end = Clock::now() + time;
 	runMany(ThreadCount, [&](int t) {
 		auto random = Random{static_cast<uint32>(seed * 100 + t + 1)};
-		while (Clock::now() < end) {
+		while (Clock::now() < end || (!hasTestedEnough() && Clock::now() < end + 30s)) {
 			act(random);
 		}
 	});

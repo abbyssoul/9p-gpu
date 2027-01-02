@@ -98,13 +98,12 @@ ContextWaits::onFinished(GpuContext&, CommandResult const& result) noexcept {
 				_queueError = result.status;
 			}
 			for (auto* const wait : _forCommands) {  // All of them wait for this one too
-				auto& error = static_cast<CommandWait*>(wait)->_error;
-				if (error == 0) {
-					error = result.status;
+				if (wait->_error == 0) {
+					wait->_error = result.status;
 				}
 			}
 		}
-		while (!_forCommands.empty() && static_cast<CommandWait*>(_forCommands.front())->_command <= _lastFinished) {
+		while (!_forCommands.empty() && _forCommands.front()->_command <= _lastFinished) {
 			_forCommands.front()->moveTo(_ready->_ready);
 			isAnyOver = true;
 		}
@@ -182,6 +181,15 @@ ContextWait::leave() noexcept {
 
 
 ReadyWaits::List*
+ContextWait::waitForCommands(ContextWaits& waits, uint64 last) noexcept {
+	_command = last;
+	_error	 = waits._queueError;
+
+	return _command > waits._lastFinished ? &waits._forCommands : nullptr;
+}
+
+
+ReadyWaits::List*
 StartWait::begin(ContextWaits& waits) noexcept {
 	return context().gpu().state() == ContextState::Starting ? &waits._forStart : nullptr;
 }
@@ -197,10 +205,7 @@ StartWait::take() {
 /// The server starts this once all that came before it is done. So the number is not known earlier.
 ReadyWaits::List*
 CommandWait::begin(ContextWaits& waits) noexcept {
-	_command = context().gpu().lastCommand();
-	_error	 = waits._queueError;
-
-	return _command > waits._lastFinished ? &waits._forCommands : nullptr;
+	return waitForCommands(waits, context().gpu().lastCommand());
 }
 
 
@@ -209,8 +214,8 @@ CommandWait::take() {
 	if (auto const reason = context().gpu().reason(); reason != EndReason::None) {
 		return errorFor(reason);
 	}
-	if (_error != 0) {  // Nobody changes it any more
-		return makeError(static_cast<GenericError>(_error), "queue");
+	if (auto const error = errorOfCommands(); error != 0) {
+		return makeError(static_cast<GenericError>(error), "queue");
 	}
 
 	return Ok();

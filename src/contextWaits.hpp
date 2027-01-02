@@ -97,7 +97,6 @@ public:
 private:
 	friend class ContextWait;
 	friend class StartWait;
-	friend class CommandWait;
 
 	std::shared_ptr<ReadyWaits> const _ready;
 
@@ -131,6 +130,12 @@ protected:
 	 */
 	virtual ReadyWaits::List* begin(ContextWaits& waits) noexcept = 0;
 
+	/// For begin: wait for all commands up to this one.
+	ReadyWaits::List* waitForCommands(ContextWaits& waits, Solace::uint64 last) noexcept;
+
+	/// Once it is over, as nobody changes it any more.
+	Solace::int32 errorOfCommands() const noexcept { return _error; }
+
 private:
 	friend class ReadyWaits;
 	friend class ContextWaits;
@@ -146,6 +151,11 @@ private:
 	List				 _own{this};  //!< Its entry while it is in no other list, so that none is allocated later
 	List::iterator const _entry{_own.begin()};
 	List*				 _list{&_own};  //!< The one that has the entry
+
+	// Only for those that wait for commands. They are here, as a wait is in a list until ~ContextWait, and the
+	// supervisor can find it there when what is derived from this is gone already.
+	Solace::uint64 _command{0};  //!< Number of the last one that it waits for
+	Solace::int32  _error{0};
 };
 
 
@@ -174,13 +184,7 @@ public:
 	auto take() -> Result<void> override;
 
 private:
-	friend class ContextWaits;
-
 	ReadyWaits::List* begin(ContextWaits& waits) noexcept override;
-
-	// With the mutex of the list
-	Solace::uint64 _command{0};  //!< Number of the last one that it waits for
-	Solace::int32  _error{0};
 };
 
 }  // End of namespace gpud
