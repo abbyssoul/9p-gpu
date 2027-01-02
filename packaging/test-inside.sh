@@ -32,6 +32,7 @@ grep -q render /tmp/id
 grep -q video /tmp/id
 [[ -d /etc/9p-gpu ]]
 
+useradd -m somebody  # The tests want an ordinary user, whom most images do not have
 # What docs/install.md says, and nothing else
 mkdir /keys && cd /keys
 quiet 9p-gpu-keys server localhost
