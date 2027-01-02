@@ -100,7 +100,8 @@ public:
 
 	/**
 	 * It compiles nothing: it only looks for kernels, and accepts those that it has itself. "#error" fails as usual.
-	 * Two options are for tests: "-mock-sleep" takes half a second, and "-mock-hang" never ends.
+	 * Options are for tests: "-mock-sleep" takes half a second, and "-mock-hang" never ends. "-mock-escape=<file>"
+	 * tries to get at what a worker must not reach, and the log says what came of it.
 	 */
 	Solace::Result<BuildResult, Solace::Error> build(ProgramId program, BuildFormat format, std::string_view source,
 													 std::string_view options) override;

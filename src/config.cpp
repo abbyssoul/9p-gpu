@@ -194,12 +194,10 @@ struct Reader {
 			return readLevel(value);
 		}
 		if (key.equals("tls-kernel")) {
-			auto const isYes = value.equals("yes");
-			if (!isYes && !value.equals("no")) {
-				return "it has to be yes or no";
-			}
-			config.usesKernelTls = isYes;
-			return {};
+			return readYesOrNo(value, config.usesKernelTls);
+		}
+		if (key.equals("worker-confinement")) {
+			return readYesOrNo(value, config.confinesWorkers);
 		}
 
 		for (auto const& setting : TlsSettings) {
@@ -313,6 +311,17 @@ struct Reader {
 		}
 
 		return "it has to be error, warning, info or debug";
+	}
+
+	template <typename Dest>
+	static StringLiteral readYesOrNo(StringView value, Dest& dest) noexcept {
+		auto const isYes = value.equals("yes");
+		if (!isYes && !value.equals("no")) {
+			return "it has to be yes or no";
+		}
+		dest = isYes;
+
+		return {};
 	}
 
 	template <std::unsigned_integral T, typename Dest>

@@ -133,6 +133,12 @@ class OpenClTest(gpud.WorkerTest):
             self.stop(self.daemon)
         self.assertEqual(0, self.daemon.returncode, self._read_log(self.daemon))
 
+    def restart(self, config):
+        self.tearDown()
+        self.ends_well()
+        self.daemon = self.start_daemon(config, "other.conf")
+        self.addCleanup(self.ends_well)
+
     def context(self):
         client = self.share()
         client.connection.settimeout(self.DEADLINE)
@@ -265,6 +271,19 @@ class OpenClTest(gpud.WorkerTest):
         context.ask(f"free-prog {two}")
         self.assertEqual((41, 2), struct.unpack("<2I", context.read(buffer, 8)))
 
+    def test_sources_can_not_include_files(self):
+        """A compiler shows what it does not understand. Without confinement, that is how to read a private key."""
+        secret = self.write_config("7f3a91c0 is the secret\n", "secret.key")
+        for setting in ("yes", "no"):
+            with self.subTest(setting):
+                if setting == "no":
+                    self.restart(self.device_config("worker-confinement: no\n"))
+                context = self.context()
+                program, reply = context.build(f'#include "{secret}"\nkernel void k() {{}}')
+                self.assertRegex(reply, "^error EINVAL ")
+                log = context.log(program)
+                self.assertEqual(setting == "no", "7f3a91c0" in log, log)
+
     def test_new_buffers_have_zeros(self):
         """Also where another context has just had data."""
         size = 64 * MIB
@@ -310,9 +329,7 @@ class OpenClTest(gpud.WorkerTest):
     @unittest.skipUnless(IS_HARMFUL, "it can disturb others")
     def test_kernel_that_hangs(self):
         """Its context is lost after the time limit, and another one goes on with right results."""
-        self.ends_well()
-        self.daemon = self.start_daemon(self.device_config().replace("kernel-timeout-ms: 5000", "kernel-timeout-ms: 500"),
-                                        "short.conf")
+        self.restart(self.device_config().replace("kernel-timeout-ms: 5000", "kernel-timeout-ms: 500"))
         other = self.context()
         program = other.program("kernel void twice(global uint* a) { a[get_global_id(0)] *= 2; }")
         buffer = other.buffer(array.array("I", range(1000)).tobytes())

@@ -560,7 +560,8 @@ class WorkerTest(DaemonTest):
             time.sleep(0.005)
 
     def start(self, extra="", threads=2):
-        daemon = self.start_daemon(self.default_config(extra, threads), program=self.program)
+        """Without confinement: otherwise nobody can see the daemon's descriptors, and count them."""
+        daemon = self.start_daemon(self.default_config("worker-confinement: no\n" + extra, threads), program=self.program)
         # The connection that start_daemon tried is closed some time later
         with self.share():
             pass
@@ -1582,6 +1583,36 @@ class TlsTest(DaemonTest):
                 client.open(1, "clone", flags=os.O_RDWR)
             self.assertEqual(errno.ENOMEM, caught.exception.code)
         self.stop(daemon)
+
+    def test_confinement(self):
+        """Code in a worker reaches nothing of this user. Without confinement it would, or this test shows nothing."""
+        secret = self.write_config("secret\n", "secret.key")
+        for setting, expected in (("yes", "read: EACCES, write: EACCES, signal: EPERM, memory: EACCES, environment: EACCES, "
+                                          "tcp: EACCES, own: possible"),
+                                  ("no", "read: possible, write: possible, signal: possible, ")):
+            with self.subTest(setting):
+                before = set(os.listdir(self.directory))
+                daemon = self.start_daemon(self.default_config(f"worker-confinement: {setting}\n"),
+                                           env={**os.environ, "TMPDIR": self.directory, "HTTP_PROXY": "secret"})
+                made = set(os.listdir(self.directory)) - before - {os.path.basename(self.socket_path)}
+                self.assertEqual(1, len([name for name in made if name.startswith("9p-gpud-")]), made)
+                with self.connect() as client:
+                    client.attach("gpu0")
+                    client.open(1, "clone", flags=os.O_RDWR)
+                    number = client.read(1).decode().split()[0]
+                    while "state: active" not in client.read_text("ctx", number, "status"):
+                        time.sleep(0.01)
+                    client.open(2, "ctx", number, "ctl", flags=os.O_RDWR)
+                    self.assertEqual("ok 1\n", client.command(2, "prog"))
+                    client.open(3, "ctx", number, "prog", "1", "source", flags=os.O_WRONLY)
+                    client.write(3, b"kernel void hang() {}")
+                    client.open(4, "ctx", number, "prog", "1", "build", flags=os.O_RDWR)
+                    self.assertEqual("ok\n", client.command(4, f"format=opencl-c options=-mock-escape={secret}"))
+                    log = client.read_text("ctx", number, "prog", "1", "log").replace("\n", ", ")
+                self.assertTrue(log.startswith(expected), log)
+                self.stop(daemon)
+                self.assertFalse([name for name in os.listdir(self.directory) if name.startswith("9p-gpud-")])
+                self.assertEqual(setting == "no", "not confined" in self._read_log(daemon))
 
     def test_tells_the_service_manager(self):
         path = os.path.join(self.directory, "notify")

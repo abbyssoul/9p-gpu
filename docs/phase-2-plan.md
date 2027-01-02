@@ -19,7 +19,7 @@ Each is a commit or more, with its tests, and CI stays green.
 | 1 | Programs with the mock *(done)* | 2 | `prog/<pid>/{source,build,log}`, `prog` and `free-prog`. The whole walkthrough runs |
 | 2 | TLS *(done)* | 2 | `listen: tls:…`, client certificates, pinned keys, `SIGHUP`, `send-threads`, the memory guard. The walkthrough runs with `mount.9ps` |
 | 3 | `OpenCLBackend` *(done)* | 3 | Devices, `info`, buffers, builds, kernels. The same tests as for the mock, where there is an OpenCL |
-| 4 | Confinement | 3 | `no_new_privs`, limits, and Landlock in the worker, and a daemon that can not be read by it |
+| 4 | Confinement *(done)* | 3 | `no_new_privs`, limits, and Landlock in the worker, and a daemon that can not be read by it |
 | 5 | Package | 6 | `.deb` with the daemon, its worker, a systemd unit, manual pages, and `mount.9ps` as a package of its own. A release on GitHub, made by CI from a tag |
 | 6 | **Version 0.1** | | Installed from the release page on machines with AMD and NVIDIA, and used from another one |
 | 7 | Queues and batches | 2 | `queue`, `submit` with `9PGQ` and a fuzzer, `fence`, `events`, `cancel` |
@@ -80,14 +80,11 @@ All tests with a mount run over TLS too, with `mount.9ps`, and some with its opt
 
 ## Confinement
 
-Before the driver is loaded, and as the last thing before the worker says that it is ready, in this order:
+Done, as [architecture, 3.6](architecture.md#36-confinement) describes it. It happens before the driver is loaded, in a process that
+has no other thread yet. Against the plan, there is no limit for a worker's memory: drivers reserve more address space than there is memory.
+And `/proc` is not allowed as a whole, as other processes of the same user are there.
 
-1. `no_new_privs`, no core dumps, limits for memory and descriptors.
-2. Landlock: read `/usr`, `/lib*`, `/etc/OpenCL`, `/etc/ld.so.cache`, `/opt/rocm*`, `/sys`, `/proc`; read and write the GPU's device nodes; a directory for caches, empty, and removed
-   afterwards. No TCP, and no signals to others, where the kernel can do that.
-3. A kernel without Landlock stops the start, unless `worker-confinement: no` is set.
-
-A test writes a program that includes the daemon's private key, and expects that the log has nothing of it.
+Tests have a worker try what is denied, and a program that includes a file of the same user: its content was in the log without confinement, and is not with it.
 
 ## Risks
 

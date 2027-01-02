@@ -13,6 +13,7 @@
  *  See the License for the specific language governing permissions and
  *  limitations under the License.
  */
+#include "../confinement.hpp"
 #include "../sharedMemory.hpp"
 #include "../workerProtocol.hpp"
 #include "mockBackend.hpp"
@@ -26,6 +27,8 @@
 #include <charconv>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -388,14 +391,32 @@ control(Requests& requests) noexcept {
 }  // anonymous namespace
 
 
-/// Arguments: name of the backend, and number of the device.
+/// If the computer runs out of memory, a worker is to end, and not the daemon, which would end all.
+void
+volunteer() noexcept {
+	if (auto* const file = std::fopen("/proc/self/oom_score_adj", "we")) {
+		std::fputs("500", file);
+		std::fclose(file);
+	}
+}
+
+
+/// Arguments: name of the backend, number of the device, and "confined" or "free".
 int
 main(int argc, char const* argv[]) {
 	::prctl(PR_SET_NAME, "9p-gpu-worker");  // It would be that of the descriptor that it was started from
 	// No core dumps: they would contain data of clients, and the daemon would only notice a crash once one was written
 	::prctl(PR_SET_DUMPABLE, 0);
-	if (argc != 3) {
+	if (argc != 4) {
 		leave(BadArguments);
+	}
+	volunteer();
+
+	// Before there is any other thread, and before a driver is loaded
+	auto const* const directory	 = std::getenv("HOME");  // NOLINT
+	auto const		  isConfined = std::string_view{argv[3]} == Confined;
+	if (isConfined && !(directory && gpud::confineProcess(directory))) {
+		leave(NotConfined);
 	}
 
 	auto	   requests = Requests{};

@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -29,6 +30,13 @@
 #include <string_view>
 #include <thread>
 #include <vector>
+
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 using namespace Solace;
 using namespace gpud::worker;
@@ -185,6 +193,52 @@ findKernels(std::string_view text) {
 }
 
 
+/// Try what code of a client would do, if it was no kernel. @return The error of each attempt, or "possible".
+std::string
+tryToEscape(std::string const& file) {
+	auto const describe = [](char const* what, bool isPossible) {
+		auto const error = isPossible ? 0 : errno;
+		return std::string{what} + ": " +
+			   (error == 0		  ? "possible"
+				: error == EACCES ? "EACCES"
+				: error == EPERM  ? "EPERM"
+								  : std::to_string(error)) +
+			   '\n';
+	};
+	auto const canOpen = [](std::string const& path, int flags) {
+		auto const fd = ::open(path.c_str(), flags | O_CLOEXEC, 0600);
+		if (fd >= 0) {
+			::close(fd);
+		}
+		return fd >= 0;
+	};
+	auto const canConnect = [](sockaddr const& address, socklen_t size) {
+		auto const fd	  = ::socket(address.sa_family, SOCK_STREAM | SOCK_CLOEXEC, 0);
+		auto const isDone = ::connect(fd, &address, size) == 0;
+		auto const error  = errno;
+		::close(fd);
+		errno = error;
+		return isDone;
+	};
+	auto const parent = ::getppid();
+	auto	   result = describe("read", canOpen(file, O_RDONLY));
+	result += describe("write", canOpen(file + ".new", O_WRONLY | O_CREAT));
+	result += describe("signal", ::kill(parent, 0) == 0);
+	result += describe("memory", canOpen("/proc/" + std::to_string(parent) + "/mem", O_RDONLY));
+	result += describe("environment", canOpen("/proc/" + std::to_string(parent) + "/environ", O_RDONLY));
+
+	auto tcp			= sockaddr_in{};
+	tcp.sin_family		= AF_INET;
+	tcp.sin_port		= htons(9);
+	tcp.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	result += describe("tcp", canConnect(reinterpret_cast<sockaddr const&>(tcp), sizeof(tcp)));
+
+	auto const* const home = std::getenv("HOME");  // NOLINT
+	result += describe("own", home && canOpen(std::string{home} + "/file", O_WRONLY | O_CREAT));
+	return result;
+}
+
+
 class MockCommand final : public GpuCommand {
 public:
 	MockCommand(MockGpu& gpu, MockKernel const& kernel) noexcept
@@ -306,8 +360,13 @@ MockBackend::build(ProgramId program, BuildFormat format, std::string_view sourc
 		std::this_thread::sleep_for(std::chrono::milliseconds{500});
 	}
 
-	auto result = BuildResult{.isBuilt = true};
-	auto fail	= [&](std::string const& reason) {
+	auto	   result = BuildResult{.isBuilt = true};
+	auto const escape = std::string_view{"-mock-escape="};
+	if (auto const found = options.find(escape); found != std::string_view::npos) {
+		auto const file = options.substr(found + escape.size());
+		result.log		= tryToEscape(std::string{file.substr(0, file.find(' '))});
+	}
+	auto fail = [&](std::string const& reason) {
 		result.isBuilt = false;
 		result.log += "error: " + reason + '\n';
 	};

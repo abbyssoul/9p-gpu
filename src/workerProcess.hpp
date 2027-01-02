@@ -64,6 +64,16 @@ public:
 		Solace::uint16 device{0};
 	};
 
+	/// What all workers have in common.
+	struct Room {
+		std::string directory{"/nonexistent"};  //!< The only one that they can write to, as an absolute path
+		bool		isConfined{false};  //!< See confineProcess
+	};
+
+	WorkerProcesses() = default;
+	explicit WorkerProcesses(Room room)
+		: _room{std::move(room)} {}
+
 	virtual ~WorkerProcesses();
 
 	/// Start a worker. It gets these descriptors, and nothing else of this process. It can be called on any thread.
@@ -74,6 +84,9 @@ public:
 
 	/// Reap a process if it has ended. This does not wait. @return None if it still exists.
 	virtual auto reap(WorkerProcess const& process) noexcept -> Solace::Optional<WorkerExit>;
+
+private:
+	Room _room{};
 };
 
 

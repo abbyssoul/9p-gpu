@@ -41,6 +41,10 @@ constexpr int MemoryDescriptor	= 4;  //!< Shared memory for bulk data
 constexpr int ProgramDescriptor = 5;  //!< The worker's own program
 constexpr int DescriptorsEnd	= 6;
 
+/// The third argument of a worker, after its backend and device.
+constexpr char Confined[]			 = "confined";  //!< It confines itself before it loads a driver
+constexpr char NotConfinedArgument[] = "free";
+
 /// Exit codes of a worker. Nobody sees what it writes, but the daemon logs these.
 enum Exit : int {
 	DaemonGone	 = 0,
@@ -50,6 +54,7 @@ enum Exit : int {
 	DeviceLost	 = 5,
 	NoOpenCl	 = 6,
 	NoDevice	 = 7,
+	NotConfined	 = 8,
 };
 
 /// What an exit code means, for people.
@@ -64,6 +69,7 @@ describeExit(int code) noexcept {
 	case NoOpenCl: return "there is no libOpenCL.so.1";
 	case NoDevice:
 		return "there is no such device, or its driver failed. This user may need the groups 'render' and 'video'";
+	case NotConfined: return "it could not confine itself with Landlock";
 	default: return "unknown";
 	}
 }

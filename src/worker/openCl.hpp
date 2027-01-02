@@ -67,11 +67,11 @@ namespace gpud::worker {
  */
 struct OpenCl {
 #define GPUD_DECLARE(name) decltype(&::name) name{nullptr};
-	GPUD_OPENCL_FUNCTIONS(GPUD_DECLARE)
+	GPUD_OPENCL_FUNCTIONS(GPUD_DECLARE)  // NOLINT(readability/braces)
 #undef GPUD_DECLARE
 
 	/// Of OpenCL 2.1, for SPIR-V. Nullptr if the library is older.
-	cl_program(CL_API_CALL* clCreateProgramWithIL)(cl_context, void const*, size_t, cl_int*) { nullptr };
+	cl_program(CL_API_CALL* clCreateProgramWithIL)(cl_context, void const*, size_t, cl_int*) = nullptr;
 
 	/// @return Nullptr if there is none, or one that lacks something. It is never unloaded.
 	static OpenCl const* load() noexcept;

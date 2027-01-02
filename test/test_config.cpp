@@ -86,6 +86,7 @@ TEST(TestConfig, parsesMinimalValidConfigWithDefaults) {
 	EXPECT_EQ(256U, config.maxBuffers);
 	EXPECT_EQ(32U, config.stagingMiB);
 	EXPECT_EQ(10000U, config.kernelTimeoutMs);
+	EXPECT_TRUE(config.confinesWorkers);
 	EXPECT_EQ(apsio::LogLevel::Info, config.logLevel);
 }
 
@@ -187,7 +188,6 @@ TEST(TestConfig, rejectsUnknownAndUnimplementedSettingsWithLineNumber) {
 			 StringLiteral{"unknown-setting"},
 			 StringLiteral{"vram-per-context-mib"},
 			 StringLiteral{"max-queues-per-context"},
-			 StringLiteral{"worker-confinement"},
 			 StringLiteral{"telemetry"},
 			 StringLiteral{"gateway-user"},
 		 }) {
@@ -283,7 +283,8 @@ TEST(TestConfig, parsesTls) {
 	auto const parsed = parseConfig(
 		"listen: unix:/run/s\nlisten: tls:[::]:5641\nlisten: tls:127.0.0.1:5641\nshare: gpu0 mock:0\n"
 		"auth: local, certificate\ntls-certificate: /a\ntls-key: /b\ntls-user-ca: /c\ntls-user-domain: example.org\n"
-		"tls-revoked: /d\ntls-pinned-keys: /e\ntls-kernel: no\nsend-threads: 0\nreserve-mib: 0\n");
+		"tls-revoked: /d\ntls-pinned-keys: /e\ntls-kernel: no\nsend-threads: 0\nreserve-mib: 0\nworker-confinement: "
+		"no\n");
 	ASSERT_TRUE(parsed) << describe(parsed.getError());
 	auto const& config = *parsed;
 	EXPECT_EQ(3U, config.endpoints.size());
@@ -303,6 +304,7 @@ TEST(TestConfig, parsesTls) {
 	EXPECT_EQ(0U, *config.sendThreads);
 	ASSERT_TRUE(config.reserveMiB);
 	EXPECT_EQ(0U, *config.reserveMiB);
+	EXPECT_FALSE(config.confinesWorkers);
 }
 
 
@@ -339,6 +341,7 @@ TEST(TestConfig, rejectsInvalidNumbersAndLogLevels) {
 	expectProblemWithMinimal("gpu-threads: lots\n", 4, "gpu-threads");
 	expectProblemWithMinimal("send-threads: 257\n", 4, "send-threads");
 	expectProblemWithMinimal("reserve-mib: -1\n", 4, "reserve-mib");
+	expectProblemWithMinimal("worker-confinement: maybe\n", 4, "worker-confinement");
 	expectProblemWithMinimal("log-level: verbose\n", 4, "log-level");
 }
 

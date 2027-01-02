@@ -72,7 +72,8 @@ public:
 	/// @param log Has to outlive the daemon.
 	static apsio::Result<std::unique_ptr<Daemon>> make(Config const& config, Log& log, Mode mode = Mode::Serve);
 
-	Daemon(PassKey, Config const& config, Log& log, User user, Mode mode);
+	/// @param directory The only one that workers can write to. It is removed at the end.
+	Daemon(PassKey, Config const& config, Log& log, User user, Mode mode, std::string directory);
 
 	~Daemon();
 
@@ -126,6 +127,15 @@ private:
 		HeapTrimmer& trimmer;
 	};
 
+	/// A directory that is removed at the end, with all that is in it.
+	struct Scratch {
+		explicit Scratch(std::string thePath) noexcept
+			: path{std::move(thePath)} {}
+		~Scratch();
+
+		std::string path;
+	};
+
 	Log&		_log;
 	User		_user;
 	std::string _keyFile;  //!< Private key, or empty
@@ -133,6 +143,7 @@ private:
 	// Destruction order matters: the server ends before its threads and VFS, as they have its work. All of them have
 	// contexts, so the supervisor comes after them.
 	Solace::MemoryManager		   _memory;
+	Scratch						   _scratch;
 	WorkerProcesses				   _processes;
 	std::unique_ptr<Supervisor>	   _supervisor;
 	HeapTrimmer					   _trimmer;

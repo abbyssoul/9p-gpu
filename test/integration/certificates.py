@@ -16,6 +16,8 @@
 import os
 import subprocess
 
+OTHERS = ("somebody-else", "nobody")
+
 
 class Certificates:
     """Authorities for servers and for users, and what they issued."""
@@ -29,8 +31,8 @@ class Certificates:
                          "-out", self[f"{name}.crt"])
         self.issue("server", "servers", "DNS:localhost,IP:127.0.0.1,IP:::1", "serverAuth")
         self.issue("user", "users", f"email:{user}@example.org", "clientAuth")
-        self.issue("guest", "users", "email:somebody-else@example.org", "clientAuth")
-        self.issue("other", "users", "email:nobody@example.org", "clientAuth")
+        self.issue("guest", "users", f"email:{OTHERS[0]}@example.org", "clientAuth")
+        self.issue("other", "users", f"email:{OTHERS[1]}@example.org", "clientAuth")
         self.issue("stranger", "users", f"email:{user}@example.com", "clientAuth")
         self.issue("foreign", "servers", f"email:{user}@example.org", "clientAuth")
         self.issue("renewed", "users", f"email:{user}@example.org", "clientAuth")

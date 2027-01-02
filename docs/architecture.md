@@ -8,8 +8,7 @@ GPUs as synthetic trees.
 It differs from `apsiod` in one important way: **the daemon never loads a GPU driver.** Each context has a worker process
 that does, and that can be killed.
 
-**It is the goal for version 1.** Missing so far, with the steps of the [plan](phase-2-plan.md): 
-[confinement](#36-confinement), but for core dumps (4), binary batches and more than one queue (7), changes for `+changes` (8), metrics (Phase 6), and all
+**It is the goal for version 1.** Missing so far, with the steps of the [plan](phase-2-plan.md): binary batches and more than one queue (7), changes for `+changes` (8), metrics (Phase 6), and all
 [clients](#7-clients) but the mount.
 
 ---
@@ -177,17 +176,27 @@ accesses invalid memory need not fail: on Intel it goes on with zeros, and the c
 ### 3.6 Confinement
 
 The worker runs as the same user as the daemon, so a separate address space alone does not protect the key *file*. Before
-it loads the driver, the worker:
+it loads the driver or starts a thread, the worker:
 
-- sets `no_new_privs`, and limits for its memory and descriptors;
-- uses Landlock to allow only the driver's libraries, the GPU's device nodes, `/sys` and `/proc` as far as the driver needs
-  them, and an empty directory for caches. Key files are not among them. [Intel's driver](gpu-process-spike.md#16-landlock)
-  needs neither `/sys` nor `/proc`;
-- also uses it to deny TCP (ABI v4), and abstract sockets and signals to other processes (ABI v6), as it could otherwise send
-  signals to the daemon.
+- sets `no_new_privs`, turns off core dumps, and asks the kernel to end it before the daemon when memory runs out;
+- uses Landlock to allow only what a driver needs. It can read and execute what is in `/usr`, `/lib`, `/lib64`, `/bin`, and
+  `/opt/rocm*` or `/opt/amdgpu*`; read `/etc/OpenCL`, `/etc/ld.so.cache`, `/sys`, and a few files of `/proc` that say nothing
+  of other processes; and use `/dev/dri`, `/dev/kfd`, `/dev/nvidia*`, `/dev/null` and the like. Key files and homes are not
+  among them, and programs of clients can not `#include` them;
+- also uses it to deny TCP (from ABI 4, Linux 6.7), and abstract sockets and signals to other processes (from ABI 6, Linux
+  6.12), as it could otherwise send signals to the daemon. With an older kernel, the log says what is missing.
+
+Compilers need a directory for caches and temporary files. The daemon makes an empty one in `$TMPDIR` or `/tmp`, and removes it
+at its end. All workers use the same, so **they can read and change each other's caches there**. The environment of a worker
+has nothing else of the daemon's.
 
 The daemon sets itself as not dumpable, so the worker can not attach to it or read its memory. On a kernel without Landlock,
-the daemon refuses to start, unless `worker-confinement: no` is set. A `seccomp` filter may follow in Phase 6.
+the daemon refuses to start, unless `worker-confinement: no` is set.
+
+**What this does not do:** a worker can still connect to Unix sockets that have a path, if this user may, and use UDP. The
+systemd service hides the sockets. Nothing limits the memory of a worker, as drivers reserve far more address space than they
+use: the [memory guard](#6-security-and-quotas) refuses new contexts, and the service has a limit for all. A `seccomp` filter may
+follow in Phase 6.
 
 ---
 

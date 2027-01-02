@@ -15,6 +15,7 @@
  */
 #include "daemon.hpp"
 
+#include "confinement.hpp"
 #include "gpuFs.hpp"
 #include "serviceManager.hpp"
 #include "shareQuota.hpp"
@@ -24,12 +25,15 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdlib>
 #include <exception>
+#include <filesystem>
 #include <sstream>
 #include <thread>
 #include <utility>  // std::exchange
 
 #include <pwd.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -167,6 +171,16 @@ countThreads(Daemon::Mode mode, Optional<uint16> const& wanted, uint16 byDefault
 	return wanted ? *wanted : byDefault;
 }
 
+/// Make a directory for workers. It is empty, so that they can use all that they find there.
+/// @return Its path, or an empty one.
+std::string
+makeScratch() {
+	auto const* const wanted = std::getenv("TMPDIR");  // NOLINT: there are no threads yet
+	auto			  path	 = std::string{wanted && wanted[0] == '/' ? wanted : "/tmp"} + "/9p-gpud-XXXXXX";
+
+	return ::mkdtemp(path.data()) ? path : std::string{};
+}
+
 uint64
 reserveOf(Config const& config, uint64 total) noexcept {
 	return config.reserveMiB ? *config.reserveMiB * MiB : MemoryGuard::defaultReserve(total);
@@ -200,11 +214,13 @@ limitsFor(Config const& config) noexcept {
 }  // anonymous namespace
 
 
-Daemon::Daemon(PassKey, Config const& config, Log& log, User user, Mode mode)
+Daemon::Daemon(PassKey, Config const& config, Log& log, User user, Mode mode, std::string directory)
 	: _log{log}
 	, _user{mv(user)}
 	, _keyFile{toString(config.tls.key)}
 	, _memory{MemoryManager::size_type{config.memoryMiB} * 1024 * 1024}
+	, _scratch{mv(directory)}
+	, _processes{{.directory = _scratch.path, .isConfined = config.confinesWorkers}}
 	, _vfs{kasofs::User{0, 0}, kasofs::FilePermissions{0755}}  // Nobody attaches as root, so only startup writes here
 	, _guard{reserveOf(config, _systemMemory.total())} {
 	if (auto const count = countThreads(mode, config.gpuThreads, Config::DefaultGpuThreads); count > 0) {
@@ -217,6 +233,13 @@ Daemon::Daemon(PassKey, Config const& config, Log& log, User user, Mode mode)
 
 
 Daemon::~Daemon() = default;
+
+
+/// All workers are gone. What can not be removed stays, as nobody would read an error.
+Daemon::Scratch::~Scratch() {
+	auto error = std::error_code{};
+	std::filesystem::remove_all(path, error);
+}
 
 
 apsio::Result<void>
@@ -278,8 +301,32 @@ Daemon::make(Config const& config, Log& log, Mode mode) {
 		return makeError(GenericError::MFILE, "max-clients");
 	}
 
-	auto daemon = std::make_unique<Daemon>(
-		PassKey{}, config, log, User{account->pw_name, kasofs::User{account->pw_uid, account->pw_gid}}, mode);
+	if (config.confinesWorkers) {
+		// It runs as the same user, so it could read the keys in the memory of this process
+		::prctl(PR_SET_DUMPABLE, 0);
+		auto const version = landlockVersion();
+		if (version == 0) {
+			log.error("This kernel has no Landlock, so code of clients could read all files of this user. With "
+					  "'worker-confinement: no', that is accepted");
+			return makeError(GenericError::PERM, "worker-confinement");
+		}
+		if (version < 6) {
+			log.warning("Landlock of this kernel has version {}. Before 6, workers can send signals to this process{}",
+						version, version < 4 ? ", and connect to other computers" : "");
+		}
+	} else {
+		log.warning("Workers are not confined: code of clients can read all files of this user");
+	}
+
+	auto directory = makeScratch();
+	if (directory.empty()) {
+		log.error("Can not make a directory for workers in the one for temporary files: {}",
+				  std::generic_category().message(errno));
+		return makeError(GenericError::IO, "worker:directory");
+	}
+	auto daemon = std::make_unique<Daemon>(PassKey{}, config, log,
+										   User{account->pw_name, kasofs::User{account->pw_uid, account->pw_gid}}, mode,
+										   mv(directory));
 	if (auto made = daemon->makeSupervisor(config); !made) {
 		return made.moveError();
 	}

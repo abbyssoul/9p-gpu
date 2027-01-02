@@ -142,12 +142,21 @@ WorkerProcesses::start(StartRequest const& request) {
 		return makeCode(error, "worker:settings");
 	}
 
-	auto	   name		   = std::string{WorkerName};
-	auto	   backend	   = std::string{request.backend};
-	auto	   device	   = std::to_string(uint32{request.device});
-	auto const arguments   = std::array<char*, 4>{name.data(), backend.data(), device.data(), nullptr};
-	auto const environment = std::array<char*, 1>{nullptr};
-	auto const path		   = "/proc/self/fd/" + std::to_string(worker::ProgramDescriptor);
+	auto	   name		 = std::string{WorkerName};
+	auto	   backend	 = std::string{request.backend};
+	auto	   device	 = std::to_string(uint32{request.device});
+	auto	   room		 = std::string{_room.isConfined ? worker::Confined : worker::NotConfinedArgument};
+	auto const arguments = std::array<char*, 5>{name.data(), backend.data(), device.data(), room.data(), nullptr};
+
+	// Nothing of the daemon's. Drivers keep what they have compiled, and some compile in files
+	auto	   programs	 = std::string{"PATH=/usr/bin:/bin"};
+	auto	   home		 = "HOME=" + _room.directory;
+	auto	   cache	 = "XDG_CACHE_HOME=" + _room.directory;
+	auto	   temporary = "TMPDIR=" + _room.directory;
+	auto	   ofPocl	 = "POCL_CACHE_DIR=" + _room.directory + "/pocl";
+	auto const environment =
+		std::array<char*, 6>{programs.data(), cache.data(), home.data(), temporary.data(), ofPocl.data(), nullptr};
+	auto const path = "/proc/self/fd/" + std::to_string(worker::ProgramDescriptor);
 
 	auto	   process = WorkerProcess{};
 	auto const error   = posix_spawn(&process.id, path.c_str(), settings.actions(), settings.attributes(),

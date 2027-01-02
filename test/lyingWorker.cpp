@@ -233,6 +233,20 @@ sendDescriptor(Message& message) noexcept {
 	::sendmsg(SocketDescriptor, &header, MSG_NOSIGNAL);
 }
 
+/// Whether nothing of the daemon's environment is there.
+bool
+isOwnEnvironment() noexcept {
+	auto count = 0;
+	for (auto const* const* entry = environ; *entry; ++entry) {
+		auto const text = std::string_view{*entry};
+		count += text.starts_with("PATH=/usr/bin") || text.starts_with("HOME=") || text.starts_with("TMPDIR=") ||
+						 text.starts_with("XDG_CACHE_HOME=") || text.starts_with("POCL_CACHE_DIR=")
+					 ? 1
+					 : 100;
+	}
+	return count == 5;
+}
+
 /// Whether this process has got what it should, and nothing else.
 bool
 isClean() noexcept {
@@ -249,7 +263,7 @@ isClean() noexcept {
 	struct sigaction onPipe{};
 	::sigaction(SIGPIPE, nullptr, &onPipe);
 
-	return count == DescriptorsEnd && environ[0] == nullptr && sigismember(&blocked, SIGTERM) == 0 &&
+	return count == DescriptorsEnd && isOwnEnvironment() && sigismember(&blocked, SIGTERM) == 0 &&
 		   onPipe.sa_handler == SIG_DFL && ::getsid(0) == ::getpid();
 }
 

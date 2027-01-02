@@ -96,6 +96,8 @@ struct Config {
 	Solace::uint32 kernelTimeoutMs{10000};  //!< "kernel-timeout-ms", for each command of a queue
 	Solace::uint32 buildTimeoutMs{60000};  //!< "build-timeout-ms"
 
+	bool confinesWorkers{true};  //!< "worker-confinement"
+
 	apsio::LogLevel logLevel{apsio::LogLevel::Info};
 };
 
