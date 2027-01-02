@@ -36,6 +36,7 @@ add_executable(test_workers EXCLUDE_FROM_ALL main_gtest.cpp ci/teamcity_messages
     test_workerCommands.cpp
     test_workerIsolation.cpp
     test_workerLifetime.cpp
+    test_gpuFs.cpp
     )
 target_link_libraries(test_workers ${PROJECT_NAME}_workers GTest::gtest)
 target_compile_definitions(test_workers PRIVATE LYING_WORKER="$<TARGET_FILE:lying-worker>")
@@ -57,4 +58,10 @@ target_link_libraries(test_workersAllocation ${PROJECT_NAME}_workers)
 add_dependencies(test_workersAllocation 9p-gpu-worker)
 add_test(NAME test_workersAllocation COMMAND test_workersAllocation)
 
-add_dependencies(test_${PROJECT_NAME} test_workers test_workersAllocation test_workersStress)
+add_executable(test_gpuFsAllocation EXCLUDE_FROM_ALL test_gpuFsAllocation.cpp)
+target_link_libraries(test_gpuFsAllocation ${PROJECT_NAME}_workers)
+add_dependencies(test_gpuFsAllocation 9p-gpu-worker)
+add_test(NAME test_gpuFsAllocation COMMAND test_gpuFsAllocation)
+
+add_dependencies(test_${PROJECT_NAME} test_workers test_workersAllocation test_gpuFsAllocation
+    test_workersStress)

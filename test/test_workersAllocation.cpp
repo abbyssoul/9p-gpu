@@ -17,12 +17,12 @@
  * 9p-gpud unit tests: to transfer data, run commands, and end and free a context takes no memory
  *	@file		test/test_workersAllocation.cpp
  ******************************************************************************/
+#include "failingAllocations.hpp"
 #include "supervisor.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <cstdlib>
 #include <iostream>
 #include <new>
 #include <semaphore>
@@ -34,48 +34,20 @@
 
 using namespace Solace;
 using namespace gpud;
+using namespace gpud::test;
 
 
 namespace {
 
-std::atomic<bool> failsAllocations{false};
-std::atomic<int>  failures{0};
-std::atomic<int>  finished{0};
-std::atomic<int>  started{0};
+std::atomic<int> finished{0};
+std::atomic<int> started{0};
 
 struct Observer final : public ContextObserver {
 	void onStarted(GpuContext&) noexcept override { ++started; }
 	void onFinished(GpuContext&, CommandResult const&) noexcept override { ++finished; }
 };
 
-/// Compilers leave out an allocation that nobody uses. Clang even did so with a call through a local volatile pointer.
-void* volatile kept{nullptr};
-
 }  // anonymous namespace
-
-
-[[gnu::noinline]] void*
-operator new (std::size_t size) {
-	if (failsAllocations) {
-		++failures;
-		throw std::bad_alloc{};
-	}
-	auto* const memory = std::malloc(size ? size : 1);
-	if (!memory) {
-		throw std::bad_alloc{};
-	}
-	return memory;
-}
-
-[[gnu::noinline]] void
-operator delete (void* memory) noexcept {
-	std::free(memory);
-}
-
-[[gnu::noinline]] void
-operator delete (void* memory, std::size_t) noexcept {
-	std::free(memory);
-}
 
 
 /// All threads are without memory: those that transfer data, that wait for a worker, and that end contexts, and the
@@ -128,14 +100,8 @@ main() {
 	}
 
 	failsAllocations  = true;
-	auto const canNot = []() {  // Or this would test nothing
-		try {
-			kept = ::operator new (1);
-			::operator delete (kept);
-			return false;
-		} catch (std::bad_alloc const&) { return true; }
-	}();
-	failures = 0;
+	auto const canNot = cannotAllocate();  // Or this would test nothing
+	failures		  = 0;
 
 	auto const wasCopied = contexts[0]->write(buffers[0], 0, wrapMemory(data.data(), Size)).isOk() &&
 						   contexts[0]->read(buffers[0], 0, wrapMemory(found.data(), Size)).isOk() && found == data;

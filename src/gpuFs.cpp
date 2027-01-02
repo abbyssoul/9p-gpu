@@ -1,0 +1,666 @@
+/*
+ *  Copyright 2027 Ivan Ryabov
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ */
+#include "gpuFs.hpp"
+
+#include "context.hpp"
+#include "contextWaits.hpp"
+#include "shareQuota.hpp"
+
+#include <solace/posixErrorDomain.hpp>
+
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <cstring>
+#include <format>
+#include <iterator>
+#include <map>
+#include <new>
+#include <unordered_map>
+#include <utility>
+
+#include <time.h>
+
+using namespace Solace;
+using namespace gpud;
+
+using kasofs::FilePermissions;
+using kasofs::FileWait;
+using kasofs::INode;
+using kasofs::Permissions;
+using kasofs::TreeRequest;
+using kasofs::TreeTask;
+using kasofs::User;
+
+
+namespace {
+
+/// The version of docs/filesystem-spec.md.
+constexpr StringLiteral VersionText{"9p-gpu 1\n"};
+
+struct Attributes {
+	kasofs::NodeKind kind;
+	uint32			 permissions;
+};
+
+Attributes
+attributesOf(gpud::NodeKind kind) noexcept {
+	using enum gpud::NodeKind;
+	if (kind == ShareRoot) {
+		return {kasofs::NodeKind::Directory, 0555};
+	}
+	if (kind == CtxDir || kind == CtxRoot) {
+		return {kasofs::NodeKind::Directory, 0550};
+	}
+	if (kind == Clone || kind == CtxCtl) {
+		return {kasofs::NodeKind::File, 0660};
+	}
+
+	return {kasofs::NodeKind::File, 0444};
+}
+
+struct NamedKind {
+	StringLiteral  name;
+	gpud::NodeKind kind;
+};
+
+/// In this order, they are also listed.
+constexpr NamedKind ShareEntries[] = {
+	{"version", gpud::NodeKind::Version},
+	{"info", gpud::NodeKind::Info},
+	{"clone", gpud::NodeKind::Clone},
+	{"ctx", gpud::NodeKind::CtxDir},
+};
+
+constexpr NamedKind ContextEntries[] = {
+	{"ctl", gpud::NodeKind::CtxCtl},
+	{"status", gpud::NodeKind::CtxStatus},
+};
+
+
+/// A number as it is listed. With zeros before it, it would be another name for the same file.
+Optional<uint32>
+parseNumber(StringView name) noexcept {
+	auto			  number = uint32{0};
+	auto const* const end	 = name.data() + name.size();
+	auto const [ptr, error]	 = std::from_chars(name.data(), end, number);
+	if (error != std::errc{} || ptr != end || name.startsWith('0')) {
+		return none;
+	}
+
+	return number;
+}
+
+/// Others would mislead the client, such as EMFILE: it is not the client that has too many files.
+Error
+asStartError(Error&& error) noexcept {
+	auto const isKnown = error == makeError(GenericError::NOMEM, "") || error == makeError(GenericError::AGAIN, "") ||
+						 error == makeError(SystemErrors::CANCELED, "");
+	return isKnown ? mv(error) : makeError(GenericError::IO, "clone");
+}
+
+auto
+notSupported(StringLiteral tag) noexcept {
+	return makeError(SystemErrors::OPNOTSUPP, tag);
+}
+
+
+/// An open file.
+struct OpenFile {
+	gpud::NodeId			 id;
+	std::shared_ptr<Context> context{};  //!< If it has one
+	std::string				 text{};  //!< As of when it was opened
+
+	/// Whether it keeps the context alive.
+	bool isLease() const noexcept { return id.kind == gpud::NodeKind::Clone || id.kind == gpud::NodeKind::CtxCtl; }
+};
+
+}  // anonymous namespace
+
+
+/**
+ * All that the driver has. Tasks refer to this, as they can outlive the driver. Only the thread of the server uses it,
+ * but for what is constant, and the quotas.
+ */
+struct GpuFS::Tables final {
+	Tables(Supervisor& theSupervisor, Settings&& theSettings, std::shared_ptr<ReadyWaits> ready)
+		: supervisor{theSupervisor}
+		, settings{mv(theSettings)}
+		, readyWaits{mv(ready)}
+		, quota{std::make_shared<ShareQuota>(settings.maxContexts, settings.vramLimit)}
+		, leases{std::make_shared<ShareQuota>(settings.maxContexts, 0)}
+		, info{std::format("schema-version: 1\n"
+						   "backend: {}\n"
+						   "vram-total-bytes: {}\n"
+						   "vram-limit-bytes: {}\n"
+						   "max-alloc-bytes: {}\n"
+						   "max-contexts: {}\n",
+						   settings.backend, settings.memory.total, settings.vramLimit,
+						   std::min(settings.memory.largestBuffer, settings.vramLimit), settings.maxContexts)} {}
+
+	/// @return None if it is gone, or is hidden.
+	std::shared_ptr<Context> find(uint32 number) const noexcept {
+		auto const found = contexts.find(number);
+		return found != contexts.end() && !found->second->isDestroyed() ? found->second : std::shared_ptr<Context>{};
+	}
+
+	/// Attributes of a file. One of a context that is gone has no links.
+	INode describe(gpud::NodeId id) const noexcept {
+		auto const attributes = attributesOf(id.kind);
+		auto const context	  = id.context != 0 ? find(id.context) : std::shared_ptr<Context>{};
+		auto	   node		  = INode{0, settings.owner, FilePermissions{attributes.permissions}};
+		node.kind			  = attributes.kind;
+		node.fileId			  = id.toFileId();
+		node.nLinks			  = id.context == 0 || context ? 1 : 0;
+		node.atime			  = static_cast<uint32>(context ? context->madeAt() : madeAt);
+		node.mtime			  = node.atime;
+
+		return node;
+	}
+
+	OpenFile* fileOf(OpenFID fid) noexcept {
+		auto const found = files.find(fid);
+		return found != files.end() ? &found->second : nullptr;
+	}
+
+	/// Keep an open file, and count its lease. @throws std::bad_alloc, and then nothing has changed.
+	OpenFID add(OpenFile&& file) {
+		do {
+			++lastFile;
+		} while (lastFile == 0 || files.contains(lastFile));
+		auto const isLease = file.isLease();
+		auto&	   added   = files.emplace(lastFile, mv(file)).first->second;
+		if (isLease) {
+			++added.context->leases;
+		}
+
+		return lastFile;
+	}
+
+	Supervisor&						  supervisor;
+	Settings const					  settings;
+	std::shared_ptr<ReadyWaits> const readyWaits;
+	std::shared_ptr<ShareQuota> const quota;  //!< Of processes, until they were reaped, and of their buffers
+	/// Of contexts that somebody can use. One that was lost has no process, but memory of the host until it is closed.
+	std::shared_ptr<ShareQuota> const leases;
+	std::string const				  info;
+	time_t const					  madeAt{::time(nullptr)};
+
+	std::map<uint32, std::shared_ptr<Context>> contexts{};  // In order, as they are listed
+	uint32									   lastContext{0};
+	std::unordered_map<OpenFID, OpenFile>	   files{};
+	OpenFID									   lastFile{0};
+};
+
+
+namespace {
+
+/// Opens "clone": makes a context.
+class CloneTask final : public TreeTask {
+public:
+	CloneTask(std::shared_ptr<GpuFS::Tables> tables, INode const& node, uint32 number, ShareQuota::Charge&& place,
+			  ShareQuota::Charge&& lease) noexcept
+		: _tables{mv(tables)}
+		, _node{node}
+		, _number{number}
+		, _place{mv(place)}
+		, _lease{mv(lease)} {}
+
+	void run() noexcept override {
+		auto const& settings = _tables->settings;
+		auto		made	 = Context::make(_tables->supervisor,
+											 {
+												 .id		  = _number,
+												 .backend	  = settings.backend.c_str(),
+												 .device	  = settings.device,
+												 .maxBuffers  = settings.maxBuffers,
+												 .sharedBytes = settings.sharedBytes,
+											 },
+											 _tables->readyWaits, mv(_place), mv(_lease));
+		if (made) {
+			_context = made.moveResult();
+		} else {
+			_error = asStartError(made.moveError());
+		}
+	}
+
+	/// If this is never called, the context ends with this task.
+	gpud::Result<Made> take() override {
+		if (!_context) {
+			return Error{_error};
+		}
+
+		try {
+			auto file = OpenFile{
+				.id		 = {.kind = gpud::NodeKind::Clone},
+				.context = _context,
+				.text	 = std::to_string(_number) + '\n',
+			};
+			auto const position = _tables->contexts.emplace(_number, _context).first;
+			try {
+				return Ok(Made{.node = _node, .fid = _tables->add(mv(file))});
+			} catch (std::bad_alloc const&) {
+				_tables->contexts.erase(position);
+				throw;
+			}
+		} catch (std::bad_alloc const&) { return makeError(GenericError::NOMEM, "clone"); }
+	}
+
+private:
+	std::shared_ptr<GpuFS::Tables> const _tables;
+	INode const							 _node;
+	uint32 const						 _number;
+	ShareQuota::Charge					 _place;
+	ShareQuota::Charge					 _lease;
+	std::shared_ptr<Context>			 _context{};
+	Error								 _error{makeError(GenericError::IO, "clone")};
+};
+
+}  // anonymous namespace
+
+
+gpud::Result<std::unique_ptr<GpuFS>>
+GpuFS::make(Supervisor& supervisor, Settings settings) {
+	auto ready = ReadyWaits::make();
+	if (!ready) {
+		return ready.moveError();
+	}
+
+	return Ok(
+		std::make_unique<GpuFS>(PassKey{}, std::make_shared<Tables>(supervisor, mv(settings), ready.moveResult())));
+}
+
+
+GpuFS::GpuFS(PassKey, std::shared_ptr<Tables> tables) noexcept
+	: _tables{mv(tables)} {}
+
+
+GpuFS::~GpuFS() = default;
+
+
+FilePermissions
+GpuFS::defaultFilePermissions(NodeType) const noexcept {
+	return FilePermissions{0440};
+}
+
+
+/////////////////////////////////////////////////////////////
+/// The tree
+/////////////////////////////////////////////////////////////
+
+gpud::Result<INode>
+GpuFS::root() {
+	return Ok(_tables->describe({.kind = gpud::NodeKind::ShareRoot}));
+}
+
+
+bool
+GpuFS::userCan(User user, INode const& node, Permissions op) const noexcept {
+	return node.userCan(user, op);
+}
+
+
+/// It does not fail for a file that is gone: somebody can have it open, and then asks for this.
+gpud::Result<INode>
+GpuFS::stat(INode const& node) noexcept {
+	auto const id = NodeId::fromFileId(node.fileId);
+	if (!id) {
+		return makeError(GenericError::NOENT, "stat");
+	}
+
+	return Ok(_tables->describe(*id));
+}
+
+
+gpud::Result<INode>
+GpuFS::lookup(INode const& dir, StringView name) {
+	auto const maybeDir = NodeId::fromFileId(dir.fileId);
+	if (!maybeDir) {
+		return makeError(GenericError::NOENT, "lookup");
+	}
+
+	auto const inDir  = *maybeDir;
+	auto	   found  = Optional<NodeId>{};
+	auto const findIn = [&](auto const& entries) {
+		auto const entry = std::ranges::find_if(entries, [&](auto const& item) noexcept { return name.equals(item.name); });
+		if (entry != std::end(entries)) {
+			found = NodeId{.kind = entry->kind, .context = inDir.context};
+		}
+	};
+	if (inDir.kind == gpud::NodeKind::ShareRoot) {
+		findIn(ShareEntries);
+	} else if (inDir.kind == gpud::NodeKind::CtxRoot) {
+		findIn(ContextEntries);
+	} else if (inDir.kind == gpud::NodeKind::CtxDir) {
+		if (auto const number = parseNumber(name); number && *number <= NodeId::MaxContext) {
+			found = NodeId{.kind = gpud::NodeKind::CtxRoot, .context = *number};
+		}
+	} else {
+		return makeError(GenericError::NOTDIR, "lookup");
+	}
+
+	if (found) {
+		if (auto node = _tables->describe(*found); node.nLinks > 0) {
+			return Ok(mv(node));
+		}
+	}
+
+	return makeError(GenericError::NOENT, "lookup");
+}
+
+
+/// Offsets in "ctx" are numbers of contexts, so that they stay valid when others come and go.
+gpud::Result<void>
+GpuFS::readDirectory(INode const& dir, uint64 offset, kasofs::EntryDetail, EntryVisitor const& visitor) {
+	auto const maybeDir = NodeId::fromFileId(dir.fileId);
+	if (!maybeDir) {
+		return makeError(GenericError::NOENT, "readDirectory");
+	}
+
+	auto const inDir = *maybeDir;
+	auto const list	 = [&](auto const& entries) {
+		for (auto i = offset; i < std::size(entries); ++i) {
+			auto const& entry = entries[i];
+			if (!visitor(entry.name, _tables->describe({.kind = entry.kind, .context = inDir.context}), i + 1)) {
+				return;
+			}
+		}
+	};
+	if (inDir.kind == gpud::NodeKind::ShareRoot) {
+		list(ShareEntries);
+	} else if (inDir.kind == gpud::NodeKind::CtxRoot) {
+		if (!_tables->find(inDir.context)) {
+			return makeError(GenericError::NOENT, "readDirectory");
+		}
+		list(ContextEntries);
+	} else if (inDir.kind == gpud::NodeKind::CtxDir) {
+		if (offset >= NodeId::MaxContext) {
+			return Ok();
+		}
+		auto const& contexts = _tables->contexts;
+		for (auto i = contexts.upper_bound(static_cast<uint32>(offset)); i != contexts.end(); ++i) {
+			auto const number = i->first;
+			if (i->second->isDestroyed()) {
+				continue;
+			}
+			auto	   digits = std::array<char, 10>{};
+			auto const end	  = std::to_chars(digits.data(), digits.data() + digits.size(), number).ptr;
+			auto const name	  = StringView{digits.data(), static_cast<StringView::size_type>(end - digits.data())};
+			if (!visitor(name, _tables->describe({.kind = gpud::NodeKind::CtxRoot, .context = number}), number)) {
+				break;
+			}
+		}
+	} else {
+		return makeError(GenericError::NOTDIR, "readDirectory");
+	}
+
+	return Ok();
+}
+
+
+/// Shells set the times with '>'. That has to succeed, and means nothing here.
+gpud::Result<void>
+GpuFS::setAttributes(INode const& node, INode const& wanted) {
+	if (!(wanted.owner == node.owner)) {
+		return makeError(GenericError::PERM, "setAttributes");
+	}
+	if (!(wanted.permissions == node.permissions)) {
+		return notSupported("setAttributes");
+	}
+
+	return Ok();
+}
+
+
+gpud::Result<kasofs::TreeFilesystem::Space>
+GpuFS::space(INode const&) {
+	return Ok(Space{});
+}
+
+
+/////////////////////////////////////////////////////////////
+/// Open files
+/////////////////////////////////////////////////////////////
+
+gpud::Result<std::unique_ptr<TreeTask>>
+GpuFS::prepare(TreeRequest const& request) {
+	auto const id = NodeId::fromFileId(request.node.fileId);
+	if (request.kind != TreeRequest::Kind::Open || !id || (*id).kind != gpud::NodeKind::Clone) {
+		return Ok(std::unique_ptr<TreeTask>{});
+	}
+
+	auto& tables = *_tables;
+	if (tables.lastContext >= tables.settings.lastContext) {
+		return makeError(GenericError::NOSPC, "clone:number");
+	}
+	auto lease = ShareQuota::takePlace(tables.leases);
+	auto place = ShareQuota::takePlace(tables.quota);
+	if (!lease || !place) {
+		return makeError(GenericError::NOSPC, "clone:max-contexts");
+	}
+	try {
+		auto task =
+			std::make_unique<CloneTask>(_tables, request.node, tables.lastContext + 1, place.move(), lease.move());
+		++tables.lastContext;
+		return Ok(std::unique_ptr<TreeTask>{mv(task)});
+	} catch (std::bad_alloc const&) { return makeError(GenericError::NOMEM, "clone"); }
+}
+
+
+gpud::Result<GpuFS::OpenFID>
+GpuFS::open(INode& node, Permissions) {
+	auto const maybeId = NodeId::fromFileId(node.fileId);
+	if (!maybeId) {
+		return makeError(GenericError::NOENT, "open");
+	}
+
+	auto const id	   = *maybeId;
+	auto const context = id.context != 0 ? _tables->find(id.context) : std::shared_ptr<Context>{};
+	if (id.context != 0 && !context) {
+		return makeError(GenericError::NOENT, "open");
+	}
+	try {
+		auto file = OpenFile{.id = id, .context = context};
+		if (id.kind == gpud::NodeKind::Version) {
+			file.text = VersionText.data();
+		} else if (id.kind == gpud::NodeKind::Info) {
+			file.text = _tables->info;
+		} else if (id.kind == gpud::NodeKind::CtxStatus) {
+			file.text = context->describe();
+		} else if (id.kind == gpud::NodeKind::Clone) {  // To make a context takes a task. This is to change its size
+			return notSupported("open:clone");
+		} else if (id.kind != gpud::NodeKind::CtxCtl) {
+			return makeError(GenericError::ISDIR, "open");
+		}
+
+		return Ok(_tables->add(mv(file)));
+	} catch (std::bad_alloc const&) { return makeError(GenericError::NOMEM, "open"); }
+}
+
+
+/// It neither waits nor allocates, whatever the context is doing.
+gpud::Result<void>
+GpuFS::close(OpenFID fid, INode&) {
+	auto const found = _tables->files.find(fid);
+	if (found == _tables->files.end()) {
+		return makeError(GenericError::BADF, "close");
+	}
+
+	auto const file = mv(found->second);
+	_tables->files.erase(found);
+	if (file.isLease() && --file.context->leases == 0) {
+		_tables->contexts.erase(file.context->number());
+		file.context->destroy();  // Others can still have a reference, such as a thread that works for it
+	}
+
+	return Ok();
+}
+
+
+gpud::Result<Optional<GpuFS::size_type>>
+GpuFS::readAtOnce(OpenFID fid, size_type offset, MutableMemoryView dest) {
+	auto const* const file = _tables->fileOf(fid);
+	if (!file) {
+		return makeError(GenericError::BADF, "read");
+	}
+	if (file->id.kind == gpud::NodeKind::Clone) {
+		auto const& gpu = file->context->gpu();
+		if (gpu.state() == ContextState::Starting) {
+			return Ok(Optional<size_type>{});
+		}
+		if (gpu.deviceMemory().total == 0) {  // It has never been active. If it was, its number can still be read
+			return errorFor(gpu.reason());
+		}
+	}
+
+	auto const from	 = std::min(offset, size_type{file->text.size()});
+	auto const count = std::min(size_type{dest.size()}, file->text.size() - from);
+	if (count > 0) {
+		std::memcpy(dest.dataAddress(), file->text.data() + from, count);
+	}
+
+	return Ok(Optional<size_type>{count});
+}
+
+
+/// The server only asks this if readAtOnce had nothing, and it can not wait.
+gpud::Result<GpuFS::size_type>
+GpuFS::read(OpenFID fid, INode&, size_type offset, MutableMemoryView dest) {
+	auto maybeRead = readAtOnce(fid, offset, dest);
+	if (!maybeRead) {
+		return maybeRead.moveError();
+	}
+	auto const& count = *maybeRead;
+	if (!count) {
+		return makeError(GenericError::AGAIN, "read");
+	}
+
+	return Ok(size_type{*count});
+}
+
+
+gpud::Result<GpuFS::size_type>
+GpuFS::write(OpenFID, INode&, size_type, MemoryView) {
+	return notSupported("write");
+}
+
+
+gpud::Result<GpuFS::size_type>
+GpuFS::seek(OpenFID, INode&, size_type offset, SeekDirection) {
+	return Ok(size_type{offset});
+}
+
+
+gpud::Result<void>
+GpuFS::truncate(OpenFID, INode&, size_type size) {
+	if (size != 0) {
+		return notSupported("truncate");
+	}
+
+	return Ok();
+}
+
+
+gpud::Result<void>
+GpuFS::sync(OpenFID, INode&) {
+	return Ok();
+}
+
+
+gpud::Result<std::unique_ptr<FileWait>>
+GpuFS::wait(OpenFID fid, kasofs::WaitKind kind) {
+	auto const* const file = _tables->fileOf(fid);
+	if (!file) {
+		return makeError(GenericError::BADF, "wait");
+	}
+	if (kind != kasofs::WaitKind::Data || file->id.kind != gpud::NodeKind::Clone) {
+		return Ok(std::unique_ptr<FileWait>{});
+	}
+
+	try {
+		return Ok(std::unique_ptr<FileWait>{std::make_unique<ContextWait>(file->context)});
+	} catch (std::bad_alloc const&) { return makeError(GenericError::NOMEM, "wait"); }
+}
+
+
+void
+GpuFS::takeReady() noexcept {
+	_tables->readyWaits->take();
+}
+
+
+int
+GpuFS::readyDescriptor() const noexcept {
+	return _tables->readyWaits->descriptor();
+}
+
+
+/////////////////////////////////////////////////////////////
+/// What there is not
+/////////////////////////////////////////////////////////////
+
+gpud::Result<INode>
+GpuFS::createNode(NodeType, User, FilePermissions) {
+	return notSupported("createNode");
+}
+
+
+gpud::Result<void>
+GpuFS::destroyNode(INode&) {  // Nothing is kept for a node
+	return Ok();
+}
+
+
+gpud::Result<kasofs::TreeFilesystem::NewFile>
+GpuFS::createFile(INode const&, StringView, FilePermissions, Permissions) {
+	return notSupported("createFile");
+}
+
+
+gpud::Result<INode>
+GpuFS::createDirectory(INode const&, StringView, FilePermissions) {
+	return notSupported("createDirectory");
+}
+
+
+gpud::Result<INode>
+GpuFS::createSymlink(INode const&, StringView, StringView) {
+	return notSupported("createSymlink");
+}
+
+
+gpud::Result<GpuFS::size_type>
+GpuFS::readSymlink(INode const&, MutableMemoryView) {
+	return notSupported("readSymlink");
+}
+
+
+gpud::Result<void>
+GpuFS::link(INode const&, StringView, INode const&) {
+	return notSupported("link");
+}
+
+
+gpud::Result<void>
+GpuFS::remove(INode const&, StringView) {
+	return notSupported("remove");
+}
+
+
+gpud::Result<void>
+GpuFS::rename(INode const&, StringView, INode const&, StringView, bool) {
+	return notSupported("rename");
+}

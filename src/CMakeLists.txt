@@ -1,6 +1,9 @@
-# Worker processes and who looks after them. Apart from the rest, so that ThreadSanitizer can have it alone
+# Worker processes, who looks after them, and their files. Apart from the rest, so that ThreadSanitizer can have it alone
 add_library(${PROJECT_NAME}_workers STATIC
+        context.cpp
+        contextWaits.cpp
         gpuContext.cpp
+        gpuFs.cpp
         sharedMemory.cpp
         signals.cpp
         supervisor.cpp

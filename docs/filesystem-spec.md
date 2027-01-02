@@ -109,6 +109,7 @@ max-workgroup-size: 1024
 max-workgroup-dims: 1024 1024 1024
 max-local-mem-bytes: 65536
 max-alloc-bytes: 4294967296
+max-contexts: 16
 subgroup-size: 64
 formats: opencl-c spirv
 extensions: fp16 fp64 int64 atomics64
@@ -145,7 +146,8 @@ workers-stuck: 0
 Follows the Plan 9 `/net/tcp/clone` pattern:
 
 1. **`Tlopen` on `clone`** (mode `O_RDONLY` or `O_RDWR`):
-   - Checks the quota `max-contexts` (`ENOSPC` if it is reached).
+   - Checks the quota `max-contexts` (`ENOSPC` if it is reached). It counts contexts whose process has not ended yet, and those that were lost,
+     until they are closed.
    - Starts a [worker process](architecture.md#3-the-worker-process) for a new GPU context `<cid>` and its queue `0`,
      but does not wait until that is ready.
    - Binds `<cid>` to this open file, which is the first lease of the context.

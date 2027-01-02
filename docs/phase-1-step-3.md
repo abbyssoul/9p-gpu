@@ -1,6 +1,6 @@
 # Step 3 of Phase 1: `GpuFS` with Contexts
 
-**Status:** accepted, January 2027, with all [decisions](#decisions). **Parts 1 and 2 of [6](#order-of-work) are built.** It has the details for
+**Status:** accepted, January 2027, with all [decisions](#decisions). **Parts 1 to 3 of [6](#order-of-work) are built.** It has the details for
 [step 3 of the plan](phase-1-plan.md#3-gpufs-with-contexts).
 
 **Result:** `version`, `info`, `clone`, and `ctx/<cid>/` with `ctl` (`alloc`, `free`, `destroy`) and `status`, for programs and for shells
@@ -69,7 +69,8 @@ GpuFS ──► Tables ──► Context ──► GpuContext (step 2)
 
 - **`Tables`:** contexts by number, and open files. Only the server's thread uses it. A `TreeTask` must not refer to its driver, as it can
   outlive it, so it has a `shared_ptr` to the tables.
-- **`Context`:** number, number of leases, whether it was destroyed, the last error, and the `GpuContext`. State and reason are
+- **`Context`:** number, number of leases, whether it was destroyed, the last error, and the `GpuContext`. All others refer to this, and never to the
+  `GpuContext`: whoever has the last reference ends the process, and has the supervisor free the memory. State and reason are
   only in the `GpuContext`, so nothing can disagree.
 - **`CtlFile`** is its own `SharedContent`: nothing is allocated for a command. It has a mutex, the reply of at most 256 bytes, and how much
   of it was read.
@@ -78,6 +79,12 @@ GpuFS ──► Tables ──► Context ──► GpuContext (step 2)
 - **The last lease:** the context leaves the table, and is ended. This neither waits nor allocates.
 - **`destroy`** runs on another thread, so it only marks the context and ends it. The server's thread hides what is marked, and removes it with the
   last lease.
+
+### Contexts that were lost
+
+One that was lost has no process, so its place among the processes comes back. But its shared memory, up to `staging-mib`, stays until the last lease is
+closed. So a client could have collected them without a limit. **`max-contexts` therefore also counts what somebody has open,** lost or not. A client that
+lost one has to close it, and then can open another.
 
 ### `fileId`
 
@@ -187,8 +194,9 @@ New settings, each refused if it is out of range:
 | `src/nodeId.hpp` | Kinds and numbers in a `fileId` |
 | `src/command.{hpp,cpp}` | The parser of `ctl`, without any state |
 | `src/gpuFs.{hpp,cpp}` | The `TreeFilesystem`, its tables, and the task of `clone` |
-| `src/contextFiles.{hpp,cpp}` | `Context`, `CtlFile`, and the text of `status` |
-| `src/startWaits.{hpp,cpp}` | Requests that wait, and the `eventfd`. Step 5 uses it too |
+| `src/context.{hpp,cpp}` | `Context`, and the text of `status` |
+| `src/contextWaits.{hpp,cpp}` | Requests that wait, the observer of each context, and the `eventfd` of the share. Step 5 uses it too |
+| `src/ctlFile.{hpp,cpp}` | `CtlFile`, in part 4 |
 | `test/vm/` | The mount, run by the script of `9p-serial`, as in libapsio |
 
 ## Order of work
@@ -200,8 +208,10 @@ Each is a commit with its tests:
 2. **Without threads** *(done)*: `fileId`, the parser, and the settings. Nothing uses them before parts 3 to 5: until then there are no contexts that
    the settings could limit. Tests: all kinds differ, and none is 0. Each malformed command, with random bytes too, and
    compared with a second parser. 20 faults that were caused on purpose were all noticed.
-3. **The tree:** `version`, `info`, `clone`, `ctx/`, and `status`, used through a `Vfs` in C++. Tests: leases in each order, a start that is slow,
+3. **The tree** *(done)*: `version`, `info`, `clone`, `ctx/`, and `status`, used through a `Vfs` in C++. Tests: leases in each order, a start that is slow,
    fails, or ends while somebody waits, and a wait that ends at the moment when it begins. What is gone, also by a node from before.
+   `ctl` can be opened, but takes no commands yet. 26 faults that were caused on purpose were all noticed, three only after the tests got better: to hit the
+   moment when a wait could be missed takes thousands of waits for each start.
 4. **`ctl`:** replies read byte by byte and at any offset, commands at the same time, all quotas with their errors, and the two ways to report
    them.
 5. **The daemon:** `--check`, `SIGTERM` during each operation, and clients that leave at any moment of `clone`. Afterwards, no process, place, or

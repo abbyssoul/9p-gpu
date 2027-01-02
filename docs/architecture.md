@@ -329,7 +329,7 @@ Quotas are checked and charged before a worker is asked, and given back when the
 | --- | --- | --- |
 | `vram-mib` | Buffers of all contexts of **one share** in this daemon | `ENOMEM` |
 | `vram-per-context-mib` | Buffers of one context. By default, the limit of the share | `ENOMEM` |
-| `max-contexts` | Contexts of one share, those that are ending included | `ENOSPC` |
+| `max-contexts` | Contexts of one share, those that are ending included, and those that were lost until they are closed | `ENOSPC` |
 | `max-buffers-per-context`, `max-programs-per-context`, `max-queues-per-context` | Objects of one context | `ENOSPC` |
 | `staging-mib` | Shared memory of one context: transfers, program sources, and waiting batches | They wait, or `ENOMEM` |
 | `memory-mib`, `reserve-mib` | Messages of clients, and the host's free memory, as in `apsiod` | The client waits or is closed |

@@ -223,6 +223,11 @@ main(int argc, char const* argv[]) {
 	if (fault == "mock") {  // Not a fault: so a test can have honest ones beside others
 		::execv(HONEST_WORKER, const_cast<char* const*>(argv));
 		return 10;
+	} else if (fault == "is-slow") {
+		::usleep(150'000);
+		argv[1] = "mock";
+		::execv(HONEST_WORKER, const_cast<char* const*>(argv));
+		return 10;
 	} else if (fault == "says-nothing") {
 	} else if (fault == "can-not-resize") {
 		if (!canNotResize()) {

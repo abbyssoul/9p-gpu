@@ -100,7 +100,7 @@ Order of work: start and "ready", then kill and reap, then allocation and transf
 ### 3. `GpuFS` with contexts
 
 **Result:** `version`, `info`, `clone`, `ctx/<cid>/ctl` with `alloc`, `free` and `destroy`, and `status`.
-Its details are in [a document of their own](phase-1-step-3.md), which was checked with a mount of Linux. Parts 1 and 2 of 6 are built.
+Its details are in [a document of their own](phase-1-step-3.md), which was checked with a mount of Linux. Parts 1 to 3 of 6 are built.
 
 - `src/gpuFs.{hpp,cpp}` is a `TreeFilesystem`. `prepare` returns a task for `clone` only. Everything else is a table in memory.
 - `src/nodeId.hpp` has the [`fileId`](architecture.md#41-inodefileid), and `src/command.{hpp,cpp}` the parser for `ctl`.
