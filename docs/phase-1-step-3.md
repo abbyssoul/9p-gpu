@@ -192,7 +192,7 @@ New settings, each refused if it is out of range:
 | `max-buffers-per-context` | 1 to 65536 | 256 |
 | `staging-mib` | 1 to 1024 | 32 |
 
-`kernel-timeout-ms` comes with kernels in step 5. Until then, the limits are those of step 2.
+`kernel-timeout-ms` came with [step 5](phase-1-step-5.md#time-limits). Until then, the limits were those of step 2.
 
 ## Files of the source
 

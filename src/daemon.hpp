@@ -81,7 +81,7 @@ public:
 	void run(Signals const& signals);
 
 private:
-	apsio::Result<void> makeSupervisor();
+	apsio::Result<void> makeSupervisor(Config const& config);
 	apsio::Result<void> makeServer();
 	apsio::Result<void> share(Config const& config, Share const& share);
 

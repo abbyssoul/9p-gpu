@@ -83,6 +83,7 @@ TEST(TestConfig, parsesMinimalValidConfigWithDefaults) {
 	EXPECT_EQ(16U, config.maxContexts);
 	EXPECT_EQ(256U, config.maxBuffers);
 	EXPECT_EQ(32U, config.stagingMiB);
+	EXPECT_EQ(10000U, config.kernelTimeoutMs);
 	EXPECT_EQ(apsio::LogLevel::Info, config.logLevel);
 }
 
@@ -102,6 +103,7 @@ TEST(TestConfig, parsesAllSupportedSettings) {
 									"max-contexts: 8\n"
 									"max-buffers-per-context: 64\n"
 									"staging-mib: 16\n"
+									"kernel-timeout-ms: 2500\n"
 									"log-level: debug\n"};
 
 	auto const parsed = parseConfig(text);
@@ -120,6 +122,7 @@ TEST(TestConfig, parsesAllSupportedSettings) {
 	EXPECT_EQ(8U, config.maxContexts);
 	EXPECT_EQ(64U, config.maxBuffers);
 	EXPECT_EQ(16U, config.stagingMiB);
+	EXPECT_EQ(2500U, config.kernelTimeoutMs);
 	EXPECT_EQ(apsio::LogLevel::Debug, config.logLevel);
 }
 
@@ -182,7 +185,7 @@ TEST(TestConfig, rejectsUnknownAndUnimplementedSettingsWithLineNumber) {
 			 StringLiteral{"vram-per-context-mib"},
 			 StringLiteral{"max-queues-per-context"},
 			 StringLiteral{"send-threads"},
-			 StringLiteral{"kernel-timeout-ms"},
+			 StringLiteral{"build-timeout-ms"},
 			 StringLiteral{"telemetry"},
 			 StringLiteral{"reserve-mib"},
 		 }) {
@@ -202,15 +205,16 @@ TEST(TestConfig, rejectsDuplicateNonRepeatableSettings) {
 			 StringLiteral{"max-contexts: 4"},
 			 StringLiteral{"max-buffers-per-context: 4"},
 			 StringLiteral{"staging-mib: 4"},
+			 StringLiteral{"kernel-timeout-ms: 4000"},
 			 StringLiteral{"log-level: warning"},
 		 }) {
 		auto const text	 = std::string{Minimal.data(), Minimal.size()} +
 						   "max-clients: 16\nmemory-mib: 256\ngpu-threads: 8\nlog-level: info\nvram-mib: 8\n"
-						   "max-contexts: 8\nmax-buffers-per-context: 8\nstaging-mib: 8\n" +
+						   "max-contexts: 8\nmax-buffers-per-context: 8\nstaging-mib: 8\nkernel-timeout-ms: 8000\n" +
 						   line.data() + "\n";
 		auto const colon = StringView{line}.indexOf(':');
 		ASSERT_TRUE(colon);
-		expectProblem(StringView{text.data(), text.size()}, 12, StringView{line}.substring(0, *colon));
+		expectProblem(StringView{text.data(), text.size()}, 13, StringView{line}.substring(0, *colon));
 	}
 }
 
@@ -282,25 +286,28 @@ TEST(TestConfig, rejectsInvalidNumbersAndLogLevels) {
 TEST(TestConfig, limitsQuotas) {
 	struct Quota {
 		StringLiteral name;
+		uint32		  smallest;
 		uint32		  largest;
 		uint32 (*read)(Config const&);
 	};
 	constexpr Quota Quotas[] = {
-		{"vram-mib", 16 * 1024 * 1024, [](Config const& config) { return config.vramMiB ? *config.vramMiB : 0; }},
-		{"max-contexts", 1024, [](Config const& config) { return config.maxContexts; }},
-		{"max-buffers-per-context", 65536, [](Config const& config) { return config.maxBuffers; }},
-		{"staging-mib", 1024, [](Config const& config) { return config.stagingMiB; }},
+		{"vram-mib", 1, 16 * 1024 * 1024, [](Config const& config) { return config.vramMiB ? *config.vramMiB : 0; }},
+		{"max-contexts", 1, 1024, [](Config const& config) { return config.maxContexts; }},
+		{"max-buffers-per-context", 1, 65536, [](Config const& config) { return config.maxBuffers; }},
+		{"staging-mib", 1, 1024, [](Config const& config) { return config.stagingMiB; }},
+		{"kernel-timeout-ms", 100, 3600000, [](Config const& config) { return config.kernelTimeoutMs; }},
 	};
 	for (auto const& quota : Quotas) {
 		auto const lineWith = [&](std::string const& value) { return quota.name.data() + (": " + value + "\n"); };
-		for (auto const number : {1U, quota.largest}) {
+		for (auto const number : {quota.smallest, quota.largest}) {
 			auto const text	  = std::string{Minimal.data(), Minimal.size()} + lineWith(std::to_string(number));
 			auto const parsed = parseConfig(StringView{text.data(), text.size()});
 			ASSERT_TRUE(parsed) << describe(parsed.getError());
 			EXPECT_EQ(number, quota.read(*parsed)) << quota.name.data();
 		}
-		for (auto const& value : {std::string{"0"}, std::to_string(quota.largest + 1), std::string{"-1"},
-								  std::string{"4294967297"}, std::string{"1k"}, std::string{"1 2"}}) {
+		for (auto const& value :
+			 {std::string{"0"}, std::to_string(quota.smallest - 1), std::to_string(quota.largest + 1),
+			  std::string{"-1"}, std::string{"4294967297"}, std::string{"1k"}, std::string{"1 2"}}) {
 			expectProblemWithMinimal(lineWith(value).c_str(), 4, quota.name);
 		}
 	}

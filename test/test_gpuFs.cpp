@@ -69,7 +69,8 @@ TEST_F(TestGpuFs, hasTheFilesOfAShare) {
 			  "vram-total-bytes: 8589934592\n"
 			  "vram-limit-bytes: 1048576000\n"
 			  "max-alloc-bytes: 1048576000\n"
-			  "max-contexts: 3\n",
+			  "max-contexts: 3\n"
+			  "kernel-timeout-ms: 10000\n",
 			  textOf("info"));
 
 	struct Expected {

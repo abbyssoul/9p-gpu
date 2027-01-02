@@ -1,6 +1,6 @@
 # Step 5 of Phase 1: The Queue
 
-**Status:** accepted, January 2027, with all [decisions](#decisions). Nothing is built yet. It has the details for
+**Status:** accepted, January 2027, with all [decisions](#decisions). [Part 1](#order-of-work) is built. It has the details for
 [step 5 of the plan](phase-1-plan.md#5-queue0).
 
 **Result:** `ctx/<cid>/queue/0/`: a shell starts a built-in kernel with one line of text, and waits for its end without a thread of the daemon.
@@ -79,7 +79,8 @@ dispatch <pid> <kernel> <gx> [<gy> [<gz>]] [--offset <ox> …] [--local <lx> …
 - `<pid>` is 0, the kernels of the backend. Any other gives `ENOENT` until Phase 2.
 - `--offset` and `--local` need as many numbers as there are sizes. `--args` comes last, and can be left out if there are none.
 - Integers are decimal, and must fit their type. `f32:` and `f64:` take what `std::from_chars` does, also `1e-3`, `inf` and `nan`. A number that
-  is too large for its type is refused.
+  its type can not hold is refused, also one that is too close to 0.
+- The name of a kernel has at most 256 bytes, without blanks or control characters.
 - **The reply is `ok <batch_seq>`:** 1 for the first command that the worker accepted, and one more for each after it. What is refused takes no number.
 - Two that are sent without waiting for the first answer can overtake each other, as all `Twrite`s can. The reply tells the order. Shells always wait.
 
@@ -91,7 +92,7 @@ dispatch <pid> <kernel> <gx> [<gy> [<gz>]] [--offset <ox> …] [--local <lx> …
 | `ECANCELED` | The queue is broken, or the context was destroyed |
 | `EIO` | The context is lost |
 
-**Each needs words of its own,** as users see them. Now they get `run:count`, or "the device has refused it" for a kernel that does not exist.
+**Each has words of its own,** as users see them, such as "there is no such kernel".
 
 ### A broken queue
 
@@ -114,7 +115,7 @@ dispatch <pid> <kernel> <gx> [<gy> [<gz>]] [--offset <ox> …] [--local <lx> …
 ## Time limits
 
 `kernel-timeout-ms` is read from the configuration: 100 to 3,600,000, by default 10,000. It is the limit for each command, from when the
-one before it has ended. Allocations and transfers get 10 s on top. Now both are fixed at 10 and 20 s. `info` gets the line
+one before it has ended. Allocations and transfers get 10 s on top. `info` gets the line
 `kernel-timeout-ms`, as the specification says.
 
 An `fsync` has no limit of its own. At worst, it takes that of each command before it: 64 × 10 s. `destroy` or a signal ends it before.
@@ -167,7 +168,9 @@ start of a context work already.
 
 Each is a commit with its tests:
 
-1. **Below the files:** the parser, numbers and words of `run`, and `kernel-timeout-ms`.
+1. **Below the files** *(done)*: the parser, numbers and words of `run`, and `kernel-timeout-ms`. Of 33 faults that were caused on purpose, 32
+   were noticed, two of them only after better tests. The last one changes nothing: if the daemon does not look whether a buffer exists, the worker
+   does. That transfers get 10 s more than a command is not tested yet: that needs a kernel that hangs in the daemon, in part 3.
 2. **The files and waits,** with the tests in C++.
 3. **Whole daemon:** the Python client, the mount, and the benchmark.
 

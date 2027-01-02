@@ -98,6 +98,8 @@ public:
 	/// before the server is stopped, as that waits for its threads.
 	void stop() noexcept;
 
+	Limits const& limits() const noexcept { return _limits; }
+
 	/// Number of processes that were killed, and are still there after Limits::reap.
 	Solace::uint32 stuckCount() const noexcept { return _stuckCount.load(std::memory_order_relaxed); }
 

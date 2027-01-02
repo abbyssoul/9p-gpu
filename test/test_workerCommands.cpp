@@ -23,6 +23,7 @@
 #include <cstring>
 #include <set>
 #include <string_view>
+#include <utility>
 
 using namespace Solace;
 using namespace gpud;
@@ -36,6 +37,7 @@ struct Results final : public ContextObserver {
 	struct Entry {
 		CommandResult	  result;
 		Clock::time_point at;
+		uint64			  chargedBytes;
 	};
 
 	void onStarted(GpuContext&) noexcept override {
@@ -44,10 +46,10 @@ struct Results final : public ContextObserver {
 		++started;
 	}
 
-	void onFinished(GpuContext&, CommandResult const& result) noexcept override {
+	void onFinished(GpuContext& context, CommandResult const& result) noexcept override {
 		{
 			auto const lock = std::lock_guard{mutex};
-			all.push_back({result, Clock::now()});
+			all.push_back({result, Clock::now(), context.chargedBytes()});
 		}
 		std::this_thread::sleep_for(delay.load());
 	}
@@ -70,6 +72,11 @@ struct Results final : public ContextObserver {
 
 	std::atomic<std::chrono::milliseconds> delay{0ms};  //!< Holds the supervisor up
 };
+
+uint64
+orZero(gpud::Result<uint64> const& number) {
+	return number ? *number : 0;
+}
 
 template <typename T>
 Bytes
@@ -117,17 +124,19 @@ TEST_F(TestWorkerCommands, runsKernels) {
 	beginHonest();
 	auto const context = startObserved();
 	ASSERT_TRUE(context);
+	EXPECT_EQ(0U, context->lastCommand());
 	auto const a   = store<float>(context, {1, 2, 3, 4});
 	auto const b   = store<float>(context, {10, 20, 30, 40});
 	auto const sum = store<float>(context, {0, 0, 0, 0, 0});
 	auto const n   = store<uint32>(context, {1, 2, 3, 4});
 
 	EXPECT_TRUE(context->run(makeRun("vec_add", {bufferOf(a), bufferOf(b), bufferOf(sum)}, 4), 7));
+	EXPECT_EQ(1U, context->lastCommand());
 	EXPECT_TRUE(context->run(makeRun("saxpy", {valueOf(0.5F), bufferOf(a), bufferOf(b)}, 3), 8));
 	EXPECT_TRUE(context->run(makeRun("copy", {bufferOf(n), bufferOf(a, 4)}, 2), 9));
 	auto second		 = makeRun("fill", {bufferOf(n), valueOf(uint32{99})}, 2);
 	second.offset[0] = 1;
-	EXPECT_TRUE(context->run(second, 10));
+	EXPECT_EQ(4U, orZero(context->run(second, 10)));
 
 	auto const all = results.waitFor(4);
 	ASSERT_EQ(4U, all.size());
@@ -135,6 +144,7 @@ TEST_F(TestWorkerCommands, runsKernels) {
 	for (size_t i = 0; i < 4; ++i) {
 		auto const& result = all[i].result;
 		EXPECT_EQ(7 + i, result.tag);
+		EXPECT_EQ(1 + i, result.number);
 		EXPECT_EQ(0, result.status);
 		EXPECT_LE(before, result.startNs);
 		EXPECT_LE(result.startNs, result.endNs);
@@ -160,28 +170,31 @@ TEST_F(TestWorkerCommands, refusesWhatIsWrong) {
 		char const* name;
 		int			error;
 		KernelRun	run;
+		char const* words = "the kernel does not take these sizes or arguments";
 	};
 	auto const with = [](KernelRun run, auto&& change) {
 		change(run);
 		return run;
 	};
-	auto const good	 = makeRun("fill", {bufferOf(buffer), valueOf(uint32{7})}, 4);
-	auto const cases = std::vector<Case>{
-		{"kernel", ENOENT, makeRun("nothing")},
-		{"part of a name", ENOENT, makeRun("fil", {bufferOf(buffer), valueOf(uint32{7})})},
-		{"program", ENOENT, with(good, [](auto& run) { run.program = 1; })},
-		{"buffer", ENOENT, makeRun("fill", {bufferOf(buffer + 1), valueOf(uint32{7})})},
-		{"buffer 0", ENOENT, makeRun("fill", {bufferOf(0), valueOf(uint32{7})})},
-		{"no name", EINVAL, makeRun("")},
-		{"long name", EINVAL, with(good, [](auto& run) { run.nameSize = KernelRun::MaxName + 1; })},
-		{"too many arguments", EINVAL, with(good, [](auto& run) { run.argumentCount = KernelRun::MaxArguments + 1; })},
+	auto const			  good		  = makeRun("fill", {bufferOf(buffer), valueOf(uint32{7})}, 4);
+	constexpr auto const* NotPossible = "these sizes are not possible";
+	auto const			  cases		  = std::vector<Case>{
+		{"kernel", ENOENT, makeRun("nothing"), "there is no such kernel"},
+		{"part of a name", ENOENT, makeRun("fil", {bufferOf(buffer), valueOf(uint32{7})}), "there is no such kernel"},
+		{"program", ENOENT, with(good, [](auto& run) { run.program = 1; }), "there is no such program"},
+		{"buffer", ENOENT, makeRun("fill", {bufferOf(buffer + 1), valueOf(uint32{7})}), "there is no such buffer"},
+		{"buffer 0", ENOENT, makeRun("fill", {bufferOf(0), valueOf(uint32{7})}), "there is no such buffer"},
+		{"no name", EINVAL, makeRun(""), NotPossible},
+		{"long name", EINVAL, with(good, [](auto& run) { run.nameSize = KernelRun::MaxName + 1; }), NotPossible},
+		{"too many arguments", EINVAL, with(good, [](auto& run) { run.argumentCount = KernelRun::MaxArguments + 1; }),
+		 NotPossible},
 		{"missing argument", EINVAL, makeRun("fill", {bufferOf(buffer)})},
 		{"one argument more", EINVAL, makeRun("fill", {bufferOf(buffer), valueOf(1U), valueOf(1U)})},
 		{"value for buffer", EINVAL, makeRun("fill", {valueOf(1U), valueOf(1U)})},
 		{"buffer for value", EINVAL, makeRun("fill", {bufferOf(buffer), bufferOf(buffer)})},
 		{"size of value", EINVAL, with(good, [](auto& run) { run.arguments[1].size = 8; })},
-		{"no dimensions", EINVAL, with(good, [](auto& run) { run.dimensions = 0; })},
-		{"too many dimensions", EINVAL, with(good, [](auto& run) { run.dimensions = 4; })},
+		{"no dimensions", EINVAL, with(good, [](auto& run) { run.dimensions = 0; }), NotPossible},
+		{"too many dimensions", EINVAL, with(good, [](auto& run) { run.dimensions = 4; }), NotPossible},
 		{"no work", EINVAL, with(good, [](auto& run) { run.global[0] = 0; })},
 		{"past the buffer", EINVAL, with(good, [](auto& run) { run.global[0] = 5; })},
 		{"offset past the buffer", EINVAL, with(good, [](auto& run) { run.offset[0] = 1; })},
@@ -204,14 +217,17 @@ TEST_F(TestWorkerCommands, refusesWhatIsWrong) {
 		{"no groups", EINVAL, with(good, [](auto& run) { run.hasLocal = 1; })},
 	};
 	for (auto round = 0; round < 4; ++round) {  // More than there can be commands: each gives its place back
-		for (auto const& [name, error, run] : cases) {
-			EXPECT_EQ(error, errorOf(context->run(run, 1))) << name;
+		for (auto const& [name, error, run, words] : cases) {
+			auto const refused = context->run(run, 1);
+			ASSERT_FALSE(refused) << name;
+			EXPECT_EQ(error, refused.getError().value()) << name;
+			EXPECT_STREQ(words, refused.getError().tag().data()) << name;
 		}
 	}
 	EXPECT_TRUE(contains(context, buffer, 0, bytesOf<uint32>({1, 2, 3, 4})));
 	EXPECT_EQ(0U, results.count()) << "Nobody is told of what was refused";
 
-	EXPECT_TRUE(context->run(good, 2));
+	EXPECT_EQ(1U, orZero(context->run(good, 2))) << "What was refused got no number";
 	EXPECT_EQ(2U, results.waitFor(1).at(0).result.tag);
 	EXPECT_TRUE(contains(context, buffer, 0, bytesOf<uint32>({7, 7, 7, 7})));
 	EXPECT_EQ(ContextState::Active, context->state());
@@ -258,10 +274,13 @@ TEST_F(TestWorkerCommands, limitsTheirNumber) {
 	for (uint64 i = 1; i < 64; ++i) {
 		ASSERT_TRUE(context->run(fill, i));
 	}
-	EXPECT_EQ(EBUSY, errorOf(context->run(fill, 64)));
+	auto const refused = context->run(fill, 64);
+	ASSERT_EQ(EBUSY, errorOf(refused));
+	EXPECT_STREQ("too many commands are not done yet", refused.getError().tag().data());
+	EXPECT_EQ(64U, context->lastCommand());
 	EXPECT_EQ(0U, results.count());
 	results.waitFor(64);
-	EXPECT_TRUE(context->run(fill, 65));
+	EXPECT_EQ(65U, orZero(context->run(fill, 65)));
 	EXPECT_EQ(65U, results.waitFor(65).back().result.tag);
 }
 
@@ -294,6 +313,9 @@ TEST_F(TestWorkerCommands, endsAKernelThatHangs) {
 	EXPECT_EQ(EIO, all[1].result.status);
 	EXPECT_EQ(EIO, all[2].result.status);
 	EXPECT_EQ(3U, all[2].result.tag);
+	EXPECT_EQ(2U, all[1].result.number);
+	EXPECT_EQ(3U, all[2].result.number);
+	EXPECT_EQ(3U, context->lastCommand()) << "It does not go back with the context";
 	EXPECT_LE(400ms, all[1].at - began);
 	EXPECT_GT(1s, all[1].at - began);
 	EXPECT_EQ(EndReason::KernelTimeout, context->reason());
@@ -312,7 +334,7 @@ TEST_F(TestWorkerCommands, countsTimeForEachCommand) {
 	for (uint64 i = 0; i < 4; ++i) {
 		ASSERT_TRUE(context->run(makeRun("sleep_ms", {valueOf(uint32{200})}), i));
 	}
-	for (auto const& [result, at] : results.waitFor(4)) {
+	for (auto const& [result, at, charged] : results.waitFor(4)) {
 		EXPECT_EQ(0, result.status);
 		EXPECT_LE(200'000'000U, result.endNs - result.startNs);
 	}
@@ -422,7 +444,9 @@ TEST_F(TestWorkerCommands, keepsBuffersThatAreUsed) {
 	results.waitFor(1);
 	EXPECT_EQ(92U, quota->bytes()) << "The command that uses it has not finished";
 	EXPECT_EQ(1U, results.count());
-	results.waitFor(3);
+	auto const all = results.waitFor(3);
+	EXPECT_EQ(92U, all.at(1).chargedBytes) << "It is the next one";
+	EXPECT_EQ(12U, all.at(2).chargedBytes);
 	EXPECT_EQ(12U, quota->bytes()) << "Only the last command that uses it counts";
 	EXPECT_EQ(3U, results.count());
 	EXPECT_TRUE(context->allocate(88));
@@ -517,6 +541,45 @@ TEST_F(TestWorkerCommands, doesNotTrustResults) {
 		ASSERT_EQ(accepted, all.size());
 		EXPECT_EQ(good, std::ranges::count(all, 0, [](auto const& entry) noexcept { return entry.result.status; }));
 	}
+}
+
+
+/// Their numbers tell the order in which they run, although threads get them in any order.
+TEST_F(TestWorkerCommands, numbersThemInTheirOrder) {
+	constexpr auto Threads = 4U;
+	constexpr auto Each	   = 500U;
+
+	beginHonest();
+	auto const context = startObserved();
+	ASSERT_TRUE(context);
+	auto const last = store<uint32>(context, {0});
+	auto	   tags = std::vector<uint64>(Threads * Each + 1);  // By the number that run returned
+	{
+		auto threads = std::vector<std::jthread>{};
+		for (auto thread = 0U; thread < Threads; ++thread) {
+			threads.emplace_back([&, thread]() {
+				for (auto i = 0U; i < Each; ++i) {
+					auto const tag	  = thread * Each + i;
+					auto	   number = uint64{0};
+					ASSERT_TRUE(becomesTrue([&]() {
+						number = orZero(context->run(makeRun("fill", {bufferOf(last), valueOf(tag)}), tag));
+						return number != 0;
+					}));
+					ASSERT_LT(number, tags.size());
+					EXPECT_EQ(0U, std::exchange(tags[number], tag + 1)) << "Two have the same";
+				}
+			});
+		}
+	}
+
+	auto const all = results.waitFor(Threads * Each);
+	ASSERT_EQ(Threads * Each, all.size());
+	for (auto i = size_t{0}; i < all.size(); ++i) {
+		ASSERT_EQ(i + 1, all[i].result.number);
+		ASSERT_EQ(tags[i + 1], all[i].result.tag + 1);
+	}
+	EXPECT_TRUE(contains(context, last, 0, bytesOf<uint32>({static_cast<uint32>(all.back().result.tag)})));
+	EXPECT_EQ(Threads * Each, context->lastCommand());
 }
 
 

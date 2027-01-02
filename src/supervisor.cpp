@@ -471,7 +471,6 @@ Supervisor::accept(GpuContext& context, worker::Message const& message) noexcept
 	}
 	if (message.kind == worker::MessageKind::Finished) {
 		auto const result = CommandResult{
-			.tag	 = 0,
 			.status	 = message.status,
 			.startNs = message.values[0],
 			.endNs	 = message.values[1],

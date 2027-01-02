@@ -54,6 +54,12 @@ constexpr uint32 MaxBuffers = 65536;
 /// Memory that one context shares with its worker.
 constexpr uint32 MaxStagingMiB = 1024;
 
+/// The supervisor looks at the time every 50 ms. With less than this, a busy computer could cost a context.
+constexpr uint32 MinKernelTimeoutMs = 100;
+
+/// One hour. A kernel that never ends can stop all others for as long.
+constexpr uint32 MaxKernelTimeoutMs = 60 * 60 * 1000;
+
 /// Most worker threads.
 constexpr uint16 MaxThreads = 256;
 
@@ -153,6 +159,9 @@ struct Reader {
 		}
 		if (key.equals("staging-mib")) {
 			return readNumber(value, uint32{1}, MaxStagingMiB, config.stagingMiB);
+		}
+		if (key.equals("kernel-timeout-ms")) {
+			return readNumber(value, MinKernelTimeoutMs, MaxKernelTimeoutMs, config.kernelTimeoutMs);
 		}
 		if (key.equals("log-level")) {
 			return readLevel(value);

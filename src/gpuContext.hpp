@@ -83,6 +83,7 @@ using KernelArgument = worker::KernelArgument;
 
 /// What became of a command.
 struct CommandResult {
+	Solace::uint64 number{0};  //!< That run has returned
 	Solace::uint64 tag{0};  //!< That it was given to run with
 	Solace::int32  status{0};  //!< 0, or an errno. If the context has ended, that of errorFor its reason
 	Solace::uint64 startNs{0};  //!< By a clock of the device: only differences mean something. Zeros if nobody knows
@@ -176,9 +177,13 @@ public:
 	/**
 	 * Run a kernel, after all others that were accepted before. This only waits until it is accepted.
 	 * @param tag For the observer, which learns of the end. It learns nothing if this fails.
+	 * @return Number of the command: 1 for the first one that was accepted, and one more for each after it.
 	 */
-	auto run(KernelRun const& kernel, Solace::uint64 tag) -> Result<void>;
+	auto run(KernelRun const& kernel, Solace::uint64 tag) -> Result<Solace::uint64>;
 	///@}
+
+	/// @return Number of the last command that was accepted, or 0. It never gets less, also if the context ends.
+	Solace::uint64 lastCommand() const noexcept;
 
 	/// @return Size of a buffer, or none if there is no such one.
 	auto bufferSize(BufferId buffer) const noexcept -> Solace::Optional<Solace::uint64>;
@@ -231,7 +236,8 @@ private:
 
 	/// A command that the worker has accepted. They finish in this order.
 	struct Command {
-		Solace::uint64 number{0};  //!< Of its request
+		Solace::uint64 request{0};  //!< Number of the request for it
+		Solace::uint64 number{0};
 		Solace::uint64 tag{0};
 	};
 
@@ -240,6 +246,7 @@ private:
 	struct Submission {
 		KernelRun const& kernel;
 		Solace::uint64	 tag;
+		Solace::uint64	 number{0};  //!< That it got, once it is accepted
 	};
 
 	/// A request to the worker. The thread that has taken it waits until the supervisor has answered or abandoned it.
@@ -256,7 +263,7 @@ private:
 		Solace::int32		  status{0};
 		Solace::uint64		  number{0};
 		Clock::time_point	  sentAt{};
-		Submission const*	  submission{nullptr};  //!< If it is to run a command
+		Submission*			  submission{nullptr};  //!< If it is to run a command
 		std::binary_semaphore isOver{0};
 	};
 
@@ -269,7 +276,7 @@ private:
 	// For the supervisor
 	bool answer(Solace::uint64 number, Solace::int32 status) noexcept;
 	void abandonRequests() noexcept;
-	bool finishCommand(Solace::uint64 number, CommandResult result) noexcept;
+	bool finishCommand(Solace::uint64 request, CommandResult result) noexcept;
 	void failCommands() noexcept;
 
 	/// Since when the first one waits that has a limit, if there is any.
@@ -284,11 +291,12 @@ private:
 	// With the mutex
 	auto find(BufferId buffer) noexcept -> Buffer*;  //!< In any state. Nullptr if there is none
 	auto findUsable(BufferId buffer) const noexcept -> Buffer const*;
-	void accept(Solace::uint64 number, Submission const& submission) noexcept;
+	void accept(Solace::uint64 request, Submission& submission) noexcept;
 	void removeUnused() noexcept;
 
 	/// Errors that an operation has before it asks the worker. With the mutex.
 	auto checkActive() const noexcept -> Result<void>;
+	bool hasBuffersOf(KernelRun const& kernel) const noexcept;
 	auto usableSize(BufferId buffer, Solace::StringLiteral tag) const noexcept -> Result<Solace::uint64>;
 
 	class Supervisor&  _supervisor;
@@ -315,7 +323,8 @@ private:
 	size_t							 _firstCommand{0};
 	size_t							 _acceptedCount{0};  //!< Those in the ring
 	size_t							 _commandCount{0};  //!< Also those that the worker was only asked for
-	Solace::uint64					 _finishedCommands{0};  //!< So far
+	Solace::uint64					 _lastCommand{0};  //!< Number of the last one that was accepted
+	Solace::uint64					 _finishedCommands{0};  //!< So far, without those that the end of the context ended
 	Clock::time_point				 _commandSince{};  //!< When the first one could begin
 
 	std::array<Request, MaxRequests> _requests{};

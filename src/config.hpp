@@ -72,6 +72,7 @@ struct Config {
 	// For each context
 	Solace::uint32 maxBuffers{256};  //!< "max-buffers-per-context"
 	Solace::uint32 stagingMiB{32};
+	Solace::uint32 kernelTimeoutMs{10000};  //!< "kernel-timeout-ms", for each command of a queue
 
 	apsio::LogLevel logLevel{apsio::LogLevel::Info};
 };

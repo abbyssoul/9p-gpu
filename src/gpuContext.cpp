@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <span>
 #include <utility>
 
 #include <sys/socket.h>
@@ -63,6 +64,7 @@ gpud::nameOf(Error const& error) noexcept {
 	case ENOENT: return "ENOENT";
 	case ENOMEM: return "ENOMEM";
 	case ENOSPC: return "ENOSPC";
+	case EOPNOTSUPP: return "EOPNOTSUPP";
 	default: return "EIO";  // It is the one for all that a client can not do anything about
 	}
 }
@@ -127,7 +129,7 @@ public:
 
 	/// Ask, and wait for the answer. @return An error of the worker, or why the context has ended.
 	gpud::Result<void> ask(worker::MessageKind kind, std::array<uint64, 5> const& values,
-						   Submission const* submission = nullptr) {
+						   Submission* submission = nullptr) {
 		auto& request  = _context->_requests[_index];
 		auto  message  = worker::Message{};
 		message.kind   = kind;
@@ -254,6 +256,13 @@ uint32
 GpuContext::bufferCount() const noexcept {
 	auto const lock = std::lock_guard{_mutex};
 	return _bufferCount;
+}
+
+
+uint64
+GpuContext::lastCommand() const noexcept {
+	auto const lock = std::lock_guard{_mutex};
+	return _lastCommand;
 }
 
 
@@ -479,49 +488,72 @@ GpuContext::read(BufferId buffer, uint64 offset, MutableMemoryView dest) {
 }
 
 
-gpud::Result<void>
+/// Whether all can be used now. Its sizes have to be possible.
+bool
+GpuContext::hasBuffersOf(KernelRun const& kernel) const noexcept {
+	auto const arguments = std::span{kernel.arguments}.first(kernel.argumentCount);
+
+	return std::ranges::all_of(arguments, [this](KernelArgument const& argument) noexcept {
+		return argument.kind != KernelArgument::Kind::Buffer || findUsable(argument.value);
+	});
+}
+
+
+gpud::Result<uint64>
 GpuContext::run(KernelRun const& kernel, uint64 tag) {
 	if (!worker::hasPossibleSizes(kernel)) {
-		return makeError(GenericError::INVAL, "run:size");
+		return makeError(GenericError::INVAL, "these sizes are not possible");
 	}
 	{
 		auto const lock = std::lock_guard{_mutex};
 		if (auto isAllowed = checkActive(); !isAllowed) {
 			return isAllowed.moveError();
 		}
-		for (uint32 i = 0; i < kernel.argumentCount; ++i) {
-			auto const& argument = kernel.arguments[i];
-			if (argument.kind == KernelArgument::Kind::Buffer && !findUsable(argument.value)) {
-				return makeError(GenericError::NOENT, "run:buffer");
-			}
+		if (kernel.program != 0) {  // Until Phase 2, there are only the kernels of the backend
+			return makeError(GenericError::NOENT, "there is no such program");
+		}
+		if (!hasBuffersOf(kernel)) {
+			return makeError(GenericError::NOENT, "there is no such buffer");
 		}
 		if (_commandCount >= MaxCommands) {
-			return makeError(GenericError::BUSY, "run:count");
+			return makeError(GenericError::BUSY, "too many commands are not done yet");
 		}
 		++_commandCount;
 	}
 
-	auto const submission = Submission{kernel, tag};
-	auto	   accepted	  = Exchange::begin(*this, Exchange::Needs::Place).then([&](Exchange&& exchange) {
+	auto submission = Submission{kernel, tag};
+	auto accepted	= Exchange::begin(*this, Exchange::Needs::Place).then([&](Exchange&& exchange) {
 		std::memcpy(exchange.place(), &kernel, sizeof(kernel));
 		return exchange.ask(worker::MessageKind::Run, {0, 0, sizeof(kernel), exchange.placeOffset()}, &submission);
 	});
-	if (!accepted) {
-		auto const lock = std::lock_guard{_mutex};
-		--_commandCount;
+	if (accepted) {
+		return Ok(uint64{submission.number});
 	}
 
-	return accepted;
+	auto const lock = std::lock_guard{_mutex};
+	--_commandCount;
+	auto const error = accepted.getError().value();  // Only the worker refuses with one of these
+	if (error == ENOENT) {
+		auto const wasFreed = !hasBuffersOf(kernel);  // Since it was looked at above
+		return makeError(GenericError::NOENT, wasFreed ? StringLiteral{"there is no such buffer"}
+													   : StringLiteral{"there is no such kernel"});
+	}
+	if (error == EINVAL) {
+		return makeError(GenericError::INVAL, "the kernel does not take these sizes or arguments");
+	}
+
+	return accepted.moveError();
 }
 
 
 /// The worker has accepted a command. This comes before all that it says of its end.
 void
-GpuContext::accept(uint64 number, Submission const& submission) noexcept {
+GpuContext::accept(uint64 request, Submission& submission) noexcept {
 	if (_acceptedCount == 0) {
 		_commandSince = Clock::now();
 	}
-	_commands[(_firstCommand + _acceptedCount) % MaxCommands] = Command{number, submission.tag};
+	submission.number										  = ++_lastCommand;
+	_commands[(_firstCommand + _acceptedCount) % MaxCommands] = Command{request, submission.number, submission.tag};
 	++_acceptedCount;
 
 	for (uint32 i = 0; i < submission.kernel.argumentCount; ++i) {
@@ -530,7 +562,7 @@ GpuContext::accept(uint64 number, Submission const& submission) noexcept {
 			continue;
 		}
 		if (auto* const buffer = find(argument.value)) {
-			buffer->lastUse = _finishedCommands + _acceptedCount;
+			buffer->lastUse = submission.number;
 		}
 	}
 }
@@ -538,12 +570,13 @@ GpuContext::accept(uint64 number, Submission const& submission) noexcept {
 
 /// @return False if this is not the command that has to finish next.
 bool
-GpuContext::finishCommand(uint64 number, CommandResult result) noexcept {
+GpuContext::finishCommand(uint64 request, CommandResult result) noexcept {
 	{
 		auto const lock = std::lock_guard{_mutex};
-		if (_acceptedCount == 0 || _commands[_firstCommand].number != number) {
+		if (_acceptedCount == 0 || _commands[_firstCommand].request != request) {
 			return false;
 		}
+		result.number = _commands[_firstCommand].number;
 		result.tag	  = _commands[_firstCommand].tag;
 		_firstCommand = (_firstCommand + 1) % MaxCommands;
 		--_acceptedCount;
@@ -571,6 +604,7 @@ GpuContext::failCommands() noexcept {
 				return;
 			}
 			result.tag	  = _commands[_firstCommand].tag;
+			result.number = _commands[_firstCommand].number;
 			result.status = errorFor(_reason).value();
 			_firstCommand = (_firstCommand + 1) % MaxCommands;
 			--_acceptedCount;

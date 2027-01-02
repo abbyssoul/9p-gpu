@@ -14,7 +14,7 @@
  *  limitations under the License.
  */
 /*******************************************************************************
- * 9p-gpud: commands of "ctl"
+ * 9p-gpud: commands of "ctl", for a context and for its queue
  *	@file		command.hpp
  *	@brief		What a client can write to "ctl", and how text becomes that.
  ******************************************************************************/
@@ -55,6 +55,29 @@ struct Command {
  * @return INVAL otherwise. Its tag says why, in words for people.
  */
 auto parseCommand(Solace::StringView text) noexcept -> Result<Command>;
+
+
+/// A command for a queue.
+struct QueueCommand {
+	enum class Kind : Solace::byte {
+		Dispatch,  //!< "dispatch <pid> <kernel> <sizes> [--offset <numbers>] [--local <numbers>] [--args <specs>]"
+		Reset,  //!< "reset"
+	};
+
+	/// Most bytes of a command, with its newline. That is enough for as many arguments as a kernel can have.
+	static constexpr size_t MaxSize = 4096;
+
+	Kind	  kind{Kind::Reset};
+	KernelRun kernel{};  //!< To run. Only the context knows whether its program, kernel and buffers exist
+};
+
+
+/**
+ * The same for "ctl" of a queue, with one more rule: "dispatch" has to end with a newline. Shells and dd divide long
+ * text into several writes, and a part can look like a command, with its last number cut off.
+ * @return INVAL, or OPNOTSUPP for what is planned. The tag says why, in words for people.
+ */
+auto parseQueueCommand(Solace::StringView text) noexcept -> Result<QueueCommand>;
 
 }  // End of namespace gpud
 #endif  // GPUD_COMMAND_HPP

@@ -618,13 +618,13 @@ class ContextTest(WorkerTest):
                 self.assertIn("max-contexts", res.stderr)
 
     def test_context_from_clone_to_destroy(self):
-        daemon = self.start("vram-mib: 64\nmax-contexts: 3\nmax-buffers-per-context: 2\n")
+        daemon = self.start("vram-mib: 64\nmax-contexts: 3\nmax-buffers-per-context: 2\nkernel-timeout-ms: 2500\n")
         before = self.descriptors(daemon)
         with self.share() as client:
             self.assertEqual("9p-gpu 1\n", client.read_text("version"))
             info = client.read_text("info").splitlines()
             for line in ("backend: mock", f"vram-total-bytes: {8192 << 20}", f"vram-limit-bytes: {64 << 20}",
-                         "max-contexts: 3"):
+                         "max-contexts: 3", "kernel-timeout-ms: 2500"):
                 self.assertIn(line, info)
 
             number = self.clone(client)

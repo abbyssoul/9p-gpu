@@ -126,6 +126,15 @@ countThreads(Config const& config, Daemon::Mode mode) noexcept {
 	return config.gpuThreads ? *config.gpuThreads : Config::DefaultGpuThreads;
 }
 
+
+/// On some GPUs, a kernel of somebody else stops all transfers until its own limit. Nobody loses a context for that.
+Supervisor::Limits
+limitsFor(Config const& config) noexcept {
+	auto const command = std::chrono::milliseconds{config.kernelTimeoutMs};
+
+	return {.request = command + std::chrono::seconds{10}, .command = command};
+}
+
 }  // anonymous namespace
 
 
@@ -145,14 +154,14 @@ Daemon::~Daemon() = default;
 
 
 apsio::Result<void>
-Daemon::makeSupervisor() {
+Daemon::makeSupervisor(Config const& config) {
 	auto program = findWorkerProgram().then(openWorkerProgram);
 	if (!program) {
 		_log.error("There is no program for workers: {}. It has to be in ../libexec/9p-gpu of the daemon's program",
 				   describe(program.getError()));
 		return program.moveError();
 	}
-	auto supervisor = Supervisor::make(program.moveResult(), {}, _processes, &_log);
+	auto supervisor = Supervisor::make(program.moveResult(), limitsFor(config), _processes, &_log);
 	if (!supervisor) {
 		_log.error("Can not look after workers: {}", describe(supervisor.getError()));
 		return supervisor.moveError();
@@ -205,7 +214,7 @@ Daemon::make(Config const& config, Log& log, Mode mode) {
 
 	auto daemon = std::make_unique<Daemon>(
 		PassKey{}, config, log, User{account->pw_name, kasofs::User{account->pw_uid, account->pw_gid}}, mode);
-	if (auto made = daemon->makeSupervisor(); !made) {
+	if (auto made = daemon->makeSupervisor(config); !made) {
 		return made.moveError();
 	}
 	if (auto made = daemon->makeServer(); !made) {

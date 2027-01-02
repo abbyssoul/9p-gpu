@@ -175,9 +175,11 @@ struct GpuFS::Tables final {
 						   "vram-total-bytes: {}\n"
 						   "vram-limit-bytes: {}\n"
 						   "max-alloc-bytes: {}\n"
-						   "max-contexts: {}\n",
+						   "max-contexts: {}\n"
+						   "kernel-timeout-ms: {}\n",
 						   settings.backend, settings.memory.total, settings.vramLimit,
-						   std::min(settings.memory.largestBuffer, settings.vramLimit), settings.maxContexts)} {}
+						   std::min(settings.memory.largestBuffer, settings.vramLimit), settings.maxContexts,
+						   supervisor.limits().command.count())} {}
 
 	/// @return None if it is gone, or is hidden.
 	std::shared_ptr<Context> find(uint32 number) const noexcept {
