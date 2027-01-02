@@ -24,7 +24,7 @@ By the maintainer, January 2027. The other documents say the same.
 | 3 | Several `gpu-threads` can wait for one worker. Who reads its socket? | **Only the supervisor.** It gives each reply to the request with that number, and wakes its thread. So there is one place that checks what a worker says, and a cancelled context wakes its waiters even if the process is stuck. It costs one more change of threads for each request: step 4 measures that |
 | 4 | How does the daemon find `9p-gpu-worker`? | **Relative to its own program:** `../libexec/9p-gpu/9p-gpu-worker`. The build directory has the same layout. No setting and no environment variable, as either could name another program |
 | 5 | A session can have 8 requests at work, and there were to be 8 `gpu-threads`. So one client with a stuck context can hold all of them, until the time limit. | **16 `gpu-threads` by default,** as `apsiod` has for files. Two such sessions can still do it. But all sessions belong to one user, and the wait is limited |
-| 6 | Which settings does the first daemon accept? | **Only those that work.** All others are unknown, and stop the start. So `docs/example.conf` stays the goal, and is not valid before Phase 2. Tests have their own settings |
+| 6 | Which settings does the first daemon accept? | **Only those that work.** All others are unknown, and stop the start. So `docs/example.conf` was the goal, and not valid until the package. Tests have their own settings |
 | 7 | What do the tests use as a 9P client? | **The small Python client of `apsiod`'s integration tests,** extended by `fsync` and by requests sent together. Tests in C++ call `Supervisor` and `GpuFS` directly |
 
 ## What was added to the design

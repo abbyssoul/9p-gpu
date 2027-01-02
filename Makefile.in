@@ -58,6 +58,7 @@ test-stress: tests
 # The daemon with real 9P clients, see test/integration.
 test-integration: daemon
 	NINEP_GPUD=$(BUILD_DIR)/bin/$(PROJECT) python3 test/integration/test_9p_gpud.py
+	NINEP_GPUD=$(BUILD_DIR)/bin/$(PROJECT) python3 test/integration/test_package.py
 
 # How fast data and kernels get to a worker and back: without 9P, and over a socket. Only a release build says something.
 bench: daemon

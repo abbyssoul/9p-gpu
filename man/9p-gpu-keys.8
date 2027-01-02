@@ -1,0 +1,81 @@
+.TH 9P-GPU-KEYS 8 "2027-01-02" "9p-gpu 0.1.0" "System Administration"
+.SH NAME
+9p-gpu-keys \- keys of 9p-gpud and its clients
+.SH SYNOPSIS
+.B 9p-gpu-keys server
+.IR name ...
+.br
+.B 9p-gpu-keys client
+.IR name " [" directory ]
+.br
+.B 9p-gpu-keys list
+.br
+.B 9p-gpu-keys remove
+.I name
+.SH DESCRIPTION
+.B 9p-gpu-keys
+makes the files in
+.I /etc/9p-gpu
+with which
+.BR 9p-gpud (8)
+and its clients know each other.
+It needs
+.BR openssl (1),
+and has to run as root.
+.PP
+A client is let in because its key is on a list, as with
+.I authorized_keys
+of SSH.
+The server is known by a certificate.
+.SH COMMANDS
+.TP
+.BI server " name..."
+Make a key for this server.
+.I name
+is what clients use to connect to it: names, such as
+.BR gpuhost.example.org ,
+and addresses.
+A client refuses a server by any other name.
+.IP
+If there are no settings yet, this also copies those of the example.
+Repeat it to change the names, or to replace the key: clients need nothing new.
+.TP
+.BI client " name \fR[\fPdirectory\fR]\fP"
+Make a key for a client, and let it in.
+The files are in
+.IR directory ,
+by default
+.BI 9p-gpu- name
+in the current one.
+Move them to the client, in a way that nobody else can read them.
+.TP
+.B list
+Print the names of all clients that are let in.
+.TP
+.BI remove " name"
+Let a client in no more.
+Its connections are ended.
+.PP
+If the service runs, it is told about changes.
+.SH FILES
+In
+.IR /etc/9p-gpu :
+.TP
+.I server.crt\fR, \fPserver.key
+Certificate and private key of the server.
+.TP
+.I servers-ca.crt\fR, \fPservers-ca.key
+The authority that signed the certificate.
+Clients trust whoever has its key, so only root can read it.
+.TP
+.I clients
+A line for each client: the SHA-256 of its public key, the account of the daemon,
+and the name as a comment.
+To let in a key that was made elsewhere, add a line, and reload the service.
+.SH NOTES
+All certificates are valid for ten years.
+That of a client is not looked at: its key is accepted until it is removed.
+.SH SEE ALSO
+.BR 9p-gpud (8),
+.BR 9p-gpud.conf (5),
+.BR mount.9ps (8)

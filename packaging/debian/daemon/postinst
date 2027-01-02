@@ -1,0 +1,15 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = configure ]; then
+	systemd-sysusers 9p-gpu.conf
+	[ -d /etc/9p-gpu ] || install -d -m 755 /etc/9p-gpu
+	if [ -d /run/systemd/system ]; then
+		systemctl daemon-reload || true
+		# A restart ends all contexts and mounts of clients, so whoever runs the server chooses when
+		if [ -n "$2" ] && systemctl --quiet is-active 9p-gpud; then
+			echo "9p-gpu: the daemon that runs still has the old version. Restart it when its clients can mount again:"
+			echo "  systemctl restart 9p-gpud"
+		fi
+	fi
+fi

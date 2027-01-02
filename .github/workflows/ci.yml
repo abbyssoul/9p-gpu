@@ -27,6 +27,9 @@ jobs:
       - name: Links between documents
         run: python3 ci/check-links.py
 
+      - name: Scripts
+        run: shellcheck scripts/9p-gpu-keys examples/*.sh packaging/*.sh packaging/debian/daemon/p*
+
       # Only built: there is no GPU here
       - name: Build the spike
         run: |
@@ -192,6 +195,6 @@ jobs:
         run: |
           # Another user runs the daemon in the machine, and can not read the directory of this one
           sudo mkdir /opt/9p-gpu
-          sudo cp -r build/Release/bin build/Release/libexec test docs /opt/9p-gpu/
-          NINEP_GPUD=/opt/9p-gpu/bin/9p-gpud SERIAL_9P=$PWD/build/9p-serial KERNEL=$PWD/build/vmlinuz TIMEOUT=600 \
+          sudo cp -r build/Release/bin build/Release/libexec test docs examples /opt/9p-gpu/
+          NINEP_GPU=opencl:0 NINEP_GPUD=/opt/9p-gpu/bin/9p-gpud SERIAL_9P=$PWD/build/9p-serial KERNEL=$PWD/build/vmlinuz TIMEOUT=600 \
             /opt/9p-gpu/test/vm/run.sh

@@ -7,9 +7,14 @@ A Plan 9-style synthetic 9P filesystem server for remote GPU compute, built on
 [libapsio](https://github.com/abbyssoul/libapsio) and [libkasofs](https://github.com/abbyssoul/libkasofs), modeled
 after [apsiod](https://github.com/abbyssoul/apsiod).
 
-> **Not usable yet.** The design was tried on [real GPUs](docs/gpu-process-spike.md), and [Phase 1](docs/phase-1-plan.md) is done: shells and programs
-> on the same computer can use a *mock* GPU through a mount, with buffers and built-in kernels. Real GPUs and the network [come next](docs/phase-2-plan.md).
-> [CONTRIBUTING.md](CONTRIBUTING.md) says how to try it.
+> **Experimental.** It works: a computer without a GPU mounts that of another one over the network, and runs OpenCL kernels on it. But whoever is let in can run any code
+> there, and the security was not reviewed by anybody else yet. [Install it](docs/install.md) where you trust your clients. What is missing is in the [roadmap](docs/roadmap.md).
+
+```shell
+sudo mount -t 9ps gpuhost.local:/gpu0 /mnt/gpu0 -o port=5641,cert=…,key=…,ca=…,access=$(id -u)
+cat /mnt/gpu0/info
+/usr/share/9p-gpu-client/examples/sgemm.py /mnt/gpu0
+```
 
 ## Idea
 
@@ -26,7 +31,7 @@ Unix socket):
 /mnt/gpu0/
 ├── version              # "9p-gpu 1"
 ├── info                 # GPU capabilities (key-value text)
-├── stats                # Live VRAM, contexts, and dispatch counters
+├── stats                # Live VRAM, contexts, and dispatch counters (planned)
 ├── clone                # Open to allocate a leased context; close to end it
 └── ctx/
     └── <cid>/
@@ -70,6 +75,7 @@ Clients can interact with a remote homelab GPU using plain file I/O (via `mount.
 
 ## Documentation
 
+- [Install and use](docs/install.md) — from the packages to the first kernel on another computer.
 - [Project Objectives & Feasibility Study](docs/objectives.md) — why Linux `/dev` remoting fails, prior art
   (`PoCL-Remote`, `SCUDA`, `Cricket`, `rCUDA`, `ggml-rpc`), goals, non-goals, and target workloads.
 - [9P Synthetic Filesystem Specification](docs/filesystem-spec.md) — exact directory schema, file formats, binary
@@ -80,7 +86,8 @@ Clients can interact with a remote homelab GPU using plain file I/O (via `mount.
 - [Plan for Phase 1](docs/phase-1-plan.md) — its steps, its decisions, and what was done.
 - [Plan for Phases 2 and 3](docs/phase-2-plan.md) — what comes next, up to a release.
 - [Results of the spike](docs/gpu-process-spike.md) — what GPU drivers do when their process is killed.
-- [Example Configuration](docs/example.conf) — sample `9p-gpud.conf` (`libkvic` format).
+- [Example Configuration](docs/example.conf) — what the package installs as `9p-gpud.conf`.
+- [Release](docs/releasing.md) — how the packages are made.
 
 ## License
 

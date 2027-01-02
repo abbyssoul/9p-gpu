@@ -20,7 +20,7 @@ Each is a commit or more, with its tests, and CI stays green.
 | 2 | TLS *(done)* | 2 | `listen: tls:…`, client certificates, pinned keys, `SIGHUP`, `send-threads`, the memory guard. The walkthrough runs with `mount.9ps` |
 | 3 | `OpenCLBackend` *(done)* | 3 | Devices, `info`, buffers, builds, kernels. The same tests as for the mock, where there is an OpenCL |
 | 4 | Confinement *(done)* | 3 | `no_new_privs`, limits, and Landlock in the worker, and a daemon that can not be read by it |
-| 5 | Package | 6 | `.deb` with the daemon, its worker, a systemd unit, manual pages, and `mount.9ps` as a package of its own. A release on GitHub, made by CI from a tag |
+| 5 | Package *(done)* | 6 | `.deb` with the daemon, its worker, a systemd unit, manual pages, and `mount.9ps` as a package of its own. A release on GitHub, made by CI from a tag |
 | 6 | **Version 0.1** | | Installed from the release page on machines with AMD and NVIDIA, and used from another one |
 | 7 | Queues and batches | 2 | `queue`, `submit` with `9PGQ` and a fuzzer, `fence`, `events`, `cancel` |
 | 8 | `stats`, and news for `+changes` | 2 | The rest of the schema |
@@ -85,6 +85,15 @@ has no other thread yet. Against the plan, there is no limit for a worker's memo
 And `/proc` is not allowed as a whole, as other processes of the same user are there.
 
 Tests have a worker try what is denied, and a program that includes a file of the same user: its content was in the log without confinement, and is not with it.
+
+## Package
+
+[Install](install.md) says what a user does, and [release](releasing.md) how it is made. Against the plan:
+
+- **No authority for clients.** `9p-gpu-keys` puts the SHA-256 of a client's key on a list, `tls-pinned-keys`, as SSH does. To remove a client is to remove a line, where an
+  authority would need lists of revoked certificates, which expire. The server does have an authority, so that its key can be replaced while clients keep theirs.
+- **One service, one account** (`gpu9p`, as a name can not begin with a digit). All clients are this user: they share the quotas and see each other's contexts.
+- **Files are open to all** (0666): on another computer, the account does not exist, and only root could open them. The option `access=` of the mount decides.
 
 ## Risks
 

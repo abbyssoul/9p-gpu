@@ -1,0 +1,26 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: 9p-gpu-client
+Source: https://github.com/abbyssoul/9p-gpu
+Comment:
+ mount.9ps is a part of 9p-serial (GPL-2.0-or-later), and contains OpenSSL
+ (Apache-2.0). These fit together under version 3 of the GPL, so the program as
+ a whole is distributed under GPL-3.0-or-later. It also contains zlib (Zlib). The
+ texts of the licenses of these libraries are in THIRD-PARTY-LICENSES beside this
+ file.
+ .
+ The complete source: https://github.com/abbyssoul/9p-gpu has the scripts that
+ build it, the commit of https://github.com/abbyssoul/9p-serial
+ (ci/fetch-mount-helper.sh), and the versions of the libraries (conanfile.py).
+
+Files: *
+Copyright: 2026 Ivan Ryabov
+License: GPL-3.0-or-later
+ On Debian systems, the full text of the GNU General Public License version 3
+ can be found in /usr/share/common-licenses/GPL-3. It is also at
+ https://www.gnu.org/licenses/gpl-3.0.txt.
+
+Files: /usr/share/9p-gpu-client/examples/*
+Copyright: 2027 Ivan Ryabov
+License: Apache-2.0
+ On Debian systems, the full text of the Apache License, Version 2.0 can be
+ found in /usr/share/common-licenses/Apache-2.0.

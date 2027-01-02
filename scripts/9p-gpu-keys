@@ -1,0 +1,193 @@
+#!/bin/sh
+#  Copyright 2027 Ivan Ryabov
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+# Keys for 9p-gpud and its clients, see 9p-gpu-keys(8). A client is let in because the SHA-256 of its key is on a list, as
+# with authorized_keys of SSH. So nobody has to guard an authority for clients, and to remove one is to remove a line.
+set -eu
+umask 077
+
+# Another directory and account are for tests
+etc=${NINEP_GPU_ETC:-/etc/9p-gpu}
+account=${NINEP_GPU_ACCOUNT:-gpu9p}
+examples=$(dirname "$(readlink -f "$0")")/../share/9p-gpu/examples
+days=3650
+
+fail() {
+	echo "9p-gpu-keys: $*" >&2
+	exit 1
+}
+
+usage() {
+	cat <<- END
+		usage: 9p-gpu-keys server <name or address>...      make the key of this server
+		       9p-gpu-keys client <name> [<directory>]      make a key for a client, and let it in
+		       9p-gpu-keys list                             who is let in
+		       9p-gpu-keys remove <name>                    let a client in no more
+	END
+	exit "$1"
+}
+
+run_openssl() {
+	openssl "$@" 2> "$work/log" || { cat "$work/log" >&2; fail "openssl has failed"; }
+}
+
+new_key() {
+	run_openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$1"
+}
+
+# Files appear under their names only once they are whole, and with the right owner
+put() {  # <file> <mode> <owner> <destination>
+	chmod "$2" "$1"
+	[ "$(id -u)" != 0 ] || chown "$3" "$1"
+	mv -f "$1" "$4"
+}
+
+tell_daemon() {
+	if [ "$etc" = /etc/9p-gpu ] && [ -d /run/systemd/system ] && systemctl is-active -q 9p-gpud; then
+		systemctl reload 9p-gpud
+		echo "9p-gpud has read its keys again."
+	fi
+}
+
+check_name() {
+	case $1 in
+	'' | -* | *[!A-Za-z0-9._-]*) fail "'$1' is no name of letters, digits, '.', '_' and '-'" ;;
+	esac
+}
+
+# The line of a client, for grep
+line_of() {
+	printf '^[0-9a-fA-F].*# %s$' "$(printf '%s' "$1" | sed 's/\./\\./g')"
+}
+
+make_server() {
+	[ $# -gt 0 ] || usage 1 >&2
+	names=
+	for name in "$@"; do
+		case $name in
+		'' | *[!A-Za-z0-9.:-]*) fail "'$name' is neither a name nor an address" ;;
+		*:*) names=$names,IP:$name ;;
+		*[!0-9.]*) names=$names,DNS:$name ;;
+		*) names=$names,IP:$name ;;
+		esac
+	done
+
+	# Clients know the authority. So the server can get another certificate, and they need nothing new
+	mkdir -p "$etc"
+	chmod 755 "$etc"
+	if [ ! -f "$etc/servers-ca.key" ]; then
+		new_key "$work/ca.key"
+		run_openssl req -x509 -new -key "$work/ca.key" -sha256 -days $days -subj "/CN=9p-gpu on $1" \
+			-addext "keyUsage=critical,keyCertSign,cRLSign" -out "$work/ca.crt"
+		put "$work/ca.crt" 644 root: "$etc/servers-ca.crt"
+		put "$work/ca.key" 600 root: "$etc/servers-ca.key"
+	fi
+	new_key "$work/server.key"
+	run_openssl req -new -key "$work/server.key" -subj "/CN=$1" -out "$work/request"
+	printf 'basicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\nsubjectAltName=%s\n' "${names#,}" \
+		> "$work/extensions"
+	run_openssl x509 -req -in "$work/request" -CA "$etc/servers-ca.crt" -CAkey "$etc/servers-ca.key" -sha256 \
+		-set_serial "0x$(openssl rand -hex 16)" -days $days -extfile "$work/extensions" -out "$work/server.crt"
+	put "$work/server.key" 600 "$account:" "$etc/server.key"
+	put "$work/server.crt" 644 root: "$etc/server.crt"
+	if [ ! -f "$etc/clients" ]; then
+		echo "# Keys that 9p-gpud lets in: SHA-256, account of the daemon, and the name of the client. See 9p-gpu-keys(8)" \
+			> "$work/clients"
+		put "$work/clients" 644 root: "$etc/clients"
+	fi
+	echo "The server has a key for ${names#,}."
+	if [ ! -f "$etc/9p-gpud.conf" ] && [ -f "$examples/9p-gpud.conf" ]; then
+		cp "$examples/9p-gpud.conf" "$work/conf"
+		put "$work/conf" 644 root: "$etc/9p-gpud.conf"
+		echo "Settings are in $etc/9p-gpud.conf: look at 'share:' and 'vram-mib:'."
+	fi
+	tell_daemon
+}
+
+make_client() {
+	[ $# = 1 ] || [ $# = 2 ] || usage 1 >&2
+	name=$1
+	check_name "$name"
+	target=${2:-9p-gpu-$name}
+	if [ ! -f "$etc/clients" ] || [ ! -f "$etc/server.crt" ]; then
+		fail "first use '9p-gpu-keys server'"
+	fi
+	! grep -q "$(line_of "$name")" "$etc/clients" || fail "there is a client '$name' already. Remove it, or use another name"
+	[ ! -e "$target" ] || fail "'$target' exists already"
+
+	mkdir "$work/client"
+	new_key "$work/client/client.key"
+	# Whoever signed it does not matter. mount.9ps takes the name of the account from the address
+	run_openssl req -x509 -new -key "$work/client/client.key" -sha256 -days $days -subj "/CN=$name" \
+		-addext "extendedKeyUsage=clientAuth" -addext "subjectAltName=email:$account@9p-gpu" \
+		-out "$work/client/client.crt"
+	cp "$etc/servers-ca.crt" "$work/client/server-ca.crt"
+	key=$(openssl pkey -in "$work/client/client.key" -pubout -outform DER | sha256sum | cut -d ' ' -f 1)
+	cp -R "$work/client" "$target"
+	# Whoever used sudo has to copy them to the client
+	[ "$(id -u)" != 0 ] || [ -z "${SUDO_UID:-}" ] || chown -R "$SUDO_UID:${SUDO_GID:-$SUDO_UID}" "$target"
+
+	{ cat "$etc/clients" && echo "$key $account # $name"; } > "$work/clients"
+	put "$work/clients" 644 root: "$etc/clients"
+	server=$(openssl x509 -in "$etc/server.crt" -noout -subject -nameopt multiline | sed -n 's/.*commonName *= //p')
+	tell_daemon
+	cat <<- END
+		'$name' is let in. Move the directory '$target' to it, and delete it here: whoever has client.key can use the GPUs.
+		There, with the package 9p-gpu-client, and in that directory:
+
+		  sudo mkdir -p /mnt/gpu0
+		  sudo mount -t 9ps $server:/gpu0 /mnt/gpu0 -o port=5641,cert=\$PWD/client.crt,key=\$PWD/client.key,ca=\$PWD/server-ca.crt,access=\$(id -u)
+	END
+}
+
+list_clients() {
+	[ -f "$etc/clients" ] || fail "first use '9p-gpu-keys server'"
+	sed -n 's/^[0-9a-fA-F].*# *//p' "$etc/clients"
+}
+
+remove_client() {
+	[ $# = 1 ] || usage 1 >&2
+	check_name "$1"
+	grep -q "$(line_of "$1")" "$etc/clients" 2> /dev/null || fail "there is no client '$1'"
+	grep -v "$(line_of "$1")" "$etc/clients" > "$work/clients" || true
+	put "$work/clients" 644 root: "$etc/clients"
+	echo "'$1' is let in no more."
+	tell_daemon
+}
+
+[ $# -gt 0 ] || usage 1 >&2
+command=$1
+shift
+case $command in
+-h | --help | help) usage 0 ;;
+server | client | list | remove) ;;
+*) usage 1 >&2 ;;
+esac
+command -v openssl > /dev/null || fail "it needs the program openssl"
+if [ "$command" != list ] && [ "$etc" = /etc/9p-gpu ] && [ "$(id -u)" != 0 ]; then
+	fail "run it as root: only root may change $etc"
+fi
+# Beside the files that are made, so that "mv" never copies. And on a disk that is as private as those
+[ "$command" != server ] || mkdir -p "$etc"
+[ "$command" != list ] || { list_clients; exit; }
+[ -d "$etc" ] || fail "first use '9p-gpu-keys server'"
+work=$(mktemp -d "$etc/.keys-XXXXXX")
+trap 'rm -rf "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+case $command in
+server) make_server "$@" ;;
+client) make_client "$@" ;;
+remove) remove_client "$@" ;;
+esac

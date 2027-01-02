@@ -6,12 +6,13 @@ to the Conan cache first: see ci/export-deps.sh.
 """
 import os
 import re
+from pathlib import Path
 
 from conan import ConanFile
 from conan.errors import ConanInvalidConfiguration
 from conan.tools.build import can_run, check_min_cppstd
 from conan.tools.cmake import CMake, CMakeDeps, CMakeToolchain, cmake_layout
-from conan.tools.files import copy
+from conan.tools.files import copy, save
 from conan.tools.scm import Git, Version
 
 required_conan_version = ">=2.0"
@@ -27,8 +28,12 @@ class NinepGpuConan(ConanFile):
 
     package_type = "application"
     settings = "os", "arch", "compiler", "build_type"
+    # The client needs the sources of 9p-serial, see ci/fetch-mount-helper.sh. Not for "conan create"
+    options = {"with_client": [True, False]}
+    default_options = {"with_client": False}
     exports_sources = (
-        "CMakeLists.txt", "LICENSE", "cmake/*", "src/*", "test/*",
+        "CMakeLists.txt", "LICENSE", "client/*", "cmake/*", "docs/*.conf", "examples/*", "man/*", "packaging/*", "scripts/*",
+        "src/*", "systemd/*", "test/*",
     )
 
     @property
@@ -68,6 +73,8 @@ class NinepGpuConan(ConanFile):
         self.requires("libclime/[>=0.6 <1, include_prerelease]")
         self.requires("libkvic/[>=0.1 <1, include_prerelease]")
         self.requires("liblogq/[>=0.1 <1, include_prerelease]")
+        if self.options.with_client:
+            self.requires("openssl/[>=3.5.10 <3.6]")
 
     def validate(self):
         if self.settings.os != "Linux":
@@ -91,9 +98,30 @@ class NinepGpuConan(ConanFile):
         tc.variables["GPUD_VERSION"] = str(self.version)
         tc.cache_variables["GPUD_BUILD_TESTS"] = self._with_tests
         tc.variables["GPUD_BUILD_TESTS"] = self._with_tests
+        tc.cache_variables["GPUD_BUILD_CLIENT"] = bool(self.options.with_client)
+        tc.variables["GPUD_BUILD_CLIENT"] = bool(self.options.with_client)
         tc.generate()
 
         CMakeDeps(self).generate()
+        self._collect_licenses("daemon", "9p-gpu", lambda name: True)
+        if self.options.with_client:
+            self._collect_licenses("client", "9p-gpu-client", lambda name: name in ("openssl", "zlib"))
+
+    def _collect_licenses(self, component, package, is_used):
+        """The programs contain these libraries, and most licenses want their text to go with them."""
+        parts = []
+        # Libraries for tests are not in the programs
+        found = {str(each.ref): each for need, each in self.dependencies.host.items() if not need.test}
+        for name, library in sorted(found.items()):
+            if not is_used(library.ref.name):
+                continue
+            files = sorted(path for path in (Path(library.package_folder) / "licenses").rglob("*") if path.is_file())
+            if not files:
+                raise ConanInvalidConfiguration(f"{name} has no license text, which {package} has to contain")
+            texts = [path.read_text(encoding="utf-8", errors="replace").strip("\n") for path in files]
+            parts.append("\n\n".join([f"{'=' * 80}\n{library.ref.name} {library.ref.version}\n{'=' * 80}", *texts]))
+        save(self, str(Path(self.generators_folder) / "licenses" / component / "THIRD-PARTY-LICENSES"),
+             f"{package} contains these libraries.\n\n" + "\n\n\n".join(parts) + "\n")
 
     def build(self):
         cmake = CMake(self)

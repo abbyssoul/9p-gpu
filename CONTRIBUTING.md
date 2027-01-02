@@ -47,7 +47,7 @@ cmake --build build/Clang --target test_9p-gpud && (cd build/Clang && ctest --ou
 `NINEP_GPUD=build/Release/bin/9p-gpud python3 test/integration/test_opencl.py` runs kernels on a real GPU, and compares the results. `NINEP_GPU=opencl:1` chooses another
 one, and `NINEP_HARMFUL=1` adds a kernel that hangs and one with a wrong address: on some GPUs they stop all others for a moment, the screen included.
 
-[example.conf](docs/example.conf) has settings that do not exist yet.
+[Release](docs/releasing.md) says how the packages are made.
 
 ## Changes
 

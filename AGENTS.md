@@ -48,11 +48,16 @@ and the decisions. Do not open those again without a new reason.
 - **Linux' 9P client is tested in a virtual machine,** without root. `test/vm/run.sh` takes seconds. It needs `KERNEL`, a copy of
   `/boot/vmlinuz-*` that you can read. Do it early: what Linux does after a short read was not expected.
 - **This repository is public.** No names of computers, addresses, or paths in a home directory, also not in logs that are quoted.
-  This may find nothing but its own line:
+  This may find nothing:
 
   ```shell
-  git grep -nIE '192\.168\.|/home/|[A-Za-z0-9._-]+@[A-Za-z0-9-]+\.[a-z]+' -- ':!LICENSE'
+  git grep -nIE '192\.168\.|/home/|[A-Za-z0-9._-]+@[A-Za-z0-9-]+\.[a-z]+' -- ':!LICENSE' ':!AGENTS.md' |
+      grep -vE 'users\.noreply\.github|@example\.|modprobe@|/home/tester'
   ```
+
+- **Use it as another computer does.** All tests ran with the same user on both sides, and so none saw that nobody but root could open a file on
+  another computer. `test/vm/mount.py` uses a user with TLS whom the server does not know.
+- **After a change to the package, settings or the unit,** rehearse the [release](docs/releasing.md): CI then installs it, and uses the service as root made it.
 
 ## Coding Conventions
 

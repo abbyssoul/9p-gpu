@@ -442,6 +442,22 @@ fails(lambda: os.pread(g, 10, 0), errno.ECANCELED)
                 os.remove(os.path.join(directory, "c.bin"))
         self.nothing_is_left()
 
+    def test_examples(self):
+        """Those of the package. The mock can not run them, so they need a device of OpenCL."""
+        self.stop(self.daemon)
+        self.unmount(self.mount_point)
+        config = self.default_config().replace("mock:0", os.environ.get("NINEP_GPU", "opencl:0"))
+        path = self.write_config(config)
+        if "NINEP_GPU" not in os.environ and self.run_daemon("--check", "--config", path).returncode != 0:
+            self.skipTest("there is no OpenCL")
+        self.daemon = self.start_daemon(config)
+        self.mount()
+        examples = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../examples")
+        for command, last in ((["sh", f"{examples}/vec_add.sh"], "65536 sums are right"),
+                              ([sys.executable, f"{examples}/sgemm.py"], "The result is right")):
+            done = self.run_as_user([*command, self.mount_point])
+            self.assertEqual((0, "", last), (done.returncode, done.stderr, done.stdout.splitlines()[-1]), done)
+
     def test_programs(self):
         """Shells see that a build has failed, and can read why. An editor can change a source."""
         self.assertEqual("error: the mock has no kernel 'vec_sub'\nstate: failed\n" + VEC_ADD.replace("add", "sub") +

@@ -1,0 +1,190 @@
+.TH 9P-GPUD.CONF 5 "2027-01-02" "9p-gpu 0.1.0" "File Formats"
+.SH NAME
+9p-gpud.conf \- settings of 9p-gpud
+.SH DESCRIPTION
+Each line has a setting:
+.IB name : " value"
+.PP
+A
+.B #
+begins a comment, at the start of a line or after a space.
+There are no quotes: spaces around a value are ignored, and those within it
+belong to it.
+The file can have up to 65535 bytes.
+.PP
+.BR 9p-gpud (8)
+does not start if it finds a mistake.
+Unknown settings, settings that are given twice, and settings without an effect
+are mistakes too.
+They are only read at the start.
+.SH WHAT TO SERVE
+.TP
+.BI listen: " endpoint"
+Where clients can connect.
+Required, and can be repeated, up to 8 times.
+.RS
+.TP
+.BI tls: address : port
+A numeric address, with brackets for IPv6, and a port, such as
+.BR tls:[::]:5641 .
+.B [::]
+stands for all addresses of this computer.
+.TP
+.BI unix: path
+A socket on this computer.
+.PP
+There is no endpoint without encryption for the network.
+.RE
+.TP
+.BI share: " name backend" : number
+Export a GPU as
+.IR name ,
+which is what clients mount, such as
+.IB host :/ name\fR.
+Required, and can be repeated, up to 64 times.
+.RS
+.TP
+.BI opencl: number
+A device of OpenCL, from 0.
+GPUs come first, in the order in which the platforms list them, and then others,
+such as processors.
+.B clinfo \-l
+shows them.
+.TP
+.BI mock: number
+No GPU, but something that looks like one, to try programs.
+.RE
+.SH WHO IS LET IN
+.TP
+.BI auth: " certificate, local"
+.B certificate
+is for clients of
+.B tls
+endpoints, and
+.B local
+for those of
+.B unix
+ones.
+Each endpoint needs its own.
+.B local
+lets in processes of the user that runs the daemon.
+.TP
+.BI tls-certificate: " file"
+Certificate of this server in PEM format, followed by those of its issuers.
+.TP
+.BI tls-key: " file"
+Its private key, without a passphrase.
+A file that is accessible to users other than its owner and group is refused.
+.TP
+.BI tls-pinned-keys: " file"
+Keys that are let in.
+Each line has the SHA-256 of a public key in DER format, in hexadecimal digits,
+a space, and the name of the account that runs the daemon.
+.BR 9p-gpu-keys (8)
+writes it.
+.TP
+.BI tls-user-ca: " file"
+Authorities that sign certificates of clients.
+Those with an email address of the account that runs the daemon, in the domain
+.BR tls-user-domain ,
+are let in.
+.TP
+.BI tls-user-domain: " domain"
+Needed with
+.BR tls-user-ca .
+.TP
+.BI tls-revoked: " file"
+Lists of certificates that were revoked, of every authority.
+When a list expires, nobody of that authority is let in.
+.PP
+All files are absolute paths, and are read again after
+.BR SIGHUP .
+.SH LIMITS FOR EACH GPU
+.TP
+.BI vram-mib: " number"
+Memory of the GPU for all clients together, from 1 to 16777216 MiB, by default all
+that it has.
+.IP
+Each context takes some for its driver, which does not count: 155 MiB with ROCm,
+83 MiB with NVIDIA.
+Drivers for AMD give no error when the GPU is full, but use memory of the
+computer, which is slow.
+So leave room for both, and for what else uses the GPU.
+.TP
+.BI max-contexts: " number"
+From 1 to 1024, by default 16.
+Each is a process, which takes 30 to 100 MiB of the computer's memory.
+.SH LIMITS FOR EACH CONTEXT
+.TP
+.BI max-buffers-per-context: " number"
+From 1 to 65536, by default 256.
+.TP
+.BI max-programs-per-context: " number"
+From 1 to 1024, by default 64.
+.TP
+.BI staging-mib: " number"
+Memory of this computer for transfers, from 1 to 1024 MiB, by default 32.
+.TP
+.BI kernel-timeout-ms: " number"
+Longest time for one kernel, from 100 to 3600000, by default 10000.
+Then the context is ended, which can disturb others on the same GPU for a
+moment.
+Until then, a kernel that never ends can stop all of them.
+.TP
+.BI build-timeout-ms: " number"
+Longest time for one build, from 100 to 3600000, by default 60000.
+.SH OTHER LIMITS
+.TP
+.BI max-clients: " number"
+Most connections to one endpoint, by default 16.
+.TP
+.BI memory-mib: " number"
+Memory for messages of all clients, from 16 to 1048576 MiB, by default 512.
+.TP
+.BI reserve-mib: " number"
+Memory of the computer, or of the service, that has to stay free.
+By default a tenth, but from 128 to 2048 MiB.
+If there is less, new contexts are refused, and then clients are closed.
+.SH WORKERS
+.TP
+.BR worker-confinement: " yes" | no
+Whether the processes that run code of clients may only use what a driver needs,
+by default yes.
+With
+.BR no ,
+they can read all files that the daemon can, such as its private key.
+The daemon does not start if the kernel can not confine them, which needs
+Landlock, Linux 5.13.
+From Linux 6.7 on, they have no network, and from 6.12 on, they can not send
+signals to the daemon.
+.SH THREADS
+.TP
+.BI gpu-threads: " number"
+Threads that wait for workers, from 1 to 256, by default 16.
+As many transfers can go on at the same time.
+.TP
+.BI send-threads: " number"
+Threads that encrypt and send large answers, from 0 to 256, by default 2.
+.TP
+.BR tls-kernel: " yes" | no
+Whether the kernel may encrypt large answers, by default yes.
+It needs its module
+.BR tls .
+.SH LOG
+.TP
+.BR log-level: " error | warning | info | debug"
+Which lines to write to the standard error, by default
+.BR info .
+.SH EXAMPLE
+.EX
+listen: tls:[::]:5641
+share: gpu0 opencl:0
+auth: certificate
+tls-certificate: /etc/9p-gpu/server.crt
+tls-key: /etc/9p-gpu/server.key
+tls-pinned-keys: /etc/9p-gpu/clients
+vram-mib: 4096
+.EE
+.SH SEE ALSO
+.BR 9p-gpud (8),
+.BR 9p-gpu-keys (8)

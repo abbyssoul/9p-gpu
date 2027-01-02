@@ -1,0 +1,11 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = purge ]; then
+	# Whether it was enabled. The settings and private keys in /etc/9p-gpu stay: nobody else has them
+	rm -f /etc/systemd/system/multi-user.target.wants/9p-gpud.service
+	rmdir /etc/9p-gpu 2>/dev/null || true
+fi
+if [ -d /run/systemd/system ]; then
+	systemctl daemon-reload || true
+fi

@@ -1,0 +1,133 @@
+.TH 9P-GPUD 8 "2027-01-02" "9p-gpu 0.1.0" "System Administration"
+.SH NAME
+9p-gpud \- export GPUs over 9P, encrypted by TLS
+.SH SYNOPSIS
+.B 9p-gpud
+.RB [ \-\-config
+.IR file ]
+.RB [ \-\-check ]
+.br
+.B systemctl enable \-\-now 9p-gpud
+.SH DESCRIPTION
+.B 9p-gpud
+exports GPUs of this computer as files, in the style of Plan 9.
+Another computer mounts them with
+.BR mount.9ps (8),
+and compiles and runs OpenCL kernels by reading and writing files.
+It needs neither a GPU nor a driver.
+.PP
+Connections over the network are always encrypted with TLS 1.3, and clients are
+known by their keys, see
+.BR 9p-gpu-keys (8).
+On the same computer, a client can also use a Unix socket.
+.SS What clients can do
+Who is let in can run any code on the GPU.
+Drivers of GPUs were not made to resist attacks, so let in only whom you trust
+with this computer.
+.PP
+Each context of a client has a process of its own,
+.BR 9p-gpu-worker ,
+which is killed when the client goes away, or when a kernel takes too long.
+It can only use files of drivers, no network, and no other process.
+The daemon itself never loads a driver.
+.PP
+All clients are the same user.
+They can see the contexts of each other, and the quotas are for all of them
+together.
+.SS The service
+.B 9p-gpud.service
+runs as the account
+.BR gpu9p ,
+which is a member of the groups
+.BR render " and " video ,
+with the settings in
+.IR /etc/9p-gpu/9p-gpud.conf .
+The daemon refuses to run as root.
+.PP
+An OpenCL driver for the GPU has to be installed, and its library
+.IR libOpenCL.so.1 .
+For AMD, use that of ROCm: with Mesa's Rusticl, a kernel that hangs can spoil the
+results of others.
+.SH OPTIONS
+.TP
+.BR \-c ", " \-\-config " \fIfile"
+Read the settings from
+.IR file ,
+which
+.BR 9p-gpud.conf (5)
+describes.
+.TP
+.BR \-t ", " \-\-check
+Find mistakes, but do not serve anything.
+This reads the settings, loads the certificates, and asks the GPUs who they are.
+It can be used while the daemon runs.
+Run it as the same user as the daemon.
+.TP
+.BR \-h ", " \-\-help
+.TQ
+.BR \-v ", " \-\-version
+Print a summary, or the version.
+.SH SIGNALS
+.TP
+.B SIGHUP
+Read the certificates and the list of clients again.
+If anything is wrong with them, those in use stay, and the log says so.
+Otherwise, connections of clients who would not be accepted any more are ended.
+.TP
+.BR SIGTERM ", " SIGINT
+End all contexts and connections, and stop.
+.SH EXIT STATUS
+0 after a signal to stop, or if
+.B \-\-check
+finds no mistakes.
+78 if the file with the settings can not be read or has mistakes.
+1 after other errors.
+.SH FILES
+.TP
+.I /etc/9p-gpu/9p-gpud.conf
+Settings, unless
+.B \-\-config
+is given.
+.TP
+.I /etc/9p-gpu/clients
+Who is let in, see
+.BR 9p-gpu-keys (8).
+.TP
+.I /usr/share/9p-gpu/examples/9p-gpud.conf
+Settings to begin with.
+.SH EXAMPLES
+On the computer with the GPU:
+.PP
+.RS
+.EX
+sudo 9p-gpu-keys server gpuhost.example.org
+sudo 9p-gpu-keys client laptop
+sudo systemctl enable --now 9p-gpud
+.EE
+.RE
+.PP
+On the other one, in the directory that the second command has made:
+.PP
+.RS
+.EX
+sudo mount -t 9ps gpuhost.example.org:/gpu0 /mnt/gpu0 \e
+    -o port=5641,cert=$PWD/client.crt,key=$PWD/client.key,ca=$PWD/server-ca.crt,access=$(id -u)
+cat /mnt/gpu0/info
+/usr/share/9p-gpu-client/examples/vec_add.sh /mnt/gpu0
+.EE
+.RE
+.SH NOTES
+.SS Linux on the client
+The 9P client of Linux 6.8 reads nothing from these files.
+6.17 and 7.0 were tested.
+.SS Lost connections
+The mount does not come back when the connection or the daemon has ended, and nor
+do contexts.
+Unmount, and mount again.
+.SH SEE ALSO
+.BR 9p-gpud.conf (5),
+.BR 9p-gpu-keys (8),
+.BR mount.9ps (8)
+.PP
+The files are described in
+.IR https://github.com/abbyssoul/9p-gpu/blob/main/docs/filesystem-spec.md .

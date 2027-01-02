@@ -1,0 +1,4 @@
+# The account of 9p-gpud. Its groups may use GPUs. It begins with a letter, as names of accounts have to
+u gpu9p - "GPUs over 9P" /nonexistent
+m gpu9p render
+m gpu9p video

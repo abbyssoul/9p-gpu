@@ -1,0 +1,61 @@
+# GPUs over 9P, with the settings in /etc/9p-gpu/9p-gpud.conf
+[Unit]
+Description=GPUs over 9P
+Documentation=man:9p-gpud(8) man:9p-gpud.conf(5)
+Wants=network-online.target
+After=network-online.target
+# TLS in the kernel is quicker, but the daemon has no right to load the module. Without it, all still works
+Wants=modprobe@tls.service
+After=modprobe@tls.service
+
+[Service]
+Type=notify
+User=gpu9p
+ExecStart=@CMAKE_INSTALL_FULL_SBINDIR@/9p-gpud --config /etc/9p-gpu/9p-gpud.conf
+ExecReload=/bin/kill -HUP $MAINPID
+# Nobody without rights can make the devices of NVIDIA, and without a screen nobody has. Elsewhere there is no such program
+ExecStartPre=-+/usr/bin/nvidia-modprobe -c 0 -u
+Restart=on-failure
+RestartSec=5
+# Mistakes in the settings do not go away by themselves
+RestartPreventExitStatus=78
+# For sockets: unix:/run/9p-gpu/socket
+RuntimeDirectory=9p-gpu
+# Each context takes a few
+LimitNOFILE=65536
+# Workers have data of clients
+LimitCORE=0
+# They run code of clients, which can use all memory there is. Then the kernel ends one of them, and the daemon goes on
+MemoryMax=80%
+OOMPolicy=continue
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+# With this, nobody can connect to the services of users, either
+ProtectHome=yes
+InaccessiblePaths=-/run/dbus
+ProtectProc=invisible
+# Workers have a directory in it, for the caches of compilers
+PrivateTmp=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+# Workers confine themselves
+SystemCallFilter=landlock_create_ruleset landlock_add_rule landlock_restrict_self
+SystemCallErrorNumber=EPERM
+# These are not here on purpose. PrivateDevices and ProtectClock: both hide the GPU. MemoryDenyWriteExecute: drivers write
+# the code that they run
+
+[Install]
+WantedBy=multi-user.target

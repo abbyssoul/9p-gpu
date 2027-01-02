@@ -23,6 +23,8 @@ option(SANITIZE "Enable 'sanitize' compiler flag" OFF)
 option(GPUD_THREAD_SANITIZER "Look for races. Libraries that were built without it can cause false alarms" OFF)
 option(PROFILE "Enable profile information" OFF)
 option(GPUD_BUILD_TESTS "Build unit tests (requires GTest)" ON)
+option(GPUD_BUILD_CLIENT "Build mount.9ps (requires OpenSSL and 9p-serial)" OFF)
+set(GPUD_MOUNT_HELPER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/build/deps/9p-serial" CACHE PATH "Sources of 9p-serial")
 
 include(cmake/compile_flags.cmake)
 include(GNUInstallDirs)
@@ -45,11 +47,35 @@ include(CheckPIESupported)
 check_pie_supported()
 
 add_subdirectory(src)
+if(GPUD_BUILD_CLIENT)
+  add_subdirectory(client)
+endif()
 
 if(GPUD_BUILD_TESTS)
   enable_testing()
   add_subdirectory(test)
 endif()
+
+# ---------------------------------
+# Installation
+# ---------------------------------
+set(GPUD_UNIT_DIR "lib/systemd/system" CACHE STRING "Directory for the systemd unit. Empty: do not install it")
+set(GPUD_SYSUSERS_DIR "lib/sysusers.d" CACHE STRING "Directory for the account of the daemon. Empty: do not install it")
+
+configure_file(systemd/9p-gpud.service.in 9p-gpud.service @ONLY)
+install(PROGRAMS scripts/9p-gpu-keys DESTINATION ${CMAKE_INSTALL_SBINDIR} COMPONENT daemon)
+install(FILES man/9p-gpud.8 man/9p-gpu-keys.8 DESTINATION ${CMAKE_INSTALL_MANDIR}/man8 COMPONENT daemon)
+install(FILES man/9p-gpud.conf.5 DESTINATION ${CMAKE_INSTALL_MANDIR}/man5 COMPONENT daemon)
+# Not with the documents, which minimal systems leave out, such as Ubuntu's
+install(FILES docs/example.conf DESTINATION ${CMAKE_INSTALL_DATADIR}/9p-gpu/examples RENAME 9p-gpud.conf COMPONENT daemon)
+if(GPUD_UNIT_DIR)
+  install(FILES "${CMAKE_CURRENT_BINARY_DIR}/9p-gpud.service" DESTINATION ${GPUD_UNIT_DIR} COMPONENT daemon)
+endif()
+if(GPUD_SYSUSERS_DIR)
+  install(FILES systemd/9p-gpu.sysusers DESTINATION ${GPUD_SYSUSERS_DIR} RENAME 9p-gpu.conf COMPONENT daemon)
+endif()
+
+include(cmake/packages.cmake)
 
 message(STATUS "BUILD_TYPE: ${CMAKE_BUILD_TYPE}")
 message(STATUS "CXXFLAGS: ${CMAKE_CXX_FLAGS}")
