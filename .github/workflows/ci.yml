@@ -28,7 +28,7 @@ jobs:
         run: python3 ci/check-links.py
 
       - name: Scripts
-        run: shellcheck scripts/9p-gpu-keys examples/*.sh packaging/*.sh packaging/debian/daemon/p*
+        run: shellcheck scripts/9p-gpu-keys examples/*.sh test/bench/*.sh packaging/*.sh packaging/debian/daemon/p*
 
       # Only built: there is no GPU here
       - name: Build the spike

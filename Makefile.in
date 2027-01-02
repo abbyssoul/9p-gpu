@@ -76,6 +76,8 @@ bench: daemon
 	cmake --build $(BUILD_DIR) --target bench_transfers
 	$(BUILD_DIR)/bin/bench_transfers
 	NINEP_GPUD=$(BUILD_DIR)/bin/$(PROJECT) python3 test/bench/transfers.py
+	cmake --build $(BUILD_DIR) --target bench_client
+	NINEP_GPUD=$(BUILD_DIR)/bin/$(PROJECT) test/bench/client.sh
 
 install: daemon
 	cmake --install $(BUILD_DIR)

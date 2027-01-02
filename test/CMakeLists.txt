@@ -85,10 +85,13 @@ add_executable(bench_transfers EXCLUDE_FROM_ALL bench/transfers.cpp)
 target_link_libraries(bench_transfers ${PROJECT_NAME}_workers)
 add_dependencies(bench_transfers 9p-gpu-worker)
 
+add_executable(bench_client EXCLUDE_FROM_ALL bench/client.cpp)
+target_link_libraries(bench_client 9pgpu-client)
+
 # Without a server, it only tests the settings. test/integration/test_client.py starts one
 add_executable(test_client EXCLUDE_FROM_ALL main_gtest.cpp ci/teamcity_messages.cpp ci/teamcity_gtest.cpp test_client.cpp)
 target_link_libraries(test_client 9pgpu-client GTest::gtest)
 add_test(NAME test_client COMMAND test_client)
 
-add_dependencies(test_${PROJECT_NAME} test_client bench_transfers test_workers test_workersAllocation test_gpuFsAllocation
+add_dependencies(test_${PROJECT_NAME} test_client bench_client bench_transfers test_workers test_workersAllocation test_gpuFsAllocation
     test_workersStress)
