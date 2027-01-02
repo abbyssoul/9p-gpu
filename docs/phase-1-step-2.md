@@ -208,8 +208,8 @@ On one of the `gpu-threads`:
 3. `pidfd_open`. This is safe, as nobody else reaps the process. Note it, and look whether the context was ended meanwhile.
 4. Wait for the supervisor to say `Active`, or why not.
 
-**When the daemon stops,** `Supervisor::stopStarting` refuses new starts and ends those under way. The control thread calls it before
-`Server::stop`.
+**When the daemon stops,** `Supervisor::stop` refuses new contexts and ends all, as [step
+3](phase-1-step-3.md#what-step-2-needs) changed it. The control thread calls it before `Server::stop`.
 
 **When the supervisor is destroyed,** it ends all contexts, waits for at most 5 s, and logs the processes that are still there.
 

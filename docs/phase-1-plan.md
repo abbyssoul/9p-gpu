@@ -30,9 +30,9 @@ By the maintainer, January 2027. The other documents say the same.
 
 These follow from the code. They are in [architecture.md](architecture.md) now, and each needs a test.
 
-- **`SIGTERM` while a worker starts.** `Server::run` returns only when no thread works for it, and a start can take 10 s. Until
-  it is done, no context exists that could be closed. So the control thread first has the supervisor kill the workers that
-  are starting, and refuse new ones. Only then does it stop the server. The supervisor goes on to reap the others.
+- **`SIGTERM` while threads wait for a worker.** `Server::run` returns only when no thread works for it, and an
+  allocation behind a kernel that hangs can take 20 s. So the control thread first has the supervisor kill all workers,
+  and refuse new ones. Only then does it stop the server. The supervisor goes on to reap them.
 - **Blocked signals are inherited.** The daemon blocks `SIGTERM` and others for its control thread. `posix_spawn` has to clear
   the mask for the worker.
 - **No `PR_SET_PDEATHSIG`.** It is sent when the *thread* ends that started the worker, and not the process. The closed socket
@@ -100,9 +100,11 @@ Order of work: start and "ready", then kill and reap, then allocation and transf
 ### 3. `GpuFS` with contexts
 
 **Result:** `version`, `info`, `clone`, `ctx/<cid>/ctl` with `alloc`, `free` and `destroy`, and `status`.
+Its details are in [a document of their own](phase-1-step-3.md), which was checked with a mount of Linux.
 
 - `src/gpuFs.{hpp,cpp}` is a `TreeFilesystem`. `prepare` returns a task for `clone` only. Everything else is a table in memory.
 - `src/nodeId.hpp` has the [`fileId`](architecture.md#41-inodefileid), and `src/command.{hpp,cpp}` the parser for `ctl`.
+- `open` of `clone` does not wait for the worker: its first read does.
 - New settings: `vram-mib`, `max-contexts`, `max-buffers-per-context`, and `staging-mib`.
 
 **Tests:**
@@ -114,9 +116,8 @@ Order of work: start and "ready", then kill and reap, then allocation and transf
 - All `fileId`s differ and none is 0. What is gone answers `ENOENT`, also by a fid from before
 - `SIGTERM` during each of these
 
-**Look at Linux now, not at the end:** mount it in the virtual machine, as libapsio's `test/vm` does. Does one `open` of `clone`
-make exactly one context? Does `>` on `ctl` work, and `exec 4<>` with `read`? If Linux does something unexpected, the specification
-changes here, while little depends on it.
+**Linux was looked at first,** with a throwaway server: see [what it does](phase-1-step-3.md#what-linux-does). That
+changed the specification while little depended on it. The mount becomes a test.
 
 ### 4. `mem/<bid>`
 

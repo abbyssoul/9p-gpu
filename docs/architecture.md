@@ -82,14 +82,16 @@ driver takes, and one more copy of bulk data. Phase 0 of the [roadmap](roadmap.m
 
 `open(clone)` is a `TreeTask` on `Workers::files`:
 
-1. `prepare`, on the server's thread, reserves a place under `max-contexts`.
+1. `prepare`, on the server's thread, reserves a place under `max-contexts`, and a number.
 2. `run` starts `9p-gpu-worker <backend> <selector>` with `posix_spawn`. The daemon has threads, so it never runs code of
    its own between `fork` and `exec`. The daemon blocks signals for its control thread, and a worker would inherit that, so its
    signal mask is cleared. The worker inherits one end of a `SOCK_SEQPACKET` socket pair and a `memfd`, and
    nothing else. Its environment has only what the driver needs.
 3. The worker creates the backend's context and default queue, and reports that it is ready. This takes at most 10 s.
-4. `take` adds the context to `GpuFS`. If the session has ended, the task is destroyed instead, which ends the context as
-   in [3.4](#34-end).
+   **Nobody waits for that in `open`**, as the session does nothing else meanwhile, and a mount is one session. The
+   first read of `clone` waits, [without a thread](#44-waiting-for-the-gpu).
+4. `take` adds the context to `GpuFS`, before the worker is ready. If the session has ended, the task is destroyed
+   instead, which ends the context as in [3.4](#34-end).
 
 At start-up, and for `--check`, the daemon starts a worker once per share to read the device's properties for `info`.
 
@@ -130,13 +132,15 @@ resources of a process that has ended. So the path that matters after a crash is
 3. A process can be stuck in the kernel driver and survive for a while. Its quota **stays charged** until it is gone. After
    5 s, this is logged and `stats` counts it in `workers-stuck`.
 
-**Who frees a context:** its last reference unmaps the shared memory and closes descriptors, which must not happen on the server's
-thread. So the supervisor keeps a reference until the process was reaped. After that, the last one is its own, or that of a
-thread that still worked for the context.
+**Who frees a context:** its last reference unmaps the shared memory and closes descriptors, which must not happen on
+the server's thread. So the supervisor keeps a reference until the process was reaped. If the context was lost, `GpuFS`
+can have one for longer, and hands it over to the supervisor, which drops it on its own thread. So the last one is that
+of the supervisor, or of a thread that still worked for the context.
 
-**`SIGTERM` while a worker starts:** `Server::run` returns only when no thread works for it, and there is no context yet that could
-be closed. So the control thread first has the supervisor kill the workers that are starting, and refuse new ones. Only then does
-it stop the server. The supervisor goes on to kill and reap the others until the daemon [ends it](#lifetime).
+**`SIGTERM`:** `Server::run` returns only when no thread works for it, and an allocation or transfer can wait for long
+if a kernel hangs. So the control thread first has the supervisor kill all workers, and refuse new ones. Those who wait
+get `ECANCELED`. Only then does it stop the server. The supervisor goes on to reap until the daemon [ends
+it](#lifetime).
 
 ### 3.5 Time limits
 
@@ -212,7 +216,8 @@ different values, and none to 0.
 | --- | --- | --- | --- |
 | `lookup`, `describe`, `stat`, `readDirectory` | `TreeFilesystem` | Server | **No**: tables in memory |
 | `setAttributes`, `truncate` | `TreeFilesystem` | Server | **No**: see the [truncation rules](filesystem-spec.md#truncation) |
-| `open(clone)` | `prepare(Open)` → `TreeTask` | `Workers::files` | Yes |
+| `open(clone)` | `prepare(Open)` → `TreeTask` | `Workers::files` | No: it only starts the process, which takes some 2 ms |
+| `read(clone)` | Parked, see [4.4](#44-waiting-for-the-gpu) | None | It waits without a thread |
 | `open` of all others | `TreeFilesystem::open` | Server | **No**: `prepare` returns no task |
 | Reads of text, `fence`, and replies of `ctl` | `readAtOnce` | Server | **No** |
 | `write(ctl)`, `write(build)` | `SharedContent::write` | `Workers::files` | Yes |

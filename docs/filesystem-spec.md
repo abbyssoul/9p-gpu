@@ -119,9 +119,9 @@ cl-device-version: OpenCL 3.0
 cl-device-max-clock-frequency: 2500
 ```
 
-Lines that begin with `cl-` are there if the backend is `opencl`. Each is a property of `clGetDeviceInfo` under its own name,
-in lower case and with `-`, so that the OpenCL ICD can answer programs such as `clinfo`. `buffer-offset-alignment` is in
-bytes.
+Lines whose values are not known are missing. Lines that begin with `cl-` are there if the backend is `opencl`. Each is
+a property of `clGetDeviceInfo` under its own name, in lower case and with `-`, so that the OpenCL ICD can answer
+programs such as `clinfo`. `buffer-offset-alignment` is in bytes.
 
 ### 3.3 `stats` (0444)
 Snapshot-on-open key-value telemetry for the GPU share:
@@ -146,16 +146,20 @@ Follows the Plan 9 `/net/tcp/clone` pattern:
 
 1. **`Tlopen` on `clone`** (mode `O_RDONLY` or `O_RDWR`):
    - Checks the quota `max-contexts` (`ENOSPC` if it is reached).
-   - Starts a [worker process](architecture.md#3-the-worker-process) with a new GPU context `<cid>` and its queue `0`, on
-     another thread. `EIO` if it does not start within 10 s.
+   - Starts a [worker process](architecture.md#3-the-worker-process) for a new GPU context `<cid>` and its queue `0`,
+     but does not wait until that is ready.
    - Binds `<cid>` to this open file, which is the first lease of the context.
-2. **`Tread`** returns `"<cid>\n"` at offset 0, and 0 bytes past its end.
+2. **`Tread`** returns `"<cid>\n"` at offset 0, and 0 bytes past its end. **It waits until the worker is ready.** If
+   that fails, or takes more than 10 s, each read gives `EIO`.
 3. **`Tclunk`**, or the end of the connection, gives the lease back. Without any open `clone` or `ctx/<cid>/ctl`:
    - Waiting requests end with `ECANCELED`.
    - The worker process is killed, and with it all work, buffers, programs and queues.
    - `ctx/<cid>/` disappears at once. The quota is given back when the process has ended.
 
-Every open of `clone` makes a context, also one by `cat` or `grep -r`.
+Every open of `clone` makes a context, also one by `cat` or `grep -r`. Writing to it fails with `EOPNOTSUPP`.
+
+**Why `open` does not wait:** libapsio does nothing else for a session while it opens a file, and a mount is one
+session. So all its programs would stand still while a worker starts.
 
 #### When a client is gone
 
@@ -175,11 +179,16 @@ the GPU.
 Opening `ctx/<cid>/ctl` also increments the context lease count (decremented on clunk), so a client may either hold
 `clone` open or hand off the lease to `ctx/<cid>/ctl`.
 
-Each open `ctl` has **its own reply** of up to 4 KiB. Every reply is a single `\n`-terminated line. A `Twrite` is one
-command, whatever its offset; its reply replaces the one before and resets the reply read position to 0. `Tread` returns
-the part of the reply that was not read yet, **whatever its offset**, and then 0 bytes. So a shell can write and read
-through one descriptor, whose position both move. Others who open `ctl` have replies of their own. A client must not
-send a `Tread` before it has the answer to the `Twrite`.
+Each open `ctl` has **its own reply** of up to 256 bytes. Every reply is a single `\n`-terminated line, as is every
+command. A command has at most 256 bytes too, and its `\n` can be missing. A `Twrite` is one command, whatever its
+offset; its reply replaces the one before and resets the reply read position to 0. `Tread` returns the part of the reply
+that was not read yet, **whatever its offset**, and then 0 bytes. So a shell can write and read through one descriptor,
+whose position both move. Others who open `ctl` have replies of their own. A client must not send a `Tread` before it
+has the answer to the `Twrite`.
+
+**In one mount, only one program at a time should use the `ctl` of a context.** If another has it open and wrote more
+bytes, Linux believes that the file is that long, and a `read` can fail with `ENODATA`. The reply is lost then. To call
+`fstat` before each `read` avoids it. Other contexts, and clients with a connection of their own, are not affected.
 
 #### Supported `ctl` commands (newline-terminated UTF-8)
 
@@ -193,8 +202,12 @@ send a `Tread` before it has the answer to the `Twrite`.
 | `free-queue <qid>` | Destroys queue `<qid>` (`0` cannot be freed directly) | `ok\n` | `ENOENT`, `EBUSY` |
 | `destroy` | Ends context `<cid>` at once, whatever leases it has | `ok\n` | — |
 
-On command failure, `Twrite` returns the mapped POSIX `errno` **and** records a human-readable diagnostic in
-`ctx/<cid>/status` (`last-error: ...`).
+**If a command fails, the `Twrite` succeeds, and the reply is `error <name> <text>\n`**, such as `error ENOMEM
+vram-mib`. `<name>` is that of an `errno`, for programs. The text is for people, and can change. Only if the file was
+opened for writing alone, as with `>` in a shell, the `Twrite` fails with that `errno`, as nobody could read the reply.
+In both cases, `ctx/<cid>/status` has it as `last-error`.
+
+The reason is Linux, see [errors through a mount](#errors-through-a-mount).
 
 #### `ctx/<cid>/status` (0444)
 Snapshot-on-open key-value text:
@@ -208,7 +221,7 @@ programs: 1
 queues: 1
 last-error: none
 ```
-`state` is `active` or `lost`. `lost-reason` is `none`, `kernel-timeout`, `build-timeout`, `worker-timeout`,
+`state` is `starting`, `active` or `lost`. `lost-reason` is `none`, `kernel-timeout`, `build-timeout`, `worker-timeout`,
 `worker-exit` or `protocol`.
 
 ### 3.6 `ctx/<cid>/mem/<bid>` (0660) — Seekable VRAM Buffer
@@ -458,18 +471,21 @@ exec 3< /mnt/gpu0/clone
 read -r cid <&3
 ctx="/mnt/gpu0/ctx/$cid"
 
-# Allocate three 4 MiB VRAM buffers (A, B, C). Replies are read through the same descriptor
+# Replies are read through the same descriptor, and begin with "ok" or "error"
 exec 4<> "$ctx/ctl"
-printf 'alloc 4194304\n' >&4; read -r _ buf_a <&4
-printf 'alloc 4194304\n' >&4; read -r _ buf_b <&4
-printf 'alloc 4194304\n' >&4; read -r _ buf_c <&4
+ask() { printf '%s\n' "$1" >&4; read -r is value <&4; [ "$is" = ok ] || { echo "$1: $value" >&2; exit 1; }; }
+
+# Allocate three 4 MiB VRAM buffers (A, B, C)
+ask 'alloc 4194304'; buf_a=$value
+ask 'alloc 4194304'; buf_b=$value
+ask 'alloc 4194304'; buf_c=$value
 
 # Upload input vectors directly into VRAM. Buffers can not be truncated, hence conv=notrunc
 dd if=a.bin of="$ctx/mem/$buf_a" bs=1M conv=notrunc status=none
 dd if=b.bin of="$ctx/mem/$buf_b" bs=1M conv=notrunc status=none
 
 # Create and compile an OpenCL C kernel
-printf 'prog\n' >&4; read -r _ pid <&4
+ask 'prog'; pid=$value
 cat vec_add.cl > "$ctx/prog/$pid/source"
 printf 'format=opencl-c\n' > "$ctx/prog/$pid/build" || cat "$ctx/prog/$pid/log"
 
@@ -504,3 +520,16 @@ exec 3<&-
 | Too many requests wait for the GPU | `EBUSY` | More than 64 of a session |
 | Too many commands are not done yet | `EBUSY` | More than 64 of a context |
 | The client has given up a parked request with `Tflush` | `EINTR` | — |
+
+### Errors through a mount
+
+Measured with Linux 6.17 and `cache=none`. Errors of `open` and `read` arrive as they are. **Those of `write` do not:**
+it returns 0, and the next `write` to that file fails with `EIO` and **is never sent**, also if it is from another
+program. So:
+
+- Replies of `ctl` tell errors, see [3.5](#35-ctxcidctl-0660--ctxcidstatus-0444).
+- Shells notice a failed `>`, as they try again after 0. They always say "Input/output error".
+- For other files, such as `mem/<bid>`: a program has to take 0 for an error. `fsync` then gives the real one, and the
+  next `write` works again.
+
+Clients with a connection of their own get every error at once.
