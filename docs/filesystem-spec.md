@@ -20,7 +20,8 @@ exposed by `9p-gpud` via `libapsio` and `libkasofs`.
   - Attaching with `aname = ""` (root) exposes a read-only directory listing all configured GPU shares (`gpu0/`,
     `gpu1/`, ...).
 - **Recommended `msize`:** 1 MiB to 16 MiB (`apsio::Server::BaseConfig::MaxMessageSize`). Larger `msize` directly
-  reduces per-message overhead during bulk VRAM transfers. The Linux kernel's client uses at most 1 MiB over a socket.
+  reduces per-message overhead during bulk VRAM transfers. The Linux kernel's client uses at most 1 MiB over a socket, and only 128 KiB without
+  `msize=1048576` in the options of the mount.
 - **Byte order:** All binary structures are **little-endian**, matching 9P2000.L.
 
 ---
@@ -37,14 +38,14 @@ exposed by `9p-gpud` via `libapsio` and `libkasofs`.
     └── <cid>/                      (0550 dir)  Context directory (decimal id, never reused)
         ├── ctl                     (0660 file) Line-oriented context control & per-open reply channel
         ├── status                  (0444 file) Current context state, VRAM usage, and last error detail
-        ├── mem/                    (0770 dir)  VRAM buffer objects
+        ├── mem/                    (0550 dir)  VRAM buffer objects
         │   └── <bid>               (0660 file) Fixed-size seekable VRAM buffer (st_size = allocated bytes)
-        ├── prog/                   (0770 dir)  Compute programs / kernels
+        ├── prog/                   (0550 dir)  Compute programs / kernels
         │   └── <pid>/              (0550 dir)  Program directory
         │       ├── source          (0660 file) Program bytes (OpenCL C text or SPIR-V binary)
         │       ├── build           (0660 file) Write build spec to compile; read build status
         │       └── log             (0444 file) Compiler diagnostics and kernel/argument reflection
-        └── queue/                  (0770 dir)  Execution command queues (queue `0` created with context)
+        └── queue/                  (0550 dir)  Execution command queues (queue `0` created with context)
             └── <qid>/              (0550 dir)  Queue directory
                 ├── ctl             (0660 file) Text queue control & simple debug dispatch
                 ├── submit          (0220 file) Binary command-buffer submission; Tfsync waits for completion
@@ -60,10 +61,8 @@ exposed by `9p-gpud` via `libapsio` and `libkasofs`.
 - Every synthetic node has a stable, unique `INode::fileId` that is never 0
   ([encoded](architecture.md#41-inodefileid) from kind and ids), so `libkasofs` `TreeNodes` and 9P Qids never collide.
 - Symbolic links and hard links are unsupported (`EOPNOTSUPP`). Renames are unsupported (`EOPNOTSUPP`).
-- `Tunlinkat` / `Tremove` is supported on:
-  - `ctx/<cid>/mem/<bid>` — frees VRAM buffer `<bid>` (if no open fid pins it, or immediately upon last clunk).
-  - `ctx/<cid>/prog/<pid>` — destroys program `<pid>`.
-  - `ctx/<cid>/queue/<qid>` — destroys queue `<qid>` (except default queue `0` while context lives).
+- `Tunlinkat` / `Tremove` is unsupported too. Buffers, programs, and queues are destroyed by [commands of `ctl`](#35-ctxcidctl-0660--ctxcidstatus-0444).
+  A session stands still while a name is removed, so behind a GPU that hangs, an `rm` would stop the whole mount.
 
 ### Truncation
 
@@ -73,7 +72,7 @@ Shells open files with `O_TRUNC` for `>`, so that has to work where it makes sen
 | --- | --- | --- |
 | `ctl`, `build`, `queue/<qid>/ctl`, `submit` | Succeeds, and does nothing | `EOPNOTSUPP` |
 | `source` | Removes the source, and the program is `unbuilt` | `EOPNOTSUPP` |
-| `mem/<bid>` | `EOPNOTSUPP`: use `conv=notrunc` with `dd` | Succeeds only for the size that it has |
+| `mem/<bid>` | Succeeds, and does nothing, as with a disk: what is not written stays as it was | Succeeds only for the size that it has |
 
 This only changes memory of the daemon, so it may run on the server's thread.
 
@@ -200,7 +199,7 @@ ignored.
 | Command | Effect | Reply | Error cases |
 | --- | --- | --- | --- |
 | `alloc <bytes> [flags]` | Allocates VRAM buffer `<bid>` of `<bytes>`, **filled with zeros** (optional flags: `rw` default, `ro`, `wo`) | `ok <bid>\n` | `EINVAL`, `ENOMEM`, `ENOSPC` |
-| `free <bid>` | Destroys VRAM buffer `<bid>` (or marks for destruction on last close) | `ok\n` | `ENOENT` |
+| `free <bid>` | Destroys VRAM buffer `<bid>` at once, also if somebody has it open. Commands that were accepted before still use it, and it is charged until they are done | `ok\n` | `ENOENT` |
 | `prog` | Creates a new empty program directory `prog/<pid>/` | `ok <pid>\n` | `ENOSPC` |
 | `free-prog <pid>` | Destroys program `<pid>` | `ok\n` | `ENOENT` |
 | `queue [in-order\|out-of-order]` | Creates a new command queue `queue/<qid>/` (default: `in-order`) | `ok <qid>\n` | `ENOSPC`, `EINVAL` |
@@ -241,7 +240,7 @@ last-error: none
   for it.
 - **`Twrite(offset, data)`:** Copies `data` into VRAM `[offset, offset + len)` on `Workers::files` via
   `SharedContent::write`.
-  - Writing past `st_size` returns `EFBIG` (or `EINVAL` if `offset >= st_size`).
+  - Writing past `st_size` returns `EFBIG`, and writes nothing (or `EINVAL` if `offset >= st_size`).
   - Multiple concurrent `Twrite` requests at **disjoint offsets** are permitted and execute in parallel across
     `Workers::files` (enabling full-rate pipelined uploads).
   - Overlapping concurrent `Twrite`s to the same byte range have undefined ordering (caller must serialize).
@@ -252,8 +251,11 @@ last-error: none
 - An `Rwrite` means that the data is in the buffer: batches submitted after the client has received it see the data.
 - **`Tfsync`** has nothing left to do and succeeds. Under `+ordered` it comes after all earlier `Twrite`s of the session, so
   one answer tells that they are done, but not that they succeeded.
-- **Unlink:** `Tunlinkat` on `mem/<bid>` unlinks the name and frees VRAM as soon as all open fids and in-flight queue
-  references to `<bid>` finish.
+- **After `free`,** files that are still open give `ENOENT`, and have 0 links. To have a buffer open is no lease of its context.
+  After `destroy` they give `ECANCELED`, and in a [lost context](#lost-contexts) `EIO`.
+- **`mmap`** works on Linux only if it is private.
+- **If the GPU hangs,** a program that waits for a transfer can not be killed before the [time limit](architecture.md#35-time-limits). Eight such requests stop
+  a whole session, and so all programs of a mount. A program that must not wait for others needs a connection of its own.
 
 ### 3.7 `ctx/<cid>/prog/<pid>/` — Compute Kernels
 
@@ -469,7 +471,7 @@ while the GPU works on the first.
 ```bash
 # Mount exported GPU over TLS 1.3 (cache=none is mandatory for synthetic files)
 sudo mount -t 9ps gpuhost.lan:/gpu0 /mnt/gpu0 \
-    -o port=5641,cert=$HOME/.certs/me.crt,key=$HOME/.certs/me.key,ca=$HOME/.certs/ca.crt,cache=none
+    -o port=5641,cert=$HOME/.certs/me.crt,key=$HOME/.certs/me.key,ca=$HOME/.certs/ca.crt,cache=none,msize=1048576
 
 # Inspect device capabilities
 cat /mnt/gpu0/info
@@ -488,9 +490,9 @@ ask 'alloc 4194304'; buf_a=$value
 ask 'alloc 4194304'; buf_b=$value
 ask 'alloc 4194304'; buf_c=$value
 
-# Upload input vectors directly into VRAM. Buffers can not be truncated, hence conv=notrunc
-dd if=a.bin of="$ctx/mem/$buf_a" bs=1M conv=notrunc status=none
-dd if=b.bin of="$ctx/mem/$buf_b" bs=1M conv=notrunc status=none
+# Upload input vectors directly into VRAM
+cp a.bin "$ctx/mem/$buf_a"
+cp b.bin "$ctx/mem/$buf_b"
 
 # Create and compile an OpenCL C kernel
 ask 'prog'; pid=$value
@@ -503,7 +505,7 @@ printf 'dispatch %s vec_add 1048576 --args buf:%s buf:%s buf:%s\n' \
 sync "$ctx/queue/0/submit" || cat "$ctx/status"
 
 # Read results back from VRAM
-dd if="$ctx/mem/$buf_c" of=c.bin bs=1M status=none
+cp "$ctx/mem/$buf_c" c.bin
 
 # Close both leases: the context ends, and all of its VRAM is freed
 exec 4>&-
@@ -538,6 +540,6 @@ program. So:
 - Replies of `ctl` tell errors, see [3.5](#35-ctxcidctl-0660--ctxcidstatus-0444).
 - Shells notice a failed `>`, as they try again after 0. They always say "Input/output error".
 - For other files, such as `mem/<bid>`: a program has to take 0 for an error. `fsync` then gives the real one, and the
-  next `write` works again.
+  next `write` works again. Without it, the next call for that file fails with `EIO`, also if it is a `read`.
 
 Clients with a connection of their own get every error at once.

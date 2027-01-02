@@ -224,7 +224,7 @@ different values, and none to 0.
 | `read`/`write(mem/<bid>)` | `SharedContent` | `Workers::files` | Yes |
 | `write(submit)` | `SharedContent::write` | `Workers::files` | To pass the batch on, never for the GPU |
 | `sync(submit)`, `read(events)` | Parked, see [4.4](#44-waiting-for-the-gpu) | None | It waits without a thread |
-| `remove(...)` | `prepare(Remove)` → `TreeTask` | `Workers::files` | Yes |
+| `remove(...)` | None: `EOPNOTSUPP` | Server | **No**: `ctl` destroys objects, as libapsio does nothing else for a session meanwhile |
 | `close` of the last lease | `TreeFilesystem::close` | Server | **No**: see [3.4](#34-end) |
 
 `readAtOnce` must return `none` for `mem/<bid>` and for `events` without a record: libapsio calls it on the server's thread,
@@ -241,7 +241,8 @@ before it uses another one.
 - An operation that is under way when its context ends gets `ECANCELED`, or `EIO` if the context was lost. It does not wait
   for the process to end.
 - **A stuck worker holds the threads that wait for it,** until the time limit. A session has at most 8 requests at work, so there are 16
-  `gpu-threads` by default: one client alone can not hold them all. Two sessions can, but all belong to one user.
+  `gpu-threads` by default: one client alone can not hold them all. Two sessions can, but all belong to one user. In a session with 8 such requests, everything else
+  waits too, and nobody who waits can be killed. This is [accepted](phase-1-step-4.md#decisions) until Phase 3 shows how often drivers hang.
 
 ### 4.4 Waiting for the GPU
 

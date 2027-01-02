@@ -121,7 +121,9 @@ changed the specification while little depended on it. The mount becomes a test.
 
 ### 4. `mem/<bid>`
 
-Reads and writes through the slots of the shared memory, on `gpu-threads`. Tests for ends and sizes, parallel writes, removal while
+Its details are in [a document of their own](phase-1-step-4.md).
+
+Reads and writes through the slots of the shared memory, on `gpu-threads`. Tests for ends and sizes, parallel writes, `free` while
 open, a full `staging-mib`, and transfers of others while one context hangs. Measure: bandwidth and time of a small request, beside
 the plain copy of the spike.
 
