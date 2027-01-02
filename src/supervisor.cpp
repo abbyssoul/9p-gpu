@@ -115,7 +115,7 @@ Supervisor::~Supervisor() {
 	}
 	{
 		auto const lock = std::lock_guard{_mutex};
-		_refusesStarts	= true;
+		_isStopped		= true;
 		_isEnding		= true;
 	}
 	wake();
@@ -144,7 +144,7 @@ Supervisor::makeContext(GpuContext::Settings const& settings, ShareQuota::Charge
 													mv(others), memory.moveResult());
 		{
 			auto const lock = std::lock_guard{_mutex};
-			if (_refusesStarts) {
+			if (_isStopped) {
 				return errorFor(EndReason::Closed);
 			}
 			_contexts.push_back(context);
@@ -158,7 +158,7 @@ Supervisor::makeContext(GpuContext::Settings const& settings, ShareQuota::Charge
 
 
 gpud::Result<void>
-Supervisor::start(GpuContext& context) {
+Supervisor::begin(GpuContext& context) {
 	{
 		auto const lock = std::lock_guard{context._mutex};
 		if (context._reason != EndReason::None) {
@@ -180,26 +180,40 @@ Supervisor::start(GpuContext& context) {
 	context._workerSocket = {};  // So that the socket closes when the worker ends
 
 	auto const hasStarted = started.isOk();
-	auto	   wasEnded	  = false;
+	auto	   reason	  = EndReason::None;
 	{
 		auto const lock = std::lock_guard{context._mutex};
 		if (hasStarted) {
 			context._process = started.moveResult();
 		}
 		context._processState = hasStarted ? GpuContext::Process::Exists : GpuContext::Process::None;
-		wasEnded			  = context._reason != EndReason::None;
+		reason				  = context._reason;
 	}
 	if (!hasStarted) {
 		context.end(EndReason::WorkerExit);
-	} else if (wasEnded) {  // Who did it saw no process to kill
+	} else if (reason != EndReason::None) {  // Who did it saw no process to kill
 		_processes.kill(context._process);
 	}
 	lookAt(context);
 
-	context._isStarted.acquire();
 	if (!hasStarted) {
 		return started.moveError();
 	}
+	if (reason != EndReason::None) {
+		return errorFor(reason);
+	}
+
+	return Ok();
+}
+
+
+gpud::Result<void>
+Supervisor::start(GpuContext& context) {
+	if (auto begun = begin(context); !begun) {
+		return begun;
+	}
+
+	context._isStarted.acquire();
 	if (auto const reason = context.reason(); reason != EndReason::None) {
 		return errorFor(reason);
 	}
@@ -209,10 +223,30 @@ Supervisor::start(GpuContext& context) {
 
 
 void
-Supervisor::stopStarting() noexcept {
+Supervisor::drop(std::shared_ptr<GpuContext>&& context) noexcept {
+	if (!context) {
+		return;
+	}
 	{
 		auto const lock = std::lock_guard{_mutex};
-		_refusesStarts	= true;
+		if (context->_dropped) {  // Another reference waits for that already, so this is not the last one
+			context.reset();
+			return;
+		}
+		auto& dropped		 = *context;
+		dropped._nextDropped = _firstDropped;
+		_firstDropped		 = &dropped;
+		dropped._dropped	 = mv(context);
+	}
+	wake();
+}
+
+
+void
+Supervisor::stop() noexcept {
+	{
+		auto const lock = std::lock_guard{_mutex};
+		_isStopped		= true;
 	}
 	wake();
 }
@@ -296,18 +330,16 @@ Supervisor::run() noexcept {
 			service(*context, now);
 		}
 
-		auto refusesStarts = false;
-		auto isEnding	   = false;
+		auto isStopped = false;
+		auto isEnding  = false;
 		{
 			auto const lock = std::lock_guard{_mutex};
-			refusesStarts	= _refusesStarts;
+			isStopped		= _isStopped;
 			isEnding		= _isEnding;
 		}
-		if (refusesStarts) {
+		if (isStopped) {
 			for (size_t i = 0; auto* const context = contextAt(i); ++i) {
-				if (isEnding || context->state() == ContextState::Starting) {
-					context->end(EndReason::Closed);
-				}
+				context->end(EndReason::Closed);
 			}
 		}
 
@@ -316,6 +348,7 @@ Supervisor::run() noexcept {
 			nextLook = now + LimitsPace;
 		}
 		removeGone();  // Only now, as another event of this round could have been for the same one
+		removeDropped();
 
 		if (isEnding) {
 			if (!endsUntil) {
@@ -474,9 +507,13 @@ Supervisor::accept(GpuContext& context, worker::Message const& message) noexcept
 
 void
 Supervisor::answerStart(GpuContext& context) noexcept {
-	if (!std::exchange(context._supervised.isStartAnswered, true)) {
-		context._isStarted.release();
+	if (std::exchange(context._supervised.isStartAnswered, true)) {
+		return;
 	}
+	if (context._settings.observer) {
+		context._settings.observer->onStarted(context);
+	}
+	context._isStarted.release();
 }
 
 
@@ -559,6 +596,23 @@ Supervisor::lookAtAll(Clock::time_point now) noexcept {
 			}
 		}
 		service(*context, now);
+	}
+}
+
+
+/// Each is destroyed here if nobody else has it, without the mutex.
+void
+Supervisor::removeDropped() noexcept {
+	while (true) {
+		auto last = std::shared_ptr<GpuContext>{};
+		{
+			auto const lock = std::lock_guard{_mutex};
+			if (!_firstDropped) {
+				return;
+			}
+			last		  = mv(_firstDropped->_dropped);
+			_firstDropped = std::exchange(last->_nextDropped, nullptr);
+		}
 	}
 }
 

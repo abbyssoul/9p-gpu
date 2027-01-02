@@ -233,6 +233,13 @@ GpuContext::processId() const noexcept {
 }
 
 
+uint32
+GpuContext::bufferCount() const noexcept {
+	auto const lock = std::lock_guard{_mutex};
+	return _bufferCount;
+}
+
+
 uint64
 GpuContext::chargedBytes() const noexcept {
 	auto const lock = std::lock_guard{_mutex};
@@ -321,6 +328,9 @@ GpuContext::allocate(uint64 bytes, BufferAccess access) {
 		}
 		if (_bufferCount >= _settings.maxBuffers) {
 			return makeError(GenericError::NOSPC, "allocate:count");
+		}
+		if (_lastBuffer >= _settings.lastBuffer) {
+			return makeError(GenericError::NOSPC, "allocate:number");
 		}
 		if (!_charge.takeBytes(bytes)) {
 			return makeError(GenericError::NOMEM, "allocate:quota");

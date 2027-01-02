@@ -28,7 +28,8 @@ using namespace std::chrono_literals;
 
 namespace {
 
-struct Counter final : public CommandObserver {
+struct Counter final : public ContextObserver {
+	void onStarted(GpuContext&) noexcept override {}
 	void onFinished(GpuContext&, CommandResult const& result) noexcept override { finished += result.status == 0; }
 
 	std::atomic<uint64> finished{0};
@@ -44,8 +45,9 @@ using TestWorkerIsolation = TestWorkers;
 TEST_F(TestWorkerIsolation, harmsNobodyElse) {
 	constexpr auto Size = uint64{10'000};
 	begin(LYING_WORKER, {.start = 2s, .request = 2s, .command = 2s});
-	auto	   results	 = Counter{};
-	auto const neighbour = start("mock", {.observer = &results});
+	auto const observer	 = std::make_shared<Counter>();
+	auto&	   results	 = *observer;
+	auto const neighbour = start("mock", {.observer = observer});
 	ASSERT_TRUE(neighbour) << log.lines;
 	auto const from = neighbour->allocate(Size);
 	auto const to	= neighbour->allocate(Size);

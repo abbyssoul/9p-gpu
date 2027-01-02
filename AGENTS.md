@@ -22,6 +22,8 @@ and the decisions. Do not open those again without a new reason.
   Rusticl, only that showed that one client's hang spoiled the results of another. Repeat such tests: it was 3 of 5 runs.
 - **Faults on purpose need a control run** without any, under the same load. One test failed in it too, as its time limits were too short,
   and so had "noticed" every fault.
+- **Before you blame a change for a failure under load, run the old code under the same load.** The stress run failed once beside five builds, and
+  the old code did as often. Give tests of time limits seconds.
 - **Linux does not pass on errors of `write`:** it returns 0, and loses the next one. See [errors through a
   mount](docs/filesystem-spec.md#errors-through-a-mount) before you design a file that programs write to.
 - **Build with Clang before you push,** see [CONTRIBUTING.md](CONTRIBUTING.md): `CXX=clang++ ./configure` still uses GCC. CI failed for that, and
@@ -77,7 +79,8 @@ test code. Require C++23 or newer.
   memory can take 17 ms. Hand yours over with `Supervisor::drop`. On `SIGTERM`, it first kills all workers, or threads
   that wait delay the end. It still reaps until the daemon ends.
 - **Read a worker's socket to its end.** If it had not read all itself, Linux reports `ECONNRESET` once, before what it has sent.
-- **`CommandObserver::onFinished` runs on the supervisor's thread:** it must not wait, or all contexts do. Each accepted command gets it once.
+- **A `ContextObserver` is called on the supervisor's thread:** it must not wait, or all contexts do. Each context gets `onStarted` once, and each
+  accepted command `onFinished`. It may not have references to contexts, or none is ever freed.
 - **A wait that ends never changes a queue.** Only the supervisor enforces `kernel-timeout-ms`, for each command.
 - **Order:** libapsio can overlap `Twrite`s. Batches run in the order of `batch_seq`, never in that of their arrival.
 - **A `fileId` is never 0**, which means "none" to libapsio, and has 56 bits.

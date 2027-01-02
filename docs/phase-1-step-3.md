@@ -1,6 +1,6 @@
 # Step 3 of Phase 1: `GpuFS` with Contexts
 
-**Status:** accepted, January 2027, with all [decisions](#decisions). It has the details for
+**Status:** accepted, January 2027, with all [decisions](#decisions). **Part 1 of [6](#order-of-work) is built.** It has the details for
 [step 3 of the plan](phase-1-plan.md#3-gpufs-with-contexts).
 
 **Result:** `version`, `info`, `clone`, and `ctx/<cid>/` with `ctl` (`alloc`, `free`, `destroy`) and `status`, for programs and for shells
@@ -149,6 +149,11 @@ Times of a file are when the daemon, or the context, was started.
 
 ## What step 2 needs
 
+This is built. Two rules came out of it:
+
+- **An observer may not have references to contexts,** as they have one to it: none would ever be freed.
+- **`drop` does not end a context.** Whoever gives the last lease back calls `end` first.
+
 | Gap | Change |
 | --- | --- |
 | `Supervisor::start` waits until the worker is ready | It is divided into `begin`, which returns once there is a process, and the wait, which tests keep using. The observer also learns that a start is over: `onStarted` |
@@ -190,8 +195,8 @@ New settings, each refused if it is out of range:
 
 Each is a commit with its tests:
 
-1. **The supervisor:** the five changes above. Tests: a start that nobody waits for, a context that is dropped after it was lost, all of it
-   without memory, and `stop` while threads wait for answers, requests, and places.
+1. **The supervisor** *(done)*: the five changes above. Tests: a start that nobody waits for, a context that is dropped after it was lost, all of it
+   without memory, and `stop` while threads wait for answers, requests, and places. 14 faults that were caused on purpose were all noticed.
 2. **Without threads:** `fileId`, the parser, and the settings. Tests: all kinds differ, and none is 0. Each malformed command, with random bytes too.
 3. **The tree:** `version`, `info`, `clone`, `ctx/`, and `status`, used through a `Vfs` in C++. Tests: leases in each order, a start that is slow,
    fails, or ends while somebody waits, and a wait that ends at the moment when it begins. What is gone, also by a node from before.

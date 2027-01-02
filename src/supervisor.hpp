@@ -80,12 +80,23 @@ public:
 	auto makeContext(GpuContext::Settings const& settings, ShareQuota::Charge&& charge)
 		-> Result<std::shared_ptr<GpuContext>>;
 
-	/// Start the process of a context, once, and wait until it is ready. If that fails, the context has ended.
+	/// Start the process of a context, once. This does not wait until it is ready: its observer learns that. If it
+	/// fails, the context has ended.
+	auto begin(GpuContext& context) -> Result<void>;
+
+	/// The same, and wait until it is ready.
 	auto start(GpuContext& context) -> Result<void>;
 
-	/// End the starts that are under way, and allow no more. Those who wait for one return soon. Contexts that are
-	/// active go on. To be called before the server is stopped, as that waits for its threads.
-	void stopStarting() noexcept;
+	/**
+	 * Give a reference back. The last one frees the shared memory, which can take 17 ms, and closes files, so the
+	 * supervisor's thread does that. This does not wait or allocate, and any thread can call it. It does not end the
+	 * context.
+	 */
+	void drop(std::shared_ptr<GpuContext>&& context) noexcept;
+
+	/// End all contexts, and allow no more. Whoever waits for one returns soon. This does not wait itself. To be called
+	/// before the server is stopped, as that waits for its threads.
+	void stop() noexcept;
 
 	/// Number of processes that were killed, and are still there after Limits::reap.
 	Solace::uint32 stuckCount() const noexcept { return _stuckCount.load(std::memory_order_relaxed); }
@@ -112,6 +123,7 @@ private:
 	void		retire(GpuContext& context) noexcept;
 	void		lookAtAll(Clock::time_point now) noexcept;
 	void		removeGone() noexcept;
+	void		removeDropped() noexcept;
 	GpuContext* nextToLookAt() noexcept;
 	GpuContext* contextAt(size_t index) noexcept;
 
@@ -137,8 +149,9 @@ private:
 	std::mutex								 _mutex{};
 	std::vector<std::shared_ptr<GpuContext>> _contexts{};  //!< Only its own thread removes some
 	GpuContext*								 _firstToLookAt{nullptr};
-	bool									 _refusesStarts{false};
-	bool									 _isEnding{false};
+	GpuContext*								 _firstDropped{nullptr};
+	bool									 _isStopped{false};  //!< All contexts end, and there are no new ones
+	bool									 _isEnding{false};  //!< Its thread too, once they have
 
 	std::thread _thread{};
 };

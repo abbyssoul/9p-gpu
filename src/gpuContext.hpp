@@ -35,6 +35,7 @@
 #include <array>
 #include <chrono>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <semaphore>
 #include <vector>
@@ -71,6 +72,9 @@ auto errorFor(EndReason reason) noexcept -> Solace::Error;
 using BufferId	   = Solace::uint64;
 using BufferAccess = worker::BufferAccess;
 
+/// Files of buffers have this number in their fileId, which has 25 bits for it.
+constexpr BufferId MaxBufferId = (BufferId{1} << 25) - 1;
+
 
 using KernelRun		 = worker::KernelRun;
 using KernelArgument = worker::KernelArgument;
@@ -83,13 +87,22 @@ struct CommandResult {
 	Solace::uint64 endNs{0};
 };
 
-/// Learns what became of commands.
-class CommandObserver {
+/**
+ * Learns what becomes of a context and its commands. It is called on the thread of the supervisor, and must not wait,
+ * as all contexts would.
+ *
+ * Contexts share it, so it may not have references to them: none would ever be freed. The last context that is freed
+ * can destroy it, on any thread.
+ */
+class ContextObserver {
 public:
-	virtual ~CommandObserver() = default;
+	virtual ~ContextObserver() = default;
 
-	/// Called once for each command that was accepted, in their order, on the thread of the supervisor. That can be
-	/// before run has returned. It must not wait, as all contexts would.
+	/// Called once for each context that was made, before all that is said of its commands: it is active, or has ended.
+	/// If it has, GpuContext::reason tells why. That can be before Supervisor::begin has returned, or without it.
+	virtual void onStarted(class GpuContext& context) noexcept = 0;
+
+	/// Called once for each command that was accepted, in their order. That can be before run has returned.
 	virtual void onFinished(class GpuContext& context, CommandResult const& result) noexcept = 0;
 };
 
@@ -119,7 +132,8 @@ public:
 		Solace::uint16 device{0};
 		Solace::uint32 maxBuffers{256};
 		Solace::uint64 sharedBytes{worker::PlaceSize};  //!< Size of the shared memory: a multiple of worker::PlaceSize
-		CommandObserver* observer{nullptr};  //!< It has to outlive the supervisor. Nullptr if nobody wants to know
+		std::shared_ptr<ContextObserver> observer{};  //!< Empty if nobody wants to know
+		BufferId lastBuffer{MaxBufferId};  //!< After this one, no more can be made. Tests have a smaller one
 	};
 
 	GpuContext(PassKey, class Supervisor& supervisor, Settings const& settings, ShareQuota::Charge&& charge,
@@ -166,6 +180,10 @@ public:
 
 	/// @return Size of a buffer, or none if there is no such one.
 	auto bufferSize(BufferId buffer) const noexcept -> Solace::Optional<Solace::uint64>;
+
+	/// @return Number of buffers that count for Settings::maxBuffers: also those that are being made, or were freed
+	/// while commands still use them.
+	Solace::uint32 bufferCount() const noexcept;
 
 	Solace::uint64 chargedBytes() const noexcept;
 
@@ -311,6 +329,9 @@ private:
 	GpuContext* _nextToLookAt{nullptr};
 	bool		_isToLookAt{false};
 	bool		_isListed{false};
+
+	GpuContext*					_nextDropped{nullptr};
+	std::shared_ptr<GpuContext> _dropped{};  //!< To itself, until the supervisor's thread drops it
 };
 
 }  // End of namespace gpud

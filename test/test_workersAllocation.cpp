@@ -14,7 +14,7 @@
  *  limitations under the License.
  */
 /*******************************************************************************
- * 9p-gpud unit tests: to transfer data, run commands, and end a context takes no memory
+ * 9p-gpud unit tests: to transfer data, run commands, and end and free a context takes no memory
  *	@file		test/test_workersAllocation.cpp
  ******************************************************************************/
 #include "supervisor.hpp"
@@ -41,8 +41,10 @@ namespace {
 std::atomic<bool> failsAllocations{false};
 std::atomic<int>  failures{0};
 std::atomic<int>  finished{0};
+std::atomic<int>  started{0};
 
-struct Observer final : public CommandObserver {
+struct Observer final : public ContextObserver {
+	void onStarted(GpuContext&) noexcept override { ++started; }
 	void onFinished(GpuContext&, CommandResult const&) noexcept override { ++finished; }
 };
 
@@ -89,16 +91,16 @@ main() {
 		return 1;
 	}
 
-	auto observer	= Observer{};
+	auto observer	= std::make_shared<Observer>();
 	auto processes	= WorkerProcesses{};
 	auto supervisor = Supervisor::make(program.moveResult(), {}, processes, nullptr);
-	auto quota		= std::make_shared<ShareQuota>(Count, uint64{1} << 30);
+	auto quota		= std::make_shared<ShareQuota>(Count + 1, uint64{1} << 30);
 	auto contexts	= std::vector<std::shared_ptr<GpuContext>>{};
 	auto buffers	= std::vector<BufferId>{};
 	for (uint32 i = 0; i < Count; ++i) {
 		auto context =
 			(*supervisor)
-				->makeContext({.id = i, .backend = "mock", .observer = &observer}, ShareQuota::takePlace(quota).move());
+				->makeContext({.id = i, .backend = "mock", .observer = observer}, ShareQuota::takePlace(quota).move());
 		if (!context || !(*supervisor)->start(**context)) {
 			std::cerr << "A worker did not start\n";
 			return 1;
@@ -106,6 +108,11 @@ main() {
 		contexts.push_back(context.moveResult());
 		buffers.push_back(contexts.back()->allocate(Size).moveResult());
 	}
+
+	auto neverStarted =
+		(*supervisor)
+			->makeContext({.id = Count, .backend = "mock", .observer = observer}, ShareQuota::takePlace(quota).move())
+			.moveResult();
 
 	auto const data		 = std::vector<byte>(Size, byte{7});
 	auto	   found	 = std::vector<byte>(Size);
@@ -149,23 +156,32 @@ main() {
 	std::this_thread::sleep_for(std::chrono::milliseconds{100});
 
 	auto const began = std::chrono::steady_clock::now();
-	for (auto const& context : contexts) {
-		context->end(EndReason::Closed);
+	for (auto i = size_t{0}; i < Count / 2; ++i) {
+		contexts[i]->end(EndReason::Closed);
 	}
-	auto const took = std::chrono::steady_clock::now() - began;
-	while (quota->contexts() > 0 && std::chrono::steady_clock::now() - began < std::chrono::seconds{5}) {
-		std::this_thread::sleep_for(std::chrono::milliseconds{1});
-	}
-	failsAllocations = false;
+	auto const took		 = std::chrono::steady_clock::now() - began;
+	auto const waitUntil = [began](auto const& isTrue) {
+		while (!isTrue() && std::chrono::steady_clock::now() - began < std::chrono::seconds{5}) {
+			std::this_thread::sleep_for(std::chrono::milliseconds{1});
+		}
+	};
+	(*supervisor)->stop();  // The others
+	waitUntil([&]() { return quota->contexts() == 0 && canceled == Count; });
 	waiting.clear();
-	contexts.clear();
+	for (auto& context : contexts) {
+		(*supervisor)->drop(mv(context));
+	}
+	(*supervisor)->drop(mv(neverStarted));
+	waitUntil([&]() { return observer.use_count() == 1; });  // Each context has a reference
+	failsAllocations = false;
 
-	std::cout << "To end a context took " << std::chrono::duration<double, std::micro>{took}.count() / Count << " us\n";
+	std::cout << "To end a context took " << std::chrono::duration<double, std::micro>{took}.count() / (Count / 2)
+			  << " us\n";
 	if (!canNot || !wasCopied || canceled != Count || accepted != Count || finished != Count + 1 || failures != 0 ||
-		quota->contexts() != 0) {
+		started != Count + 1 || observer.use_count() != 1 || quota->contexts() != 0) {
 		std::cerr << "Fails allocations: " << canNot << ", tried: " << failures << ", copied: " << wasCopied
-				  << ", canceled: " << canceled << ", finished: " << finished
-				  << ", contexts left: " << quota->contexts() << '\n';
+				  << ", canceled: " << canceled << ", finished: " << finished << ", started: " << started
+				  << ", references: " << observer.use_count() << ", contexts left: " << quota->contexts() << '\n';
 		return 1;
 	}
 

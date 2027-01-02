@@ -32,11 +32,17 @@ using namespace std::chrono_literals;
 
 namespace {
 
-struct Results final : public CommandObserver {
+struct Results final : public ContextObserver {
 	struct Entry {
 		CommandResult	  result;
 		Clock::time_point at;
 	};
+
+	void onStarted(GpuContext&) noexcept override {
+		auto const lock = std::lock_guard{mutex};
+		EXPECT_TRUE(all.empty()) << "A command has finished before the start was over";
+		++started;
+	}
 
 	void onFinished(GpuContext&, CommandResult const& result) noexcept override {
 		{
@@ -60,6 +66,7 @@ struct Results final : public CommandObserver {
 
 	std::mutex		   mutex;
 	std::vector<Entry> all;
+	int				   started{0};
 
 	std::atomic<std::chrono::milliseconds> delay{0ms};  //!< Holds the supervisor up
 };
@@ -76,7 +83,7 @@ bytesOf(std::vector<T> const& values) {
 
 class TestWorkerCommands : public TestWorkers {
 protected:
-	Context startObserved(char const* backend = "mock") { return start(backend, {.observer = &results}); }
+	Context startObserved(char const* backend = "mock") { return start(backend, {.observer = observer}); }
 
 	/// A buffer that contains these.
 	template <typename T>
@@ -99,7 +106,8 @@ protected:
 		}
 	}
 
-	Results results;
+	std::shared_ptr<Results> const observer = std::make_shared<Results>();
+	Results&					   results	= *observer;
 };
 
 }  // anonymous namespace
@@ -142,7 +150,7 @@ TEST_F(TestWorkerCommands, runsKernels) {
 
 TEST_F(TestWorkerCommands, refusesWhatIsWrong) {
 	beginHonest();
-	auto const context = make("mock", {.observer = &results});
+	auto const context = make("mock", {.observer = observer});
 	ASSERT_TRUE(context);
 	EXPECT_EQ(EAGAIN, errorOf(context->run(makeRun("crash"), 1)));
 	ASSERT_TRUE(supervisor->start(*context));
@@ -390,7 +398,7 @@ TEST_F(TestWorkerCommands, letsTransfersThrough) {
 TEST_F(TestWorkerCommands, keepsBuffersThatAreUsed) {
 	quota = std::make_shared<ShareQuota>(4, 100);
 	beginHonest();
-	auto const context = start("mock", {.maxBuffers = 2, .observer = &results});
+	auto const context = start("mock", {.maxBuffers = 2, .observer = observer});
 	ASSERT_TRUE(context);
 	auto const from = store<uint32>(context, std::vector<uint32>(20, 9));
 	auto const to	= store<uint32>(context, {1, 1, 1});

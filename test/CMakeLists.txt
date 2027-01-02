@@ -33,6 +33,7 @@ add_executable(test_workers EXCLUDE_FROM_ALL main_gtest.cpp ci/teamcity_messages
     test_workerRequests.cpp
     test_workerCommands.cpp
     test_workerIsolation.cpp
+    test_workerLifetime.cpp
     )
 target_link_libraries(test_workers ${PROJECT_NAME}_workers GTest::gtest)
 target_compile_definitions(test_workers PRIVATE LYING_WORKER="$<TARGET_FILE:lying-worker>")

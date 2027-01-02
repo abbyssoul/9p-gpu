@@ -184,7 +184,7 @@ A worker can send only as many good messages as were asked for, and the first ba
 
 ## Commands
 
-- **Whoever submits learns of the end through an observer,** which the supervisor calls once for each command that was accepted, in
+- **Whoever submits learns of the end through an observer** of the context, a `ContextObserver`, which the supervisor calls once for each command that was accepted, in
   their order, also when the context ends. If `run` fails, it is not called. It must not wait. Step 5 finishes `fsync` and
   `events` from there, without a thread for each.
 - **The daemon checks that the buffers exist, and the worker the rest:** kernel, arguments and sizes, before it accepts. So `run` fails
@@ -206,10 +206,11 @@ On one of the `gpu-threads`:
    terminal does not end it. It lets Linux write no core dump: that would contain data of clients, and the daemon only notices a crash
    when one was written. Phase 3 has to see whether the GPU drivers accept this.
 3. `pidfd_open`. This is safe, as nobody else reaps the process. Note it, and look whether the context was ended meanwhile.
-4. Wait for the supervisor to say `Active`, or why not.
+4. Return: this is `Supervisor::begin`. The observer of the context learns, once, that it is `Active` or has ended, also if nobody has begun
+   to start it. Tests use `start`, which waits for that.
 
 **When the daemon stops,** `Supervisor::stop` refuses new contexts and ends all, as [step
-3](phase-1-step-3.md#what-step-2-needs) changed it. The control thread calls it before `Server::stop`.
+3](phase-1-step-3.md#what-step-2-needs) changed it. The control thread will call it before `Server::stop`.
 
 **When the supervisor is destroyed,** it ends all contexts, waits for at most 5 s, and logs the processes that are still there.
 

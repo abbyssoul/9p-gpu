@@ -401,3 +401,29 @@ TEST_F(TestWorkerRequests, passesErrorsOn) {
 	EXPECT_EQ(0U, quota->bytes());
 	EXPECT_EQ(ContextState::Active, context->state());
 }
+
+
+/// Their files have the number in an identifier that has limited room for it.
+TEST_F(TestWorkerRequests, countsBuffersAndTheirNumbers) {
+	beginHonest();
+	auto const context = start("mock", {.maxBuffers = 2, .lastBuffer = 3});
+	ASSERT_TRUE(context);
+	EXPECT_EQ(0U, context->bufferCount());
+	auto const first  = context->allocate(100);
+	auto const second = context->allocate(100);
+	ASSERT_TRUE(first && second);
+	EXPECT_EQ(2U, context->bufferCount());
+	EXPECT_EQ(ENOSPC, errorOf(context->allocate(100)));
+
+	ASSERT_TRUE(context->free(*first));
+	EXPECT_EQ(1U, context->bufferCount());
+	auto const third = context->allocate(100);
+	ASSERT_TRUE(third);
+	EXPECT_EQ(3U, *third);
+	ASSERT_TRUE(context->free(*second));
+
+	EXPECT_EQ(ENOSPC, errorOf(context->allocate(100))) << "There is room, but no number is left";
+	EXPECT_EQ(1U, context->bufferCount());
+	EXPECT_EQ(100U, context->chargedBytes()) << "Nothing is charged for it";
+	EXPECT_TRUE(contains(context, *third, 0, Bytes(100)));
+}

@@ -295,7 +295,7 @@ TEST_F(TestWorkers, keepsThePlaceOfAStuckProcess) {
 	processes.areStuck = true;
 	stuck->end(EndReason::Closed);
 	EXPECT_TRUE(becomesTrue([&]() { return supervisor->stuckCount() == 1; }));
-	EXPECT_TRUE(log.has("is still there"));
+	EXPECT_TRUE(becomesTrue([&]() { return log.has("is still there"); })) << "It is said after it was counted";
 	EXPECT_EQ(ContextState::Ending, stuck->state());
 	EXPECT_EQ(2U, quota->contexts());
 	EXPECT_EQ(ContextState::Active, other->state());
@@ -324,27 +324,6 @@ TEST_F(TestWorkers, wakesWhoWaitsForAStuckStart) {
 	starting.join();  // And not after the limit
 	EXPECT_EQ(ContextState::Ending, context->state());
 	processes.areStuck = false;
-}
-
-
-TEST_F(TestWorkers, stopsStartingButKeepsTheRest) {
-	begin(LYING_WORKER);
-	auto const active = start("is-clean");
-	ASSERT_TRUE(active) << log.lines;
-
-	auto const waiting	= make("says-nothing");
-	auto	   starting = std::jthread{[&]() {
-		auto const started = supervisor->start(*waiting);
-		ASSERT_FALSE(started);
-		EXPECT_EQ(errorFor(EndReason::Closed), started.getError());
-	}};
-	std::this_thread::sleep_for(50ms);
-	auto const began = Clock::now();
-	supervisor->stopStarting();
-	starting.join();
-	EXPECT_GT(1s, Clock::now() - began);
-	EXPECT_FALSE(make("is-clean"));
-	EXPECT_EQ(ContextState::Active, active->state());
 }
 
 

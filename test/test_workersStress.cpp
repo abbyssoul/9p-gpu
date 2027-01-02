@@ -41,7 +41,9 @@ struct Pending {
 	int					  status{0};
 };
 
-struct Finisher final : public CommandObserver {
+struct Finisher final : public ContextObserver {
+	void onStarted(GpuContext&) noexcept override { ++started; }
+
 	void onFinished(GpuContext&, CommandResult const& result) noexcept override {
 		++finished;
 		if (result.tag != 0) {
@@ -51,6 +53,7 @@ struct Finisher final : public CommandObserver {
 		}
 	}
 
+	std::atomic<uint64> started{0};
 	std::atomic<uint64> finished{0};
 };
 
@@ -115,8 +118,8 @@ protected:
 		auto item		  = std::make_shared<Item>();
 		item->isHonest	  = !happens(random, 20);
 		item->isLeftAlone = !item->isHonest && happens(random, 50);
-		item->context = make(item->isHonest ? "mock" : chooseFault(random),
-							 {.maxBuffers = 8, .sharedBytes = (1 + below(random, 3)) * MiB, .observer = &_finisher});
+		item->context	  = make(item->isHonest ? "mock" : chooseFault(random),
+								 {.maxBuffers = 8, .sharedBytes = (1 + below(random, 3)) * MiB, .observer = _finisher});
 		if (!item->context) {  // Too many are ending
 			++_refused;
 			std::this_thread::sleep_for(1ms);
@@ -130,8 +133,11 @@ protected:
 		}
 		if (before) {
 			before->context->end(EndReason::Closed);
+			supervisor->drop(std::shared_ptr{before->context});  // Others can do so at the same time
 		}
-		check(*item, "start", errorOf(supervisor->start(*item->context)));
+		auto const doesWait = happens(random, 50);
+		check(*item, "start",
+			  errorOf(doesWait ? supervisor->start(*item->context) : supervisor->begin(*item->context)));
 	}
 
 	bool run(Item const& item, char const* what, KernelRun const& kernel, Pending* pending) {
@@ -210,7 +216,7 @@ protected:
 	std::vector<std::string>					 _failures;
 	std::array<std::shared_ptr<Item>, SlotCount> _slots;
 	std::vector<std::shared_ptr<Item>>			 _all;
-	Finisher									 _finisher;
+	std::shared_ptr<Finisher> const				 _finisher = std::make_shared<Finisher>();
 	std::atomic<uint64>							 _accepted{0};
 	std::atomic<uint64>							 _copied{0};
 	std::atomic<uint64>							 _refused{0};
@@ -225,7 +231,7 @@ TEST_F(TestWorkersStress, leavesNothing) {
 	std::cout << "Seed " << seed << ", " << time.count() << " s\n";
 
 	quota = std::make_shared<ShareQuota>(16, 12 * MiB);
-	begin(LYING_WORKER, {.start = 3s, .request = 3s, .command = 1s});
+	begin(LYING_WORKER, {.start = 3s, .request = 3s, .command = 3s});
 	auto const first = start();  // What is made once, is made
 	ASSERT_TRUE(first);
 	first->end(EndReason::Closed);
@@ -254,7 +260,8 @@ TEST_F(TestWorkersStress, leavesNothing) {
 		EXPECT_TRUE(isGone(item->context, 10s));
 		++reasons[static_cast<size_t>(item->context->reason())];
 	}
-	EXPECT_EQ(_accepted, _finisher.finished) << "Each command finishes once";
+	EXPECT_EQ(_all.size(), _finisher->started) << "Each start is over once";
+	EXPECT_EQ(_accepted, _finisher->finished) << "Each command finishes once";
 	EXPECT_EQ(0U, supervisor->stuckCount());
 	EXPECT_EQ(0U, quota->bytes());
 	EXPECT_EQ(0U, quota->contexts());
@@ -274,7 +281,19 @@ TEST_F(TestWorkersStress, leavesNothing) {
 			  << " refused\n";
 	EXPECT_LT(50U * static_cast<uint64>(time.count()), _accepted);
 
-	_slots = {};
+	// Nobody else has a reference now, and each is given back by two threads at the same time
+	_slots		  = {};
+	auto contexts = std::vector<Context>{};
+	for (auto const& item : _all) {
+		contexts.push_back(mv(item->context));
+	}
 	_all.clear();
+	auto others = contexts;
+	runMany(2, [&](int t) noexcept {
+		for (auto& context : t == 0 ? contexts : others) {
+			supervisor->drop(mv(context));
+		}
+	});
+	EXPECT_TRUE(becomesTrue([&]() { return _finisher.use_count() == 1; })) << "A context was not freed";
 	EXPECT_TRUE(becomesTrue([&]() { return countDescriptors() <= before; })) << before << ' ' << countDescriptors();
 }
