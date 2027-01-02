@@ -383,7 +383,7 @@ class ServingTest(DaemonTest):
             ("out-of-range", self.default_config("max-contexts: 0\n"), "max-contexts"),
             ("tls-auth", "listen: tls:[::]:5641\nshare: gpu0 mock:0\nauth: local\n", "'auth'"),
             ("tls-files", "listen: tls:[::]:5641\nshare: gpu0 mock:0\nauth: certificate\n", "'tls-certificate'"),
-            ("opencl-share", f"listen: unix:{self.socket_path}\nshare: gpu0 opencl:0\nauth: local\n", "line 2"),
+            ("opencl-share", f"listen: unix:{self.socket_path}\nshare: gpu0 cuda:0\nauth: local\n", "line 2"),
             ("cert-auth", f"listen: unix:{self.socket_path}\nshare: gpu0 mock:0\nauth: certificate\n", "'auth'"),
             ("no-threads", f"listen: unix:{self.socket_path}\nshare: gpu0 mock:0\nauth: local\ngpu-threads: 0\n", "line 4"),
             ("device-name", f"listen: unix:{self.socket_path}\nshare: gpu0 mock:banana\nauth: local\n", "line 2"),
@@ -397,6 +397,15 @@ class ServingTest(DaemonTest):
                 checked = self.run_daemon("--check", "--config", cfg)
                 self.assertEqual(78, checked.returncode, checked)  # EX_CONFIG
                 self.assertIn(expected, checked.stderr)
+
+    def test_device_that_is_not_there(self):
+        """Whether there is no OpenCL at all, or no device with that number: the log says it."""
+        config = self.write_config(self.default_config().replace("mock:0", "opencl:255"))
+        for arguments in (["--check"], []):
+            res = self.run_daemon(*arguments, "--config", config)
+            self.assertEqual(1, res.returncode, res)
+            self.assertIn("Can not use opencl:255 for 'gpu0'", res.stderr)
+            self.assertRegex(res.stderr, "no such device|no libOpenCL")
 
     def test_refuses_root(self):
         as_root = command_as_root()

@@ -37,7 +37,7 @@ using namespace gpud::worker;
 namespace {
 
 constexpr auto GiB	  = uint64{1024 * 1024 * 1024};
-constexpr auto Device = DeviceInfo{.memoryBytes = 8 * GiB, .largestBuffer = 2 * GiB};
+auto const	   Device = DeviceInfo{.memoryBytes = 8 * GiB, .largestBuffer = 2 * GiB};
 
 
 /// What a kernel gets. Its work has one dimension.
@@ -228,7 +228,10 @@ MockGpu::Use::~Use() {
 
 DeviceInfo
 MockBackend::info() {
-	return Device;
+	auto result = Device;
+	result.text = "name: Mock GPU\nformats: opencl-c\n";
+
+	return result;
 }
 
 

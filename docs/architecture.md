@@ -8,7 +8,7 @@ GPUs as synthetic trees.
 It differs from `apsiod` in one important way: **the daemon never loads a GPU driver.** Each context has a worker process
 that does, and that can be killed.
 
-**It is the goal for version 1.** Missing so far, with the steps of the [plan](phase-2-plan.md): `OpenCLBackend` (3),
+**It is the goal for version 1.** Missing so far, with the steps of the [plan](phase-2-plan.md): 
 [confinement](#36-confinement), but for core dumps (4), binary batches and more than one queue (7), changes for `+changes` (8), metrics (Phase 6), and all
 [clients](#7-clients) but the mount.
 

@@ -14,4 +14,10 @@ daemon=$(realpath "${NINEP_GPUD:-$here/../../build/Release/bin/9p-gpud}")
 serial=${SERIAL_9P:-$here/../../../9p-serial}
 [ -x "$daemon" ] || { echo "no $daemon: run make first" >&2; exit 2; }
 
-COMMAND=$(printf '%q ' env "NINEP_GPUD=$daemon" python3 "$here/mount.py" -v "$@") exec "$serial/tests/vm/run.sh"
+# run.sh looks for warnings of the kernel, and takes one about the processor for a fault. So this does it before
+check='status=$?
+dmesg | grep -vE "hw-vuln|RETBleed|Spectre" | grep -E "BUG|WARNING|Oops|Call Trace" && status=98
+dmesg --clear
+(exit $status)'
+COMMAND="$(printf '%q ' env "NINEP_GPUD=$daemon" python3 "$here/mount.py" -v "$@")
+$check" exec "$serial/tests/vm/run.sh"

@@ -198,12 +198,13 @@ struct GpuFS::Tables final {
 		, leases{std::make_shared<ShareQuota>(settings.maxContexts, 0)}
 		, info{std::format("schema-version: 1\n"
 						   "backend: {}\n"
+						   "{}"
 						   "vram-total-bytes: {}\n"
 						   "vram-limit-bytes: {}\n"
 						   "max-alloc-bytes: {}\n"
 						   "max-contexts: {}\n"
 						   "kernel-timeout-ms: {}\n",
-						   settings.backend, settings.memory.total, settings.vramLimit,
+						   settings.backend, settings.deviceText, settings.memory.total, settings.vramLimit,
 						   std::min(settings.memory.largestBuffer, settings.vramLimit), settings.maxContexts,
 						   supervisor.limits().command.count())} {}
 

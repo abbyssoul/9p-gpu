@@ -487,10 +487,11 @@ Supervisor::accept(GpuContext& context, worker::Message const& message) noexcept
 		return false;
 	}
 
-	auto const memory = DeviceMemory{.total = message.values[0], .largestBuffer = message.values[1]};
+	auto const memory	= DeviceMemory{.total = message.values[0], .largestBuffer = message.values[1]};
+	auto const textSize = message.values[2];
 	if (message.request != 0 || message.status != 0 || memory.largestBuffer == 0 ||
-		memory.largestBuffer > memory.total ||
-		!std::all_of(message.values.begin() + 2, message.values.end(), isUnused)) {
+		memory.largestBuffer > memory.total || textSize > worker::MaxDeviceText ||
+		!std::all_of(message.values.begin() + 3, message.values.end(), isUnused)) {
 		return false;
 	}
 
@@ -499,8 +500,9 @@ Supervisor::accept(GpuContext& context, worker::Message const& message) noexcept
 		if (context._reason != EndReason::None) {
 			return true;  // Too late, but it did nothing wrong
 		}
-		context._deviceMemory = memory;
-		context._state		  = ContextState::Active;
+		context._deviceMemory	= memory;
+		context._deviceTextSize = textSize;
+		context._state			= ContextState::Active;
 	}
 	answerStart(context);
 
@@ -555,9 +557,11 @@ Supervisor::reap(GpuContext& context, Clock::time_point now) noexcept {
 		log(apsio::LogLevel::Info, "Worker {} of context {} is gone at last", context._process.id, context.id());
 	}
 	if (auto const reason = context.reason(); reason != EndReason::Closed) {
-		log(apsio::LogLevel::Warning, "Context {} was lost ({}): its worker {} ended with {} {}", context.id(),
+		log(apsio::LogLevel::Warning, "Context {} was lost ({}): its worker {} ended with {} {}{}{}", context.id(),
 			std::string_view{nameOf(reason).data()}, context._process.id,
-			std::string_view{(*exit).wasKilled ? "signal" : "code"}, (*exit).status);
+			std::string_view{(*exit).wasKilled ? "signal" : "code"}, (*exit).status,
+			std::string_view{(*exit).wasKilled ? "" : ", "},
+			std::string_view{(*exit).wasKilled ? "" : worker::describeExit((*exit).status)});
 	}
 	::epoll_ctl(_poll.get(), EPOLL_CTL_DEL, context._process.handle.get(), nullptr);
 	retire(context);

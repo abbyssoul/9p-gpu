@@ -257,17 +257,17 @@ struct Reader {
 			return "it has to begin with a name, which can not have a '/'";
 		}
 		if (device.empty() || std::ranges::any_of(device, isBlank)) {
-			return "it has to be a name and mock:<number of the device>";
+			return "it has to be a name, and opencl:<number> or mock:<number>";
 		}
 
 		auto const colon = device.indexOf(':');
 		if (!colon) {
-			return "it has to be a name and mock:<number of the device>";
+			return "it has to be a name, and opencl:<number> or mock:<number>";
 		}
 
 		auto const backend = device.substring(0, *colon);
-		if (!backend.equals("mock")) {
-			return "only the 'mock' backend is supported yet";
+		if (!backend.equals("mock") && !backend.equals("opencl")) {
+			return "the backends are: opencl, mock";
 		}
 		auto number = uint16{0};
 		if (auto const reason = readNumber(device.substring(*colon + 1), uint16{0}, MaxDevice, number);

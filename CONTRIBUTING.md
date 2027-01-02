@@ -8,7 +8,7 @@ The first phase is done, and the [next ones](docs/phase-2-plan.md) are being bui
 
 ## Build and test
 
-It needs Linux, GCC 13 or Clang 16, CMake, Ninja, and Conan 2. The libraries are not released yet, so they are exported to
+It needs Linux, GCC 13 or Clang 16, CMake, Ninja, Conan 2, and the headers of OpenCL (`opencl-c-headers`). The libraries are not released yet, so they are exported to
 Conan's cache first, at the commits that this repository wants:
 
 ```shell
@@ -43,6 +43,9 @@ cmake -S . -B build/Clang -G Ninja -DCMAKE_TOOLCHAIN_FILE=$PWD/build/Release/gen
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=23 -DCMAKE_CXX_COMPILER=clang++
 cmake --build build/Clang --target test_9p-gpud && (cd build/Clang && ctest --output-on-failure)
 ```
+
+`NINEP_GPUD=build/Release/bin/9p-gpud python3 test/integration/test_opencl.py` runs kernels on a real GPU, and compares the results. `NINEP_GPU=opencl:1` chooses another
+one, and `NINEP_HARMFUL=1` adds a kernel that hangs and one with a wrong address: on some GPUs they stop all others for a moment, the screen included.
 
 [example.conf](docs/example.conf) has settings that do not exist yet.
 

@@ -24,6 +24,7 @@ import errno
 import os
 import shutil
 import signal
+import ssl
 import stat
 import subprocess
 import sys
@@ -34,6 +35,27 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../
 
 import test_9p_gpud as gpud  # noqa: E402  pylint: disable=wrong-import-position
 
+# For programs: errors of write come at once, or with the next call. That depends on the kernel
+REFUSED = """
+def fails(what, expected):
+    try:
+        what()
+    except OSError as error:
+        assert error.errno == expected, error
+    else:
+        raise AssertionError("no error")
+isPassedOn = False
+def refused(write, expected, then, late):
+    global isPassedOn
+    try:
+        written = write()
+    except OSError as error:
+        assert error.errno == expected, error
+        isPassedOn = True
+        return
+    assert written == 0 and not isPassedOn, written
+    fails(then, late)
+"""
 SOON = 0.5  # Seconds. Far less than the 1 s that a slow worker takes
 KERNEL_TIMEOUT = 2000
 VEC_ADD = """
@@ -55,8 +77,8 @@ class MountTest(gpud.WorkerTest):
 
     def mount(self, name="gpu0", at=None):
         at = at or self.mount_point
-        options = (f"trans=unix,version=9p2000.L,uname={gpud.USER.pw_name},aname={name},access=any,cache=none,"
-                   "msize=1048576")
+        options = (f"trans=unix,version=9p2000.L,uname={gpud.USER.pw_name},access=any,cache=none,"
+                   "msize=1048576" + (f",aname={name}" if name else ""))
         subprocess.run(["mount", "-i", "-t", "9p", self.socket_path, at, "-o", options], check=True,
                        timeout=gpud.DEADLINE)
         self.addCleanup(self.unmount, at)
@@ -221,24 +243,15 @@ assert os.listdir("ctx") == []
         self.nothing_is_left()
 
     def test_failures_without_a_reply(self):
-        """Linux does not pass on errors of write. If this fails with another kernel, correct the documents."""
-        res = self.python("""
-def fails(what, expected):
-    try:
-        what()
-    except OSError as error:
-        assert error.errno == expected, error
-    else:
-        raise AssertionError("no error")
+        """Linux 6.17 does not pass on errors of write, and 7.0 does."""
+        res = self.python(REFUSED + """
 clone = os.open("clone", os.O_RDONLY)
 name = "ctx/" + os.read(clone, 100).decode().strip()
 status = lambda: open(name + "/status").read()
 ctl = os.open(name + "/ctl", os.O_WRONLY)
-assert os.write(ctl, b"free 77") == 0
-fails(lambda: os.write(ctl, b"alloc 16"), errno.EIO)
+refused(lambda: os.write(ctl, b"free 77"), errno.ENOENT, lambda: os.write(ctl, b"alloc 16"), errno.EIO)
 assert "buffers: 0\\n" in status() and "last-error: ENOENT" in status(), status()
-assert os.write(ctl, b"free 77") == 0
-fails(lambda: os.fsync(ctl), errno.ENOENT)
+refused(lambda: os.write(ctl, b"free 77"), errno.ENOENT, lambda: os.fsync(ctl), errno.ENOENT)
 assert os.write(ctl, b"alloc 16") == 8
 assert "buffers: 1\\n" in status(), status()
 """)
@@ -247,7 +260,7 @@ assert "buffers: 1\\n" in status(), status()
             with self.subTest(shell=shell):
                 res = self.run_as_user([shell, "-c", "exec 3<clone; read c <&3; echo 'free 77' > ctx/$c/ctl"])
                 self.assertEqual(1, res.returncode, res)
-                self.assertIn("I/O error" if shell == "dash" else "Input/output error", res.stderr)
+                self.assertRegex(res.stderr, "I/O error|Input/output error|No such file")
 
     def test_two_programs_with_one_ctl(self):
         """Linux then can throw away a reply, but not after fstat."""
@@ -302,16 +315,9 @@ for i in range(1, 21):
         self.nothing_is_left()
 
     def test_ends_and_errors_of_a_buffer(self):
-        """What a failed write does to the next call is Linux. If this fails with another kernel, correct the documents."""
-        res = self.python("""
+        """With Linux 6.17, the call after a failed write gets an error, if it was not fsync."""
+        res = self.python(REFUSED + """
 import mmap
-def fails(what, expected):
-    try:
-        what()
-    except OSError as error:
-        assert error.errno == expected, error
-    else:
-        raise AssertionError("no error")
 clone = os.open("clone", os.O_RDONLY)
 name = "ctx/" + os.read(clone, 100).decode().strip()
 ctl = os.open(name + "/ctl", os.O_RDWR)
@@ -327,16 +333,14 @@ assert os.pwrite(f, data, 0) == size
 assert os.pread(f, size + 100, 0) == data
 assert os.pread(f, 100, size - 10) == data[-10:] and os.pread(f, 10, size) == b"" == os.pread(f, 10, size + 1)
 
-assert os.pwrite(f, b"x" * 100, size - 10) == 0
-fails(lambda: os.pread(f, 10, 0), errno.EIO)
+refused(lambda: os.pwrite(f, b"x" * 100, size - 10), errno.EFBIG, lambda: os.pread(f, 10, 0), errno.EIO)
 assert os.pread(f, 10, size - 10) == data[-10:]
-assert os.pwrite(f, b"x" * 100, size - 10) == 0
-fails(lambda: os.fsync(f), errno.EFBIG)
-assert os.pwrite(f, b"x", size) == 0
-fails(lambda: os.fsync(f), errno.EINVAL)
+refused(lambda: os.pwrite(f, b"x" * 100, size - 10), errno.EFBIG, lambda: os.fsync(f), errno.EFBIG)
+refused(lambda: os.pwrite(f, b"x", size), errno.EINVAL, lambda: os.fsync(f), errno.EINVAL)
 written = os.pwrite(f, b"y" * size, 1000)  # Linux divides it, and what comes before the end is written
 assert 0 < written < size - 1000, written
-fails(lambda: os.fsync(f), errno.EFBIG)
+if not isPassedOn:
+    fails(lambda: os.fsync(f), errno.EFBIG)
 assert os.pread(f, size, 1000) == b"y" * written + data[1000 + written:]
 
 private = mmap.mmap(f, size, mmap.MAP_PRIVATE, mmap.PROT_READ)
@@ -351,8 +355,7 @@ assert command(b"free 1") == b"ok\\n"
 status = os.fstat(f)
 assert (status.st_nlink, status.st_size) == (0, 0), status
 fails(lambda: os.pread(f, 10, 0), errno.ENOENT)
-assert os.pwrite(f, b"x", 0) == 0
-fails(lambda: os.fsync(f), errno.ENOENT)
+refused(lambda: os.pwrite(f, b"x", 0), errno.ENOENT, lambda: os.fsync(f), errno.ENOENT)
 fails(lambda: os.open(name + "/mem/1", os.O_RDONLY), errno.ENOENT)
 assert command(b"alloc 100") == b"ok 2\\n"
 g = os.open(name + "/mem/2", os.O_RDWR)
@@ -521,8 +524,10 @@ assert command(b"reset") == b"ok 2\\n"
             with self.subTest(how=how):
                 self.shell("echo 'dispatch 0 sleep_ms 1 --args u32:900' > ctx/1/queue/0/ctl")
                 begin = time.monotonic()
-                program = self.background(["dd", "if=/dev/null", "of=ctx/1/queue/0/submit", "conv=notrunc,fsync"])
-                time.sleep(0.2)
+                program = self.background([sys.executable, "-c", f"""import os, signal
+signal.signal({int(how)}, signal.SIG_DFL) if {int(how)} != signal.SIGKILL else None
+os.fsync(os.open("ctx/1/queue/0/submit", os.O_WRONLY))"""])
+                time.sleep(0.25)
                 self.assertIsNone(program.poll())
                 program.send_signal(how)
                 program.wait(gpud.DEADLINE)
@@ -799,6 +804,11 @@ class KernelTlsMountTest(TlsMountTest):
     """Here the client's kernel encrypts."""
 
     TLS = ",ktls"
+
+    def setUp(self):
+        if ssl.OPENSSL_VERSION_INFO < (3, 2):
+            self.skipTest("mount.9ps needs OpenSSL 3.2 for it")
+        super().setUp()
 
 
 def load_tests(loader, tests, _):

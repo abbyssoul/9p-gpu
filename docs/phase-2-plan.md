@@ -18,7 +18,7 @@ Each is a commit or more, with its tests, and CI stays green.
 | --- | --- | --- | --- |
 | 1 | Programs with the mock *(done)* | 2 | `prog/<pid>/{source,build,log}`, `prog` and `free-prog`. The whole walkthrough runs |
 | 2 | TLS *(done)* | 2 | `listen: tls:…`, client certificates, pinned keys, `SIGHUP`, `send-threads`, the memory guard. The walkthrough runs with `mount.9ps` |
-| 3 | `OpenCLBackend` | 3 | Devices, `info`, buffers, builds, kernels. The same tests as for the mock, where there is an OpenCL |
+| 3 | `OpenCLBackend` *(done)* | 3 | Devices, `info`, buffers, builds, kernels. The same tests as for the mock, where there is an OpenCL |
 | 4 | Confinement | 3 | `no_new_privs`, limits, and Landlock in the worker, and a daemon that can not be read by it |
 | 5 | Package | 6 | `.deb` with the daemon, its worker, a systemd unit, manual pages, and `mount.9ps` as a package of its own. A release on GitHub, made by CI from a tag |
 | 6 | **Version 0.1** | | Installed from the release page on machines with AMD and NVIDIA, and used from another one |
@@ -70,7 +70,9 @@ All tests with a mount run over TLS too, with `mount.9ps`, and some with its opt
 ## OpenCL
 
 - **Threads:** the worker has one for requests, one for commands, and one for builds. Transfers and commands have a queue of OpenCL each.
-- **Arguments of a kernel belong to its command.** So each `dispatch` makes a kernel object.
+- **Arguments of a kernel belong to its command.** So each `dispatch` makes a kernel object. Programs are built with `-cl-kernel-arg-info`, so that a number is
+  never taken for a pointer.
+- **After any error, the worker tries whether the GPU still does anything.** If not, it ends, and so does the context. NVIDIA's driver needs that after a fault.
 - **Buffers** are filled with zeros, and this is waited for. OpenCL gives errors of memory late: see the [spike](gpu-process-spike.md).
 - **Checks that OpenCL does not make:** that a program is built for this device, and that `ro` and `wo` are kept, are left to it. A kernel can read past the end of
   a buffer, but only in the address space of its own process.

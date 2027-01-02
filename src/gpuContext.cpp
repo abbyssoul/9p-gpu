@@ -254,6 +254,34 @@ GpuContext::deviceMemory() const noexcept {
 }
 
 
+/// Nobody knows what a driver says, and this goes into a file that clients parse.
+gpud::Result<std::string>
+GpuContext::deviceText() const {
+	auto size = uint64{0};
+	{
+		auto const lock = std::lock_guard{_mutex};
+		size			= _deviceTextSize;
+	}
+	auto const text	 = std::string{reinterpret_cast<char const*>(_memory.data()), size};
+	auto	   lines = std::string_view{text};
+	while (!lines.empty()) {
+		auto const end	 = lines.find('\n');
+		auto const line	 = lines.substr(0, end);
+		auto const colon = line.find(": ");
+		if (end == std::string_view::npos || colon == 0 || colon == std::string_view::npos ||
+			!std::ranges::all_of(
+				line.substr(0, colon),
+				[](char c) noexcept { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'; }) ||
+			!std::ranges::all_of(line, [](char c) noexcept { return c >= ' ' && c <= '~'; })) {
+			return makeError(GenericError::IO, "what the worker says about the device is no text");
+		}
+		lines.remove_prefix(end + 1);
+	}
+
+	return Ok(std::string{text});
+}
+
+
 pid_t
 GpuContext::processId() const noexcept {
 	auto const lock = std::lock_guard{_mutex};

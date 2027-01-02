@@ -48,6 +48,7 @@ public:
 		std::string	   backend{};
 		Solace::uint16 device{0};
 		DeviceMemory   memory{};  //!< What a worker has told of the device
+		std::string	   deviceText{};  //!< More of that, see GpuContext::deviceText
 		Solace::uint64 vramLimit{0};  //!< For the buffers of all contexts
 		Solace::uint32 maxContexts{16};
 		Solace::uint32 maxBuffers{256};  //!< Of each context

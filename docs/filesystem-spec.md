@@ -7,8 +7,7 @@ exposed by `9p-gpud` via `libapsio` and `libkasofs`.
 
 | Missing | Comes with |
 | --- | --- |
-| Lines of `info` about the device, but for its memory. The backend `opencl` | [Phase 2](phase-2-plan.md), step 3 |
-| Other queues than `0`, `submit` with binary batches, `fence`, `events`, and `cancel` | Step 7 |
+| Other queues than `0`, `submit` with binary batches, `fence`, `events`, and `cancel` | [Phase 2](phase-2-plan.md), step 7 |
 | `stats`, and anything about `+changes` | Step 8 |
 
 ## 1. Protocol Dialect & Mount Model
@@ -23,7 +22,7 @@ exposed by `9p-gpud` via `libapsio` and `libkasofs`.
   clone, fence, and event files produce dynamic responses per `OpenFID` and must never be served from the client page
   cache.
 - **Not every Linux can do that.** With 6.8, which is the original kernel of Ubuntu 24.04, each `read` of a file whose size is 0 gives nothing, and so do
-  `clone`, `ctl`, and all other control files. Nothing that a server answers helps. 6.17 works, which `linux-generic-hwe-24.04` has. To find out:
+  `clone`, `ctl`, and all other control files. Nothing that a server answers helps. 6.17 and 7.0 work, and `linux-generic-hwe-24.04` has one of them. To find out:
   `cat version` has to print `9p-gpu 1`.
 - **Shares (following `apsiod`):** Each configured `share: <name> <backend>:<selector>` mounts one `GpuFS`
   (`kasofs::TreeFilesystem`) instance at `/<name>` under the VFS root.
@@ -120,13 +119,12 @@ max-workgroup-dims: 1024 1024 1024
 max-local-mem-bytes: 65536
 max-alloc-bytes: 4294967296
 max-contexts: 16
-subgroup-size: 64
 formats: opencl-c spirv
-extensions: fp16 fp64 int64 atomics64
+extensions: int64 fp16 fp64 atomics64 subgroups
 buffer-offset-alignment: 128
-max-batch-bytes: 262144
 kernel-timeout-ms: 10000
 cl-device-version: OpenCL 3.0
+cl-device-opencl-c-version: OpenCL C 3.0
 cl-device-max-clock-frequency: 2500
 ```
 
@@ -552,12 +550,12 @@ exec 3<&-
 
 ### Errors through a mount
 
-Measured with Linux 6.17 and `cache=none`. Errors of `open` and `read` arrive as they are. **Those of `write` do not:**
-it returns 0, and the next `write` to that file fails with `EIO` and **is never sent**, also if it is from another
+Measured with `cache=none`. Errors of `open` and `read` arrive as they are. **Those of `write` depend on the kernel.** Linux 7.0 passes them on.
+With 6.17, `write` returns 0, and the next `write` to that file fails with `EIO` and **is never sent**, also if it is from another
 program. So:
 
 - Replies of `ctl` tell errors, see [3.5](#35-ctxcidctl-0660--ctxcidstatus-0444).
-- Shells notice a failed `>`, as they try again after 0. They always say "Input/output error".
+- Shells notice a failed `>`, as they try again after 0. With 6.17 they always say "Input/output error".
 - For other files, such as `mem/<bid>`: a program has to take 0 for an error. `fsync` then gives the real one, and the
   next `write` works again. Without it, the next call for that file fails with `EIO`, also if it is a `read`.
 

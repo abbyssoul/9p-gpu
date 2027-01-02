@@ -26,7 +26,8 @@ and the decisions. Do not open those again without a new reason.
   worker never hit a window of nanoseconds.
 - **Before you blame a change for a failure under load, run the old code under the same load.** The stress run failed once beside five builds, and
   the old code did as often. Give tests of time limits seconds.
-- **Linux does not pass on errors of `write`:** it returns 0, and loses the next one. See [errors through a
+- **Linux 6.17 does not pass on errors of `write`:** it returns 0, and loses the next one. 7.0 does, and 6.8 reads nothing from files of size 0. So
+  mounts are tested with more than one kernel. See [errors through a
   mount](docs/filesystem-spec.md#errors-through-a-mount) before you design a file that programs write to.
 - **Build with Clang before you push,** see [CONTRIBUTING.md](CONTRIBUTING.md): `CXX=clang++ ./configure` still uses GCC. CI failed for that, and
   the first fix was wrong too.

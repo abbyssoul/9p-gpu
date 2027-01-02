@@ -89,7 +89,11 @@ private:
 	apsio::Result<void> share(Config const& config, Share const& share);
 
 	/// Start a worker to learn what the device has, and end it.
-	Result<DeviceMemory> askDevice(Share const& share);
+	struct Device {
+		DeviceMemory memory{};
+		std::string	 text{};
+	};
+	Result<Device> askDevice(Share const& share);
 
 	apsio::Result<void> listen(Config const& config, Solace::DialString const& endpoint);
 

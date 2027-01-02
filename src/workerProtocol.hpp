@@ -41,8 +41,41 @@ constexpr int MemoryDescriptor	= 4;  //!< Shared memory for bulk data
 constexpr int ProgramDescriptor = 5;  //!< The worker's own program
 constexpr int DescriptorsEnd	= 6;
 
+/// Exit codes of a worker. Nobody sees what it writes, but the daemon logs these.
+enum Exit : int {
+	DaemonGone	 = 0,
+	BadArguments = 2,
+	BadMessage	 = 3,
+	CanNotSend	 = 4,
+	DeviceLost	 = 5,
+	NoOpenCl	 = 6,
+	NoDevice	 = 7,
+};
+
+/// What an exit code means, for people.
+constexpr char const*
+describeExit(int code) noexcept {
+	switch (code) {
+	case DaemonGone: return "the daemon has closed its connection";
+	case BadArguments: return "it can not work with its arguments";
+	case BadMessage: return "it did not understand the daemon";
+	case CanNotSend: return "it could not answer the daemon";
+	case DeviceLost: return "the GPU does nothing any more for this context";
+	case NoOpenCl: return "there is no libOpenCL.so.1";
+	case NoDevice:
+		return "there is no such device, or its driver failed. This user may need the groups 'render' and 'video'";
+	default: return "unknown";
+	}
+}
+
+/// Longest text about a device.
+constexpr std::uint64_t MaxDeviceText = 4096;
+
 enum class MessageKind : std::uint16_t {
-	Ready = 1,  //!< From the worker, once and first. Values: bytes of the device's memory, bytes of the largest buffer
+	/// From the worker, once and first. Values: bytes of the device's memory, bytes of the largest buffer, and size of
+	/// a
+	/// text about it, which is at the beginning of the shared memory. Nothing else is there yet.
+	Ready = 1,
 	Done  = 2,  //!< From the worker, once for each request, with its status
 	/// From the worker, once for each command that it has accepted, in their order, with its status. The number is that
 	/// of its Run. Values: when it began and ended, in ns of any clock, or zeros.
@@ -65,7 +98,7 @@ enum class MessageKind : std::uint16_t {
 
 struct Message {
 	static constexpr std::uint32_t Magic   = 0x57475039;  //!< "9PGW"
-	static constexpr std::uint16_t Version = 2;
+	static constexpr std::uint16_t Version = 3;
 
 	std::uint32_t				 magic{Magic};
 	std::uint16_t				 version{Version};

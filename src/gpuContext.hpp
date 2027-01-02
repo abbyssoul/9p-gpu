@@ -257,11 +257,15 @@ public:
 
 	Solace::uint64 chargedBytes() const noexcept;
 
-	ContextState   state() const noexcept;
-	EndReason	   reason() const noexcept;  //!< None, as long as it was not ended
-	DeviceMemory   deviceMemory() const noexcept;  //!< Zeros until it is active
-	pid_t		   processId() const noexcept;  //!< Less than 0 if there was none
-	Solace::uint32 id() const noexcept { return _settings.id; }
+	ContextState state() const noexcept;
+	EndReason	 reason() const noexcept;  //!< None, as long as it was not ended
+	DeviceMemory deviceMemory() const noexcept;  //!< Zeros until it is active
+
+	/// What the worker says about its device: lines of a name and a value. To be called before anything else was asked
+	/// for, as that overwrites it. @return An error if it is no such text.
+	Result<std::string> deviceText() const;
+	pid_t				processId() const noexcept;  //!< Less than 0 if there was none
+	Solace::uint32		id() const noexcept { return _settings.id; }
 
 private:
 	friend class Supervisor;
@@ -391,6 +395,7 @@ private:
 	Process			   _processState{Process::None};
 	WorkerProcess	   _process{};  //!< It does not change any more once it exists
 	DeviceMemory	   _deviceMemory{};
+	Solace::uint64	   _deviceTextSize{0};
 	ShareQuota::Charge _charge;
 
 	std::vector<Buffer> _buffers{};  //!< By number. It has room for all from the start

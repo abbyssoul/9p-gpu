@@ -271,6 +271,13 @@ main(int argc, char const* argv[]) {
 		argv[1] = "mock";
 		::execv(HONEST_WORKER, const_cast<char* const*>(argv));
 		return 10;
+	} else if (fault.starts_with("text:")) {
+		auto const text = fault.substr(5);
+		if (::pwrite(MemoryDescriptor, text.data(), text.size(), 0) != static_cast<ssize_t>(text.size())) {
+			return 8;
+		}
+		ready.values[2] = text == "long" ? MaxDeviceText + 1 : text.size();
+		send(ready);
 	} else if (fault == "says-nothing") {
 	} else if (fault == "can-not-resize") {
 		if (!canNotResize()) {

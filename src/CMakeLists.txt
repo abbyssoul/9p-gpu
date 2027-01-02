@@ -20,9 +20,11 @@ target_include_directories(${PROJECT_NAME}_workers PUBLIC ${CMAKE_CURRENT_SOURCE
 target_link_libraries(${PROJECT_NAME}_workers PUBLIC libapsio::libapsio)
 
 # The daemon finds it relative to its own program, so both have to stay where they are, see findWorkerProgram
-add_executable(9p-gpu-worker worker/main.cpp worker/mockBackend.cpp sharedMemory.cpp)
+find_path(OPENCL_HEADERS CL/cl.h REQUIRED DOC "Headers of OpenCL, e.g. of opencl-c-headers. Its library is only needed to run")
+add_executable(9p-gpu-worker worker/main.cpp worker/mockBackend.cpp worker/openCl.cpp worker/openClBackend.cpp sharedMemory.cpp)
+target_include_directories(9p-gpu-worker SYSTEM PRIVATE ${OPENCL_HEADERS})
 target_compile_features(9p-gpu-worker PRIVATE cxx_std_23)
-target_link_libraries(9p-gpu-worker PRIVATE libsolace::libsolace Threads::Threads -Wl,-z,relro,-z,now)
+target_link_libraries(9p-gpu-worker PRIVATE libsolace::libsolace Threads::Threads ${CMAKE_DL_LIBS} -Wl,-z,relro,-z,now)
 set_target_properties(9p-gpu-worker PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/libexec/9p-gpu")
 install(TARGETS 9p-gpu-worker RUNTIME DESTINATION libexec/9p-gpu COMPONENT daemon)
 

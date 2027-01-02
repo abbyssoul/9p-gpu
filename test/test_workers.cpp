@@ -172,6 +172,28 @@ TEST_F(TestWorkers, noticesWhenAnActiveWorkerEnds) {
 }
 
 
+/// It goes into a file, which clients parse.
+TEST_F(TestWorkers, onlyAcceptsTextAboutADevice) {
+	begin(LYING_WORKER);
+	auto const describe = [&](char const* text) {
+		auto const context = start(text);
+		if (!context) {
+			return std::string{"no context"};
+		}
+		auto found = context->deviceText();
+		return found ? *found : std::string{"error"};
+	};
+	EXPECT_EQ("name: A 1: b\na-2:  c\n", describe("text:name: A 1: b\na-2:  c\n"));
+	EXPECT_EQ("", describe("text:"));
+	for (auto const* const wrong :
+		 {"text:name: A", "text:name: A\n\n", "text:name:A\n", "text:: A\n", "text:Name: A\n", "text:a b: A\n",
+		  "text:name: A\t\n", "text:name: \xC3\xA4\n", "text:name: A\nb\n"}) {
+		EXPECT_EQ("error", describe(wrong)) << wrong;
+	}
+	EXPECT_EQ("no context", describe("text:long"));
+}
+
+
 TEST_F(TestWorkers, endsWhatAWorkerHasStarted) {
 	begin(LYING_WORKER);
 	auto const context = make("leaves-child");

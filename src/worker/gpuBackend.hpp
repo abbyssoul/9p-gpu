@@ -39,6 +39,7 @@ namespace gpud::worker {
 struct DeviceInfo {
 	std::uint64_t memoryBytes{0};
 	std::uint64_t largestBuffer{0};
+	std::string	  text{};  //!< More about it, for the file "info": lines of a name, ": " and a value
 };
 
 /// A command that was accepted: a kernel with its arguments.

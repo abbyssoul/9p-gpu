@@ -67,6 +67,8 @@ jobs:
           path: ~/.conan2/p
           key: conan-2.34-${{ matrix.config.runner }}-${{ matrix.config.cxx }}-23-${{ matrix.build_type }}-${{ hashFiles('conanfile.py', 'ci/export-deps.sh') }}
 
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends opencl-c-headers
+
       - name: Export pinned dependencies
         run: bash ci/export-deps.sh
 
@@ -89,7 +91,7 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install conan==2.34.0 ninja==1.13.0 cpplint==1.6.1
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cppcheck
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cppcheck opencl-c-headers
       - run: conan profile detect --force
 
       - name: Cache Conan packages
@@ -130,6 +132,7 @@ jobs:
           key: conan-2.34-ubuntu-24.04-clang++-23-Debug-${{ hashFiles('conanfile.py', 'ci/export-deps.sh') }}
 
       - run: bash ci/export-deps.sh
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends opencl-c-headers
       - run: ./configure --enable-debug
       - run: make test-threads CONAN_FLAGS="$SKIP_TESTS"
 
@@ -165,7 +168,7 @@ jobs:
           # Not the original kernel of 24.04: 6.8 reads nothing from files without a size, see "Mounting" in the specification
           version=$(apt-cache depends linux-image-generic-hwe-24.04 | sed -n 's/.*Depends: linux-image-\([0-9].*-generic\)$/\1/p')
           sudo apt-get install -y --no-install-recommends "linux-image-$version" "linux-modules-$version" \
-            qemu-system-x86 busybox-static cpio zstd zsh libssl-dev
+            qemu-system-x86 busybox-static cpio zstd zsh libssl-dev opencl-c-headers pocl-opencl-icd ocl-icd-libopencl1
           sudo install -m 644 "/boot/vmlinuz-$version" build/vmlinuz
           echo "KERNEL_VERSION=$version" >> "$GITHUB_ENV"
 
@@ -181,7 +184,11 @@ jobs:
       - run: bash ci/export-deps.sh
       - run: ./configure
       - run: make daemon CONAN_FLAGS="$SKIP_TESTS"
-      - name: Test
+      # PoCL makes an OpenCL device of the processor
+      - name: Kernels of OpenCL
+        run: NINEP_GPUD=build/Release/bin/9p-gpud NINEP_HARMFUL=0 python3 test/integration/test_opencl.py -v
+
+      - name: Mounts
         run: |
           # Another user runs the daemon in the machine, and can not read the directory of this one
           sudo mkdir /opt/9p-gpu

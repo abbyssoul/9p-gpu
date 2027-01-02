@@ -173,6 +173,20 @@ reserveOf(Config const& config, uint64 total) noexcept {
 }
 
 
+/// Name of a device, from what a worker says about it.
+std::string
+nameIn(std::string const& deviceText) {
+	constexpr auto Key	 = std::string_view{"name: "};
+	auto const	   begin = deviceText.starts_with(Key) ? 0 : deviceText.find("\nname: ");
+	if (begin == std::string::npos) {
+		return "unknown";
+	}
+	auto const value = deviceText.find(Key, begin) + Key.size();
+
+	return deviceText.substr(value, deviceText.find('\n', value) - value);
+}
+
+
 /// On some GPUs, a kernel of somebody else stops all transfers until its own limit. Nobody loses a context for that.
 Supervisor::Limits
 limitsFor(Config const& config) noexcept {
@@ -297,7 +311,7 @@ Daemon::make(Config const& config, Log& log, Mode mode) {
 }
 
 
-gpud::Result<DeviceMemory>
+gpud::Result<Daemon::Device>
 Daemon::askDevice(Share const& share) {
 	auto const backend = toString(share.backend);
 	auto const quota   = std::make_shared<ShareQuota>(1, 0);
@@ -312,9 +326,13 @@ Daemon::askDevice(Share const& share) {
 		return started.moveError();
 	}
 	auto const memory = context->deviceMemory();
+	auto	   text	  = context->deviceText();
 	context->end(EndReason::Closed);
+	if (!text) {
+		return text.moveError();
+	}
 
-	return Ok(DeviceMemory{memory});
+	return Ok(Device{memory, text.moveResult()});
 }
 
 
@@ -328,7 +346,7 @@ Daemon::share(Config const& config, Share const& share) {
 		_log.error("Can not use {} for '{}': {}", device, name, describe(asked.getError()));
 		return asked.moveError();
 	}
-	auto const memory = *asked;
+	auto const memory = (*asked).memory;
 	auto const limit  = config.vramMiB ? *config.vramMiB * MiB : memory.total;
 	if (limit > memory.total) {  // It would limit nothing
 		_log.error("'vram-mib' is {}, but {} for '{}' only has {}", *config.vramMiB, device, name, memory.total / MiB);
@@ -340,6 +358,7 @@ Daemon::share(Config const& config, Share const& share) {
 								  .backend	   = toString(share.backend),
 								  .device	   = share.device,
 								  .memory	   = memory,
+								  .deviceText  = (*asked).text,
 								  .vramLimit   = limit,
 								  .maxContexts = config.maxContexts,
 								  .maxBuffers  = config.maxBuffers,
@@ -353,8 +372,8 @@ Daemon::share(Config const& config, Share const& share) {
 		_log.error("Can not share '{}': {}", name, describe(shared.getError()));
 		return shared.moveError();
 	}
-	_log.info("Sharing {} as '{}': {} of its {} MiB, for up to {} contexts", device, name, limit / MiB,
-			  memory.total / MiB, config.maxContexts);
+	_log.info("Sharing {} ({}) as '{}': {} of its {} MiB, for up to {} contexts", device, nameIn((*asked).text), name,
+			  limit / MiB, memory.total / MiB, config.maxContexts);
 
 	return Ok();
 }

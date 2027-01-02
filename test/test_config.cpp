@@ -250,7 +250,7 @@ TEST(TestConfig, rejectsUnsupportedAndInvalidEndpoints) {
 
 
 TEST(TestConfig, rejectsUnsupportedAndInvalidShares) {
-	expectProblem("listen: unix:/run/s\nshare: gpu0 opencl:0\nauth: local\n", 2, "share");
+	expectProblem("listen: unix:/run/s\nshare: gpu0 cuda:0\nauth: local\n", 2, "share");
 	expectProblem("listen: unix:/run/s\nshare: gpu0 vulkan:0\nauth: local\n", 2, "share");
 	expectProblem("listen: unix:/run/s\nshare: gpu0 mock:\nauth: local\n", 2, "share");
 	expectProblem("listen: unix:/run/s\nshare: gpu0 mock0\nauth: local\n", 2, "share");

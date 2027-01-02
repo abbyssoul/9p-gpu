@@ -16,12 +16,14 @@
 #include "../sharedMemory.hpp"
 #include "../workerProtocol.hpp"
 #include "mockBackend.hpp"
+#include "openClBackend.hpp"
 
 #include <solace/posixErrorDomain.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -43,14 +45,6 @@ using namespace gpud::worker;
 
 namespace {
 
-/// Exit codes. Nobody sees what the worker writes, but the daemon logs these.
-enum Exit : int {
-	DaemonGone	 = 0,
-	BadArguments = 2,
-	BadMessage	 = 3,
-	CanNotSend	 = 4,
-};
-
 /// End the process at once. Nothing is cleaned up: that could wait for a GPU that hangs.
 [[noreturn]] void
 leave(Exit code) noexcept {
@@ -64,9 +58,27 @@ send(Message const& message) noexcept {
 	}
 }
 
+/// It ends the process if there is no such device.
 std::unique_ptr<GpuBackend>
-makeBackend(std::string_view name) {
-	return name == "mock" ? std::make_unique<MockBackend>() : nullptr;
+makeBackend(std::string_view name, std::string_view deviceNumber) {
+	if (name == "mock") {
+		return std::make_unique<MockBackend>();
+	}
+	auto device				= unsigned{0};
+	auto const [end, error] = std::from_chars(deviceNumber.data(), deviceNumber.data() + deviceNumber.size(), device);
+	if (name != "opencl" || error != std::errc{} || end != deviceNumber.data() + deviceNumber.size()) {
+		leave(BadArguments);
+	}
+	auto const* const cl = OpenCl::load();
+	if (!cl) {
+		leave(NoOpenCl);
+	}
+	auto backend = OpenClBackend::make(*cl, device);
+	if (!backend) {
+		leave(NoDevice);
+	}
+
+	return backend;
 }
 
 /// What waits for a thread, in its order. The daemon never sends more than there is room for.
@@ -308,18 +320,20 @@ runCommands(Commands& commands) {
 
 /// Do what the daemon asks for, one after the other. This thread calls the backend, which can take for ever.
 void
-serve(std::string_view backendName, Requests& requests, Commands& commands) {
-	auto const shared  = gpud::SharedMemory::open(gpud::Descriptor{MemoryDescriptor});
-	auto const backend = makeBackend(backendName);
-	if (!backend || !shared) {
+serve(std::string_view backendName, std::string_view device, Requests& requests, Commands& commands) {
+	auto const shared = gpud::SharedMemory::open(gpud::Descriptor{MemoryDescriptor});
+	if (!shared) {
 		leave(BadArguments);
 	}
-
-	auto const info	 = backend->info();
-	auto	   ready = Message{};
-	ready.kind		 = MessageKind::Ready;
-	ready.values[0]	 = info.memoryBytes;
-	ready.values[1]	 = info.largestBuffer;
+	auto const backend	= makeBackend(backendName, device);
+	auto const info		= backend->info();
+	auto const textSize = std::min(info.text.size(), static_cast<size_t>(MaxDeviceText));
+	std::memcpy((*shared).data(), info.text.data(), textSize);
+	auto ready		= Message{};
+	ready.kind		= MessageKind::Ready;
+	ready.values[0] = info.memoryBytes;
+	ready.values[1] = info.largestBuffer;
+	ready.values[2] = textSize;
 	send(ready);
 
 	auto	   sources = Sources{};
@@ -386,7 +400,7 @@ main(int argc, char const* argv[]) {
 
 	auto	   requests = Requests{};
 	auto	   commands = Commands{};
-	auto const server	= std::jthread{[&]() { serve(argv[1], requests, commands); }};
+	auto const server	= std::jthread{[&]() { serve(argv[1], argv[2], requests, commands); }};
 	auto const runner	= std::jthread{[&]() { runCommands(commands); }};
 	control(requests);
 }
