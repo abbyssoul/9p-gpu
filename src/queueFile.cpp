@@ -24,17 +24,23 @@ using namespace gpud;
 
 
 gpud::Result<uint64>
-QueueFile::perform(Context& context, QueueCommand const& command) {
+QueueFile::perform(Context& context, QueueCommand const& command) const {
 	auto& gpu = context.gpu();
-	if (auto const reason = gpu.reason(); reason != EndReason::None) {  // That is worse than a broken queue
+	if (command.kind == QueueCommand::Kind::Reset) {
+		return gpu.resetQueue(_queue);
+	}
+	if (command.kind == QueueCommand::Kind::Dispatch) {
+		return gpu.run(command.kernel, 0, _queue);
+	}
+	if (auto const reason = gpu.reason(); reason != EndReason::None) {
 		return errorFor(reason);
 	}
-	if (command.kind == QueueCommand::Kind::Reset) {
-		context.waits().resetQueue();
-		return Ok(gpu.lastCommand() + 1);
+	if (!gpu.queueInfo(_queue)) {
+		return makeError(GenericError::NOENT, "there is no such queue");
 	}
+	context.waits().cancel(_queue);
 
-	return gpu.run(command.kernel, 0);
+	return Ok(uint64{0});
 }
 
 
@@ -48,11 +54,12 @@ QueueFile::write(size_type, MemoryView src) {
 	auto const text = StringView{
 		reinterpret_cast<char const*>(src.dataAddress()),
 		static_cast<StringView::size_type>(std::min(src.size(), MemoryView::size_type{QueueCommand::MaxSize + 1}))};
+	auto&	   gpu		= context->gpu();
 	auto	   command	= parseQueueCommand(text);
-	auto const isReset	= command && (*command).kind == QueueCommand::Kind::Reset;
-	auto&	   waits	= context->waits();
-	auto const isActive = context->gpu().reason() == EndReason::None;
-	if (isActive && !isReset && waits.isQueueBroken()) {  // "last-error" keeps the reason of that
+	auto const isRun	= !command || (*command).kind == QueueCommand::Kind::Dispatch;
+	auto const isActive = gpu.reason() == EndReason::None;
+	auto const before	= gpu.queueInfo(_queue);
+	if (isActive && isRun && before && (*before).error != 0) {  // "last-error" keeps the reason of that
 		return refuse(makeError(SystemErrors::CANCELED, "the queue is broken, and needs a reset"), src.size());
 	}
 
@@ -60,11 +67,47 @@ QueueFile::write(size_type, MemoryView src) {
 	if (!done) {
 		context->noteError(done.getError());
 		if (!isReadable()) {
-			waits.breakQueue(done.getError().value());
+			gpu.breakQueue(_queue, done.getError().value());
 		}
 		return refuse(done.moveError(), src.size());
 	}
-	reply("ok {}\n", *done);
+	if (auto const number = *done; number != 0) {
+		reply("ok {}\n", number);
+	} else {
+		reply("ok\n");
+	}
 
 	return Ok(size_type{src.size()});
+}
+
+
+gpud::Result<SubmitFile::size_type>
+SubmitFile::read(size_type, MutableMemoryView) {
+	return makeError(SystemErrors::OPNOTSUPP, "submit");
+}
+
+
+gpud::Result<SubmitFile::size_type>
+SubmitFile::write(size_type, MemoryView src) {
+	auto const context = _context.lock();
+	if (!context) {
+		return errorFor(EndReason::Closed);
+	}
+
+	auto const before	= context->gpu().queueInfo(_queue);
+	auto	   accepted = context->gpu().submit(_queue, src, 0);
+	if (!accepted) {
+		if (!before || (*before).error == 0) {  // "last-error" keeps why the queue was broken
+			context->noteError(accepted.getError());
+		}
+		return accepted.moveError();
+	}
+
+	return Ok(size_type{src.size()});
+}
+
+
+gpud::Result<void>
+SubmitFile::sync() {
+	return Ok();
 }

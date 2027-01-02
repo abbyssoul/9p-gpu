@@ -102,8 +102,11 @@ test code. Require C++23 or newer.
   the supervisor.
 - **The tag of an error of `GpuContext` is read by users of `ctl`,** after the name of its `errno`. Write words, not `function:detail`.
 - **A `ContextObserver` is called on the supervisor's thread:** it must not wait, or all contexts do. Each context gets `onStarted` once, and each
-  accepted command `onFinished`. It may not have references to contexts, or none is ever freed.
-- **A wait that ends never changes a queue.** Only the supervisor enforces `kernel-timeout-ms`, for each command.
+  accepted batch `onFinished`. It may not have references to contexts, or none is ever freed.
+- **A wait that ends never changes a queue.** Only the supervisor enforces `kernel-timeout-ms`, for each batch.
+- **A batch has one way to be written,** as all that means nothing has to be 0. `make fuzz` checks this: whatever is accepted, `BatchBuilder` writes the same bytes again. Keep
+  that for new commands.
+- **A number of a batch is used up once it was possible,** also if the batch is refused: others that came early wait for it. Only `EBUSY` gives it back.
 - **Order:** libapsio can overlap `Twrite`s. Batches run in the order of `batch_seq`, never in that of their arrival.
 - **A `fileId` is never 0**, which means "none" to libapsio, and has 56 bits.
 - **Nothing `noexcept` may allocate.** `std::bad_alloc` must never escape handlers on the server thread.

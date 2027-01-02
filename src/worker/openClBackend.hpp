@@ -81,10 +81,16 @@ public:
 													 std::string_view options) override;
 	void									   freeProgram(ProgramId program) override;
 
-	Solace::Result<std::unique_ptr<GpuCommand>, Solace::Error> prepare(KernelRun const& kernel) override;
+	Prepared prepare(KernelRun const& kernel) override;
+	Prepared prepare(gpud::command::Copy const& copy) override;
+	Prepared prepare(gpud::command::Fill const& fill) override;
+	Prepared prepare(gpud::command::Write const& write) override;
+	Prepared prepareBarrier() override;
+
+	Solace::Result<std::unique_ptr<GpuQueue>, Solace::Error> makeQueue(bool isOutOfOrder) override;
 
 private:
-	friend class ClCommand;
+	friend class ClWork;
 
 	bool		prepareDevice() noexcept;
 	std::string deviceText(cl_device_info what) const;
@@ -97,17 +103,17 @@ private:
 	/// Wait for a command, and release its event.
 	cl_int waitFor(cl_event event) const noexcept;
 
-	Solace::Result<ClBuffer const*, Solace::Error> find(BufferId buffer, std::uint64_t offset,
-														std::uint64_t count) const noexcept;
-	Solace::Result<void, Solace::Error>			   setArgument(class ClCommand& command, cl_uint index,
-															   KernelArgument const& argument);
+	Solace::Result<std::shared_ptr<ClBuffer>, Solace::Error> find(BufferId buffer, std::uint64_t offset,
+																  std::uint64_t count) const noexcept;
+	Solace::Result<void, Solace::Error>						 setArgument(class ClCommand& command, cl_uint index,
+																		 KernelArgument const& argument);
 
 	// They are never released: that could wait for a GPU that hangs, and the process is killed anyway
 	OpenCl const&	 _cl;
 	cl_device_id	 _device;
 	cl_context		 _context{nullptr};
 	cl_command_queue _transfers{nullptr};
-	cl_command_queue _commands{nullptr};
+	cl_command_queue _probes{nullptr};  //!< Apart from others, as a kernel that runs would hold it up
 	cl_mem			 _probe{nullptr};  //!< To see if the device still works
 
 	std::map<BufferId, std::shared_ptr<ClBuffer>> _buffers;

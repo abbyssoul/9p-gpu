@@ -70,6 +70,7 @@ TEST_F(TestGpuFs, hasTheFilesOfAShare) {
 			  "vram-limit-bytes: 1048576000\n"
 			  "max-alloc-bytes: 1048576000\n"
 			  "max-contexts: 3\n"
+			  "max-batch-bytes: 1044480\n"
 			  "kernel-timeout-ms: 10000\n",
 			  textOf("info"));
 

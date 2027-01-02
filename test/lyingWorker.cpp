@@ -110,12 +110,12 @@ finishWith(std::string_view fault) noexcept {
 		answer.request	  = request.request;
 		auto finished	  = answer;
 		finished.kind	  = MessageKind::Finished;
-		finished.values	  = {5, 6, 0, 0, 0};
+		finished.values	  = {4, 5, 6, 0, 0};
 		auto const isLate = fault != "early";
 		if (isLate) {
 			send(answer);
 		}
-		if (request.kind != MessageKind::Run || fault == "never") {
+		if (request.kind != MessageKind::Submit || fault == "never") {
 			continue;
 		}
 
@@ -143,9 +143,9 @@ finishWith(std::string_view fault) noexcept {
 		} else if (fault == "odd-status") {
 			finished.status = EPERM;
 		} else if (fault == "value") {
-			finished.values[2] = 1;
+			finished.values[4] = 1;
 		} else if (fault == "backwards") {
-			finished.values = {6, 5, 0, 0, 0};
+			finished.values = {4, 6, 5, 0, 0};
 		} else if (fault == "failure") {
 			finished.status = EIO;
 		} else if (fault == "then-exits") {
@@ -303,7 +303,7 @@ main(int argc, char const* argv[]) {
 	} else if (fault == "done-first" || fault == "finished-first" || fault == "run-first") {
 		ready.kind	 = fault == "done-first"	   ? MessageKind::Done
 					   : fault == "finished-first" ? MessageKind::Finished
-												   : MessageKind::Run;
+												   : MessageKind::Submit;
 		ready.values = {};
 		send(ready);
 	} else if (fault == "floods") {

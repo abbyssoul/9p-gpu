@@ -139,8 +139,12 @@ run(Supervisor& supervisor) {
 		auto const read	   = (*ctl).readAtOnce(0, wrapMemory(reply.data(), reply.size()));
 		wrong += !written || !read || std::string_view{reply.data()} != expected;
 	};
+	// To submit something allocates, and only fails if that does. It is not for the thread of the server
 	auto const dispatch = [&](auto const& file, char const* command) {
-		return file->write(0, wrapMemory(command, std::strlen(command))).isOk();
+		failsAllocations  = false;
+		auto const isDone = file->write(0, wrapMemory(command, std::strlen(command))).isOk();
+		failsAllocations  = true;
+		return isDone;
 	};
 	auto const waitForSyncs = [&](int count) {
 		auto const limit = std::chrono::steady_clock::now() + 5s;

@@ -62,7 +62,7 @@ sudo mkdir -p /mnt/gpu0 && sudo mount -t 9ps gpuhost.local:/gpu0 /mnt/gpu0 -o po
 cat /mnt/gpu0/info
 ```
 
-Run a kernel. Both examples compare what the GPU says with the processor:
+Run a kernel. The examples compare what the GPU says with the processor:
 
 ```shell
 /usr/share/9p-gpu-client/examples/vec_add.sh /mnt/gpu0
@@ -70,6 +70,12 @@ Run a kernel. Both examples compare what the GPU says with the processor:
 
 ```shell
 /usr/share/9p-gpu-client/examples/sgemm.py /mnt/gpu0
+```
+
+Many kernels at once, which the GPU runs without a round trip for each:
+
+```shell
+/usr/share/9p-gpu-client/examples/batch.py /mnt/gpu0 1000
 ```
 
 They are short, and show how to use the files. The [walkthrough](filesystem-spec.md#5-end-to-end-shell-walkthrough) does it step by step, and the

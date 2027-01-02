@@ -30,7 +30,7 @@ namespace {
 
 struct Counter final : public ContextObserver {
 	void onStarted(GpuContext&) noexcept override {}
-	void onFinished(GpuContext&, CommandResult const& result) noexcept override { finished += result.status == 0; }
+	void onFinished(GpuContext&, BatchResult const& result) noexcept override { finished += result.status == 0; }
 
 	std::atomic<uint64> finished{0};
 };

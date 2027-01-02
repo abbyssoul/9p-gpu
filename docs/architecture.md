@@ -8,7 +8,7 @@ GPUs as synthetic trees.
 It differs from `apsiod` in one important way: **the daemon never loads a GPU driver.** Each context has a worker process
 that does, and that can be killed.
 
-**It is the goal for version 1.** Missing so far, with the steps of the [plan](phase-2-plan.md): binary batches and more than one queue (7), changes for `+changes` (8), metrics (Phase 6), and all
+**It is the goal for version 1.** Missing so far, with the steps of the [plan](phase-2-plan.md): `stats` and changes for `+changes` (8), metrics (Phase 6), and all
 [clients](#7-clients) but the mount.
 
 ---
@@ -115,8 +115,12 @@ ended.
   and any difference is an error.
 - **Only the supervisor reads the sockets.** It checks each reply, gives it to the request with that number, and wakes the thread
   that waits for it. So a context that is cancelled can wake its waiters even if its process is stuck in the kernel.
-- **A context has at most 128 requests and 64 commands under way.** So the socket always has room, and to send never waits. More
-  requests wait for a place, and more commands fail with `EBUSY`.
+- **A context has at most 128 requests and 64 batches under way.** So the socket always has room, and to send never waits. More
+  requests wait for a place, and more batches fail with `EBUSY`.
+- **A batch is checked twice:** by the daemon, before it uses up its number, and by the worker, which makes commands of OpenCL from it. Both use `BatchReader`. The worker
+  copies it out of the shared memory at once, so that those that wait take no place from transfers. That is at most 64 MiB for each context, which `staging-mib` does not count.
+- **Each queue has a thread in the worker,** which starts a batch when the one before is done. So queues do not wait for each other, and the driver knows all commands of a
+  batch at once. A queue that is out-of-order is that of OpenCL, for the commands within a batch.
 - The `memfd` is sealed against shrinking, so that a worker can not cause `SIGBUS` in the daemon.
 - **The daemon does not trust the worker.** It checks each size, id and state in a reply, and copies what it checks out of
   the shared memory first. An invalid reply ends the context.
@@ -125,7 +129,7 @@ ended.
   that started the worker.
 - **Sources of programs are in the worker too,** and it builds on a thread of its own, so that transfers and commands go on. The log and the names of the
   kernels come back in a place of the shared memory that is only for builds.
-- The worker reports each completed command. The supervisor uses that as the sign of progress.
+- The worker reports each completed batch, and with `PROFILE` each command of it. The supervisor uses batches as the sign of progress.
 
 ### 3.4 End
 
@@ -154,7 +158,7 @@ it](#lifetime).
 
 | Limit | Applies to | When it is exceeded |
 | --- | --- | --- |
-| `kernel-timeout-ms` | Each command of a queue, from when it could start | The worker is killed, and the context is `lost` |
+| `kernel-timeout-ms` | Each batch, from when it could start: when it was accepted, or the one before it in its queue was done. So it has to be enough for all commands of a batch | The worker is killed, and the context is `lost` |
 | `build-timeout-ms` | Each build, from when it could start | The same |
 | `kernel-timeout-ms` + 10 s | Each allocation and transfer | The same |
 | 10 s | Start of a worker | The same |
@@ -309,21 +313,20 @@ public:
     virtual auto buildProgram(ProgramId id, BuildRequest const& request) -> Result<BuildResult> = 0;
     virtual auto destroyProgram(ProgramId id) -> Result<void> = 0;
 
-    virtual auto createQueue(QueueId id, QueueMode mode) -> Result<void> = 0;
-    virtual auto destroyQueue(QueueId id) -> Result<void> = 0;
+    virtual auto makeQueue(bool isOutOfOrder) -> Result<std::unique_ptr<GpuQueue>> = 0;
 
-    /// Begin a batch that the daemon has checked. Each completed command is reported to the sink, on any thread.
-    virtual auto submit(QueueId id, CommandBatch const& batch, CompletionSink& sink) -> Result<void> = 0;
+    /// Check a command, and keep what it needs. Its start(queue) gives it to the GPU, and finish() waits for it.
+    virtual auto prepare(KernelRun const& kernel) -> Result<std::unique_ptr<GpuCommand>> = 0;
+    // The same for copies, fills, writes and barriers
 };
 ```
 
-Phase 1 has one queue and no batches. There, `prepare` checks one kernel and returns a command, which another thread of the worker
-runs: see [`gpuBackend.hpp`](../src/worker/gpuBackend.hpp).
+This is shortened: see [`gpuBackend.hpp`](../src/worker/gpuBackend.hpp).
 
 A backend serves one context, so it needs no handles for contexts.
 
 1. **`MockBackend` (Phase 1, required for CI):** buffers in host memory, and built-in kernels: `vec_add`, `saxpy`, `copy`,
-   `fill`, `sleep_ms`, `hang` and `crash`. They belong to [program `0`](filesystem-spec.md#37-ctxcidprogpid--compute-kernels), and
+   `fill`, `sleep_ms`, `hang`, `crash` and `fail`. They belong to [program `0`](filesystem-spec.md#37-ctxcidprogpid--compute-kernels), and
    `hang` blocks transfers of its context too, as real drivers do. It runs **in the worker process too**, so that CI tests the path that kills it.
 2. **`OpenCLBackend` (Phase 3):** ROCm on AMD, and NVIDIA's OpenCL. It compiles OpenCL C, so clients need no
    compiler. New buffers are filled with zeros, which clears what another context has left there. With
@@ -350,7 +353,7 @@ Quotas are checked and charged before a worker is asked, and given back when the
 | `vram-per-context-mib` | Buffers of one context. By default, the limit of the share | `ENOMEM` |
 | `max-contexts` | Contexts of one share, those that are ending included, and those that were lost until they are closed | `ENOSPC` |
 | `max-buffers-per-context`, `max-programs-per-context`, `max-queues-per-context` | Objects of one context | `ENOSPC` |
-| `staging-mib` | Shared memory of one context: transfers, program sources, and waiting batches | They wait, or `ENOMEM` |
+| `staging-mib` | Shared memory of one context: transfers, program sources, and batches on their way to the worker | They wait, or `ENOMEM` |
 | `memory-mib`, `reserve-mib` | Messages of clients, and the host's free memory, as in `apsiod` | The client waits or is closed |
 
 - **Daemons do not know of each other.** If several use one GPU, the administrator has to choose each `vram-mib` so that the

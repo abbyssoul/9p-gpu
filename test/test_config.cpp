@@ -106,6 +106,7 @@ TEST(TestConfig, parsesAllSupportedSettings) {
 									"max-contexts: 8\n"
 									"max-buffers-per-context: 64\n"
 									"max-programs-per-context: 5\n"
+									"max-queues-per-context: 3\n"
 									"build-timeout-ms: 3000\n"
 									"staging-mib: 16\n"
 									"kernel-timeout-ms: 2500\n"
@@ -357,6 +358,7 @@ TEST(TestConfig, limitsQuotas) {
 		{"vram-mib", 1, 16 * 1024 * 1024, [](Config const& config) { return config.vramMiB ? *config.vramMiB : 0; }},
 		{"max-contexts", 1, 1024, [](Config const& config) { return config.maxContexts; }},
 		{"max-programs-per-context", 1, 1024, [](Config const& config) { return config.maxPrograms; }},
+		{"max-queues-per-context", 1, 64, [](Config const& config) { return config.maxQueues; }},
 		{"build-timeout-ms", 100, 3600000, [](Config const& config) { return config.buildTimeoutMs; }},
 		{"max-buffers-per-context", 1, 65536, [](Config const& config) { return config.maxBuffers; }},
 		{"staging-mib", 1, 1024, [](Config const& config) { return config.stagingMiB; }},

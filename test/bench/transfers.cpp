@@ -111,14 +111,14 @@ measure(GpuContext& context, BufferId buffer, std::vector<Bytes> const& contents
 /// Counts the commands that are under way.
 struct Commands final : public ContextObserver {
 	void onStarted(GpuContext&) noexcept override {}
-	void onFinished(GpuContext&, CommandResult const& result) noexcept override {
+	void onFinished(GpuContext&, BatchResult const& result) noexcept override {
 		if (result.status != 0) {
 			hasFailed = true;
 		}
 		places.release();
 	}
 
-	static constexpr auto Most = std::ptrdiff_t{worker::MaxCommands};
+	static constexpr auto Most = std::ptrdiff_t{worker::MaxBatches};
 
 	std::counting_semaphore<Most> places{Most};
 	std::atomic<bool>			  hasFailed{false};

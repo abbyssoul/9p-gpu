@@ -31,6 +31,7 @@ import time
 import unittest
 
 import test_9p_gpud as gpud
+from test_9p_gpud import WHOLE_BATCH, Batch, events_of
 
 DEVICE = os.environ.get("NINEP_GPU", "opencl:0")
 IS_HARMFUL = os.environ.get("NINEP_HARMFUL") == "1"
@@ -241,6 +242,92 @@ class OpenClTest(gpud.WorkerTest):
         self.assertRegex(context.dispatch(f"{program} other 32"), "^error ENOENT ")
         context.ask("reset", 3)
         self.assertRegex(context.dispatch("0 fill 32"), "^error ENOENT ", "Only the mock has kernels")
+        self.assertIn("state: active\n", context.status())
+
+    def test_batch_with_all_commands(self):
+        context = self.context()
+        program = context.program("""
+            typedef struct { uint a; float b; ulong c; } Three;
+            kernel void from_struct(global ulong* to, Three t) {
+                to[get_global_id(0)] += t.a + (ulong)t.b + t.c + get_global_id(0); }
+            kernel void twice(global uint* x) { x[get_global_id(0)] *= 2; }""")
+        size = 4096
+        ids = [context.buffer(size) for _ in range(3)]
+        offset = int(self.info()["buffer-offset-alignment"])
+        data = random.randbytes(size - 3)
+        for queue in ("", " out-of-order"):
+            number = context.ask("queue" + queue)
+            submit = context.open("queue", number, "submit", flags=os.O_WRONLY)
+            events = context.open("queue", number, "events", flags=os.O_RDONLY)
+            batch = Batch(1, profile=True)
+            batch.write(ids[0], 3, data).fill(ids[1], 0, size, struct.pack("<Q", 5)).fill(ids[2], 16, 32, b"0123456789abcdef")
+            batch.barrier().copy(ids[0], ids[1], 1000, 3, 2048).barrier()
+            batch.bind(program, "from_struct").buffer(0, ids[1]).value(1, "IfQ", 1, 2.0, 1 << 40).dispatch(16)
+            batch.barrier().dispatch(16)
+            batch.bind(program, "twice").buffer(0, ids[2], offset).dispatch(4)
+            context.client.write(submit, bytes(batch))
+            context.client.fsync(submit)
+            expected = bytearray(struct.pack("<Q", 5) * (size // 8))
+            expected[:128] = struct.pack("<16Q", *(5 + 2 * ((1 << 40) + 3 + i) for i in range(16)))
+            expected[2048:3048] = data[:1000]
+            self.assertTrue(bytes(expected) == context.read(ids[1], size), queue)
+            done = []
+            while not done or done[-1].command != WHOLE_BATCH:
+                done += events_of(context.client.read(events))
+            self.assertEqual([0, 1, 2, 4, 9, 11, 14, WHOLE_BATCH], [event.command for event in done])
+            self.assertEqual({0}, {event.status for event in done})
+            for event in done:
+                self.assertLessEqual(event.submitted_ns, event.start_ns)
+                self.assertLessEqual(event.start_ns, event.end_ns)
+            self.assertGreater(done[-1].end_ns, done[-1].start_ns)
+            context.ask(f"free-queue {number}")
+        # Sub-buffers: the part behind the offset was doubled twice, and what was 0 stays 0
+        self.assertEqual(b"0123456789abcdef" * 2, context.read(ids[2], size)[16:48])
+
+    def test_many_kernels_in_a_batch(self):
+        """Each needs what the one before it has made."""
+        context = self.context()
+        program = context.program("""kernel void step_(global uint* x, uint factor, uint add) {
+            x[get_global_id(0)] = x[get_global_id(0)] * factor + add; }""")
+        count, items = 1000, 1024
+        buffer = context.buffer(array.array("I", range(items)).tobytes())
+        factor, offset, took = 1, 0, {}
+        for way in ("one batch", "dispatch"):
+            batch = Batch(1).bind(program, "step_").buffer(0, buffer).value(1, "I", 1664525)
+            begin = time.monotonic()
+            for i in range(count):
+                factor, offset = factor * 1664525 % 2**32, (offset * 1664525 + i) % 2**32
+                if way == "one batch":
+                    batch.value(2, "I", i).dispatch(items)
+                else:
+                    reply = "error EBUSY"
+                    while "EBUSY" in reply:
+                        reply = context.dispatch(f"{program} step_ {items} --args buf:{buffer} u32:1664525 u32:{i}")
+                    self.assertRegex(reply, "^ok ")
+            if way == "one batch":
+                context.client.write(4, bytes(batch))
+            context.client.fsync(4)
+            took[way] = time.monotonic() - begin
+            self.assertEqual([(v * factor + offset) % 2**32 for v in range(items)],
+                             list(array.array("I", context.read(buffer, 4 * items))), way)
+        print(f"\n  {count} kernels: {took['one batch'] * 1e3:.0f} ms in one batch, {took['dispatch'] * 1e3:.0f} ms with dispatch")
+
+    def test_batch_that_is_refused(self):
+        context = self.context()
+        program = context.program("kernel void one(global uint* x, uint v) { x[get_global_id(0)] = v; }")
+        buffer = context.buffer(64)
+        good = Batch(2).fill(buffer, 0, 64, b"abcd")
+        context.client.write(4, bytes(good))
+        for number, bad in enumerate((
+                Batch(1).fill(buffer, 0, 64, b"1234").bind(program, "one").buffer(0, buffer).dispatch(16),
+                Batch(3).bind(program, "one").buffer(0, buffer, 2).value(1, "I", 1).dispatch(4),
+                Batch(4).bind(program, "one").buffer(0, buffer).value(1, "I", 1).dispatch(16, local=(7,)))):
+            with self.assertRaises(gpud.RemoteError, msg=number) as refused:
+                context.client.write(4, bytes(bad))
+            self.assertEqual(errno.EINVAL, refused.exception.code)
+            context.ask("reset", 3)
+        context.client.fsync(4)
+        self.assertEqual(bytes(64), context.read(buffer, 64), "nothing of them has run")
         self.assertIn("state: active\n", context.status())
 
     def test_builds(self):

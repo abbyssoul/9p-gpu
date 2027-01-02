@@ -44,7 +44,7 @@ std::atomic<int> started{0};
 
 struct Observer final : public ContextObserver {
 	void onStarted(GpuContext&) noexcept override { ++started; }
-	void onFinished(GpuContext&, CommandResult const&) noexcept override { ++finished; }
+	void onFinished(GpuContext&, BatchResult const&) noexcept override { ++finished; }
 };
 
 }  // anonymous namespace
@@ -99,25 +99,29 @@ main() {
 		});
 	}
 
+	// One command that finishes, and one for each context that is left when it ends. To submit one allocates
+	auto hang = KernelRun{.nameSize = 4, .global = {1}, .name = {'h', 'a', 'n', 'g'}};
+	auto nap  = KernelRun{.nameSize = 8, .argumentCount = 1, .global = {1}};
+	std::ranges::copy(std::string_view{"sleep_ms"}, nap.name.begin());
+	nap.arguments[0]	= {.size = 4, .value = 200};
+	auto const wasRun	= contexts[0]->run(nap, 1).isOk();
+	auto	   accepted = 0;
+	for (auto const& context : contexts) {
+		accepted += context != contexts[0] && context->run(hang, 1).isOk();
+	}
+
 	failsAllocations  = true;
 	auto const canNot = cannotAllocate();  // Or this would test nothing
 	failures		  = 0;
 
 	auto const wasCopied = contexts[0]->write(buffers[0], 0, wrapMemory(data.data(), Size)).isOk() &&
 						   contexts[0]->read(buffers[0], 0, wrapMemory(found.data(), Size)).isOk() && found == data;
-	// One command that finishes, and one for each context that is left when it ends
-	auto hang = KernelRun{.nameSize = 4, .global = {1}, .name = {'h', 'a', 'n', 'g'}};
-	auto nap  = KernelRun{.nameSize = 8, .argumentCount = 1, .global = {1}};
-	std::ranges::copy(std::string_view{"sleep_ms"}, nap.name.begin());
-	nap.arguments[0]  = {.size = 4, .value = 1};
-	auto const wasRun = contexts[0]->run(nap, 1).isOk();
 	while (wasRun && finished == 0) {
 		std::this_thread::sleep_for(std::chrono::milliseconds{1});
 	}
-	auto accepted = 0;
-	for (auto const& context : contexts) {
-		accepted += context->run(hang, 1).isOk();
-	}
+	failsAllocations = false;
+	accepted += contexts[0]->run(hang, 1).isOk();  // Not before, as it keeps the GPU from all others of its context
+	failsAllocations = true;
 	areToWait.release(Count);
 	std::this_thread::sleep_for(std::chrono::milliseconds{100});
 

@@ -107,11 +107,18 @@ public:
 													 std::string_view options) override;
 	void									   freeProgram(ProgramId program) override;
 
-	Solace::Result<std::unique_ptr<GpuCommand>, Solace::Error> prepare(KernelRun const& kernel) override;
+	Prepared prepare(KernelRun const& kernel) override;
+	Prepared prepare(gpud::command::Copy const& copy) override;
+	Prepared prepare(gpud::command::Fill const& fill) override;
+	Prepared prepare(gpud::command::Write const& write) override;
+	Prepared prepareBarrier() override;
+
+	Solace::Result<std::unique_ptr<GpuQueue>, Solace::Error> makeQueue(bool isOutOfOrder) override;
 
 private:
-	/// @return Beginning of a part of a buffer, or an error if it has no such part.
-	Solace::Result<Solace::byte*, Solace::Error> find(BufferId buffer, std::uint64_t offset, std::uint64_t count);
+	/// @return Beginning of a part of a buffer, which stays, or an error if it has no such part.
+	Solace::Result<std::shared_ptr<Solace::byte>, Solace::Error> find(BufferId buffer, std::uint64_t offset,
+																	  std::uint64_t count);
 
 	MockGpu											_gpu;
 	std::atomic<std::uint64_t>						_usedBytes{0};

@@ -51,6 +51,7 @@ constexpr uint32 MaxContexts = 1024;
 /// What the context needs to know of them is allocated with it.
 constexpr uint32 MaxBuffers	 = 65536;
 constexpr uint32 MaxPrograms = 1024;
+constexpr uint32 MaxQueues	 = 64;  //!< Each is a thread of the worker
 
 /// Memory that one context shares with its worker.
 constexpr uint32 MaxStagingMiB = 1024;
@@ -180,6 +181,9 @@ struct Reader {
 		}
 		if (key.equals("max-programs-per-context")) {
 			return readNumber(value, uint32{1}, MaxPrograms, config.maxPrograms);
+		}
+		if (key.equals("max-queues-per-context")) {
+			return readNumber(value, uint32{1}, MaxQueues, config.maxQueues);
 		}
 		if (key.equals("build-timeout-ms")) {
 			return readNumber(value, MinKernelTimeoutMs, MaxKernelTimeoutMs, config.buildTimeoutMs);

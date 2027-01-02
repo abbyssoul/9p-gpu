@@ -19,7 +19,7 @@
  ******************************************************************************/
 #include "context.hpp"
 #include "contextWaits.hpp"
-#include "gpuFsFixture.hpp"
+#include "queueFixture.hpp"
 
 #include <bit>
 #include <random>
@@ -34,98 +34,6 @@ using namespace std::chrono_literals;
 using Names = std::vector<std::string>;
 
 
-namespace {
-
-class TestQueue : public TestCommands {
-protected:
-	/// A context that is ready, with both files for commands, and "submit".
-	struct Opened {
-		std::unique_ptr<Cloned> context;
-		std::unique_ptr<Ctl>	ctl;
-		std::unique_ptr<Ctl>	queue;
-		File					submit;
-	};
-
-	std::unique_ptr<Opened> openQueue() {
-		auto context = clone();
-		if (!context) {
-			return {};
-		}
-		auto const path	  = context->path;
-		auto	   submit = open(path + "/queue/0/submit", WriteOnly);
-		auto	   ctl	  = openCtl(path);
-		auto	   queue  = openCtl(path + "/queue/0");
-		if (!submit || !ctl || !queue) {
-			return {};
-		}
-		return std::make_unique<Opened>(Opened{mv(context), mv(ctl), mv(queue), submit.moveResult()});
-	}
-
-	/// A request that waits, as the server does it.
-	struct Waiting {
-		std::unique_ptr<kasofs::FileWait> wait;
-		std::unique_ptr<Listener>		  listener = std::make_unique<Listener>();
-
-		bool isOver() const { return listener->calls > 0; }
-	};
-
-	static Waiting prepare(File& file) {
-		auto wait = file.wait(kasofs::WaitKind::Sync);
-		EXPECT_TRUE(wait && *wait) << errorOf(wait);
-		return {.wait = wait ? wait.moveResult() : nullptr};
-	}
-
-	static Waiting beginSync(File& file) {
-		auto waiting = prepare(file);
-		if (waiting.wait) {
-			waiting.wait->start(*waiting.listener);
-		}
-		return waiting;
-	}
-
-	/// @return What the request gets, or -1 if it waits for too long.
-	int finish(File const& file, Waiting& waiting, std::chrono::milliseconds limit = 5s) {
-		auto const end = Clock::now() + limit;
-		while (!waiting.isOver()) {
-			auto const left = std::chrono::duration_cast<std::chrono::milliseconds>(end - Clock::now());
-			if (left <= 0ms || !takeReady(file, left)) {
-				return -1;
-			}
-		}
-		EXPECT_EQ(1, waiting.listener->calls);
-		return errorOf(waiting.wait->take());
-	}
-
-	int sync(File& file) {
-		auto waiting = beginSync(file);
-		return waiting.wait ? finish(file, waiting) : -2;
-	}
-
-	/// The same as sync, for a file that says so before it waits.
-	static int errorOfWait(File& file) { return errorOf(file.wait(kasofs::WaitKind::Sync)); }
-
-	template <typename T>
-	int store(Opened const& context, int buffer, std::vector<T> const& values) {
-		auto file = open(context.context->path + "/mem/" + std::to_string(buffer), ReadWrite);
-		return file ? errorOf((*(*file).share(WriteOnly))->write(0, wrapMemory(values.data(), values.size() * 4)))
-					: errorOf(file);
-	}
-
-	template <typename T>
-	std::vector<T> load(Opened const& context, int buffer, size_t count) {
-		auto values = std::vector<T>(count);
-		auto file	= open(context.context->path + "/mem/" + std::to_string(buffer), ReadWrite);
-		auto read	= (*(*file).share(ReadOnly))->read(0, wrapMemory(values.data(), count * 4));
-		EXPECT_TRUE(read && *read == count * 4);
-		return values;
-	}
-};
-
-constexpr auto Broken = "error ECANCELED the queue is broken, and needs a reset\n";
-
-}  // anonymous namespace
-
-
 TEST_F(TestQueue, hasItsFiles) {
 	beginHonest();
 	mount();
@@ -134,8 +42,8 @@ TEST_F(TestQueue, hasItsFiles) {
 	EXPECT_EQ((Names{"ctl", "status", "mem", "prog", "queue"}), list("ctx/1"));
 	EXPECT_EQ(Names{"0"}, list("ctx/1/queue"));
 	EXPECT_EQ(Names{"0"}, listOneByOne("ctx/1/queue"));
-	EXPECT_EQ((Names{"ctl", "submit"}), list("ctx/1/queue/0"));
-	EXPECT_EQ((Names{"ctl", "submit"}), listOneByOne("ctx/1/queue/0"));
+	EXPECT_EQ((Names{"ctl", "submit", "fence", "events"}), list("ctx/1/queue/0"));
+	EXPECT_EQ((Names{"ctl", "submit", "fence", "events"}), listOneByOne("ctx/1/queue/0"));
 
 	auto ids = std::set<uint64>{(*find("ctx/1/ctl")).attributes.fileId};
 	for (auto const& [name, kind, mode] : {std::tuple{"queue", kasofs::NodeKind::Directory, 0555U},
@@ -157,8 +65,7 @@ TEST_F(TestQueue, hasItsFiles) {
 		}
 	}
 	EXPECT_EQ(5U, ids.size());
-	for (auto const* const name :
-		 {"queue/1", "queue/00", "queue/-0", "queue/", "queue/x", "queue/0/fence", "queue/0/ctl/x"}) {
+	for (auto const* const name : {"queue/1", "queue/00", "queue/-0", "queue/", "queue/x", "queue/0/ctl/x"}) {
 		EXPECT_NE(0, errorOf(find(std::string{"ctx/1/"} + name))) << name;
 	}
 	EXPECT_EQ(EPERM, errorOf(open("ctx/1/queue/0/submit", ReadOnly)));
@@ -239,7 +146,7 @@ TEST_F(TestQueue, tellsWhatFailed) {
 			 std::pair{"dispatch 0 fill 1 --args buf:1 u32:1",
 					   "EINVAL dispatch has to end with a newline, as it could be cut off"},
 			 std::pair{"alloc 1\n", "EINVAL there is no such command"},
-			 std::pair{"cancel\n", "EOPNOTSUPP cancel is not supported yet"},
+			 std::pair{"cancel 1\n", "EINVAL it has to be: cancel"},
 		 }) {
 		EXPECT_EQ(std::string{"error "} + error + "\n", ask(*context->queue, command));
 		EXPECT_EQ(std::string{"last-error: "} + error, lineOf("ctx/1", "last-error"));
@@ -248,9 +155,6 @@ TEST_F(TestQueue, tellsWhatFailed) {
 	EXPECT_EQ("error EINVAL the command is too long\n", ask(*context->queue, std::string(1 << 20, 'a')));
 	EXPECT_EQ("ok 1\n", ask(*context->queue, "dispatch 0 fill 1 --args buf:1 u32:1\n")) << "None of them got a number";
 
-	EXPECT_EQ(EOPNOTSUPP, errorOf(context->submit.write(wrapMemory("x", 1))));
-	EXPECT_FALSE(*context->submit.share(WriteOnly));
-	EXPECT_EQ(0, sync(context->submit)) << "That does not break it";
 	for (auto const* const name : {"ctl", "submit"}) {
 		EXPECT_TRUE(open(std::string{"ctx/1/queue/0/"} + name, WriteOnly, true)) << "As > does";
 	}
@@ -506,12 +410,12 @@ TEST_F(TestQueue, keepsTheFirstError) {
 	}
 
 	auto const begin = [&]() {
-		auto waiting = Waiting{.wait = std::make_unique<CommandWait>(context)};
+		auto waiting = Waiting{.wait = std::make_unique<BatchWait>(context, 0)};
 		waiting.wait->start(*waiting.listener);
 		return waiting;
 	};
 	auto const finishCommand = [&](uint64 number, int32 status) {
-		context->waits().onFinished(gpu, CommandResult{.number = number, .status = status});
+		context->waits().onFinished(gpu, BatchResult{.number = number, .status = status});
 		ready->take();
 	};
 	auto third = begin();
@@ -519,30 +423,22 @@ TEST_F(TestQueue, keepsTheFirstError) {
 	EXPECT_FALSE(third.isOver());
 	finishCommand(2, ENOMEM);
 	EXPECT_FALSE(third.isOver());
-	EXPECT_TRUE(context->waits().isQueueBroken());
-	context->waits().breakQueue(EINVAL);
+	gpu.breakQueue(0, ENOMEM);
+	gpu.breakQueue(0, EINVAL);
 	auto alsoThird = begin();
-	context->waits().resetQueue();
+	EXPECT_EQ(4U, orZero(gpu.resetQueue(0)));
 	auto afterReset = begin();
 	finishCommand(3, EIO);
 	EXPECT_TRUE(third.isOver() && alsoThird.isOver() && afterReset.isOver());
 	EXPECT_EQ(ENOMEM, errorOf(third.wait->take())) << "The first one of its commands";
 	EXPECT_EQ(ENOMEM, errorOf(alsoThird.wait->take())) << "The first one of the queue";
-	EXPECT_EQ(EIO, errorOf(afterReset.wait->take()));
+	EXPECT_EQ(0, errorOf(afterReset.wait->take())) << "What was before the reset does not count";
 
-	context->waits().resetQueue();
-	context->waits().breakQueue(ENOENT);
-	context->waits().breakQueue(EINVAL);
+	gpu.breakQueue(0, ENOENT);
+	gpu.breakQueue(0, EINVAL);
 	auto refused = begin();
 	ready->take();
 	EXPECT_EQ(ENOENT, errorOf(refused.wait->take()));
-
-	context->waits().resetQueue();
-	finishCommand(3, ENOMEM);
-	finishCommand(3, EIO);
-	auto failed = begin();
-	ready->take();
-	EXPECT_EQ(ENOMEM, errorOf(failed.wait->take())) << "Also if two commands have failed";
 }
 
 
@@ -566,13 +462,13 @@ TEST_F(TestQueue, givesUpWhileACommandFails) {
 	auto failures = std::atomic<unsigned>{0};
 	auto failing  = std::thread{[&]() noexcept {
 		while (!isOver) {
-			context->waits().onFinished(gpu, CommandResult{.number = 1, .status = EIO});
+			context->waits().onFinished(gpu, BatchResult{.number = 1, .status = EIO});
 			++failures;
 		}
 	}};
 	auto listener = Waiting{};
 	for (auto i = 0U; i < 50'000 || failures < 50'000; ++i) {
-		auto wait = CommandWait{context};
+		auto wait = BatchWait{context, 0};
 		wait.start(*listener.listener);
 	}
 	isOver = true;

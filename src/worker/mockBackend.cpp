@@ -116,18 +116,24 @@ crash(MockWork const&) {
 	std::abort();
 }
 
+std::uint64_t
+nowNs() noexcept {
+	auto const now = std::chrono::steady_clock::now().time_since_epoch();
+	return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
+}
+
 struct MockKernel {
 	std::string_view name;
 	/// 'v' for a value of 4 bytes. For buffers with such elements: 'r' if it is read, 'w' if it is written, 'b' for
 	/// both
 	std::string_view arguments;
-	void (*function)(MockWork const&);
+	void (*function)(MockWork const&);  //!< Null for one that fails
 };
 
 constexpr auto Kernels = std::array{
 	MockKernel{"vec_add", "rrw", &vecAdd}, MockKernel{"saxpy", "vrb", &saxpy},	  MockKernel{"copy", "rw", &copy},
 	MockKernel{"fill", "wv", &fill},	   MockKernel{"sleep_ms", "v", &sleepMs}, MockKernel{"hang", "", &hang},
-	MockKernel{"crash", "", &crash},
+	MockKernel{"crash", "", &crash},	   MockKernel{"fail", "", nullptr},
 };
 
 constexpr uint64 ElementSize = 4;
@@ -245,12 +251,19 @@ public:
 		: _gpu{gpu}
 		, _kernel{kernel} {}
 
-	Solace::Result<void, Error> run() override {
-		auto const use = MockGpu::Use{_gpu};
+	Solace::Result<void, Error> start(GpuQueue&) override {
+		_times.submitted = nowNs();
+		auto const use	 = MockGpu::Use{_gpu};
+		_times.started	 = nowNs();
+		if (!_kernel.function) {
+			return makeError(GenericError::IO, "mock:fail");
+		}
 		_kernel.function(work);
-
+		_times.ended = nowNs();
 		return Ok();
 	}
+
+	Solace::Result<GpuTimes, Error> finish() override { return Ok(GpuTimes{_times}); }
 
 	MockWork								 work;
 	std::vector<std::shared_ptr<MockBuffer>> buffers;
@@ -258,7 +271,39 @@ public:
 private:
 	MockGpu&		  _gpu;
 	MockKernel const& _kernel;
+	GpuTimes		  _times{};
 };
+
+/// Changes a part of a buffer.
+template <typename Change>
+class MockTransfer final : public GpuCommand {
+public:
+	MockTransfer(MockGpu& gpu, Change&& change)
+		: _gpu{gpu}
+		, _change{mv(change)} {}
+
+	Solace::Result<void, Error> start(GpuQueue&) override {
+		_times.submitted = nowNs();
+		auto const use	 = MockGpu::Use{_gpu};
+		_times.started	 = nowNs();
+		_change();
+		_times.ended = nowNs();
+		return Ok();
+	}
+
+	Solace::Result<GpuTimes, Error> finish() override { return Ok(GpuTimes{_times}); }
+
+private:
+	MockGpu& _gpu;
+	Change	 _change;
+	GpuTimes _times{};
+};
+
+template <typename Change>
+GpuBackend::Prepared
+makeTransfer(MockGpu& gpu, Change&& change) {
+	return Ok(std::unique_ptr<GpuCommand>{std::make_unique<MockTransfer<Change>>(gpu, mv(change))});
+}
 
 }  // anonymous namespace
 
@@ -319,7 +364,7 @@ MockBackend::free(BufferId buffer) {
 }
 
 
-Solace::Result<byte*, Error>
+Solace::Result<std::shared_ptr<byte>, Error>
 MockBackend::find(BufferId buffer, uint64 offset, uint64 count) {
 	auto const found = _buffers.find(buffer);
 	if (found == _buffers.end()) {
@@ -330,22 +375,24 @@ MockBackend::find(BufferId buffer, uint64 offset, uint64 count) {
 		return makeError(GenericError::INVAL, "mock:buffer");
 	}
 
-	return Ok(memory.memory.get() + offset);
+	return Ok(std::shared_ptr<byte>{found->second, memory.memory.get() + offset});
 }
 
 
 MockBackend::Result
 MockBackend::write(BufferId buffer, uint64 offset, MemoryView data) {
 	auto const use = MockGpu::Use{_gpu};
-	return find(buffer, offset, data.size()).then([&](byte* to) { std::memcpy(to, data.begin(), data.size()); });
+	return find(buffer, offset, data.size()).then([&](std::shared_ptr<byte> const& to) {
+		std::memcpy(to.get(), data.begin(), data.size());
+	});
 }
 
 
 MockBackend::Result
 MockBackend::read(BufferId buffer, uint64 offset, MutableMemoryView dest) {
 	auto const use = MockGpu::Use{_gpu};
-	return find(buffer, offset, dest.size()).then([&](byte* from) {
-		std::memcpy(dest.dataAddress(), from, dest.size());
+	return find(buffer, offset, dest.size()).then([&](std::shared_ptr<byte> const& from) {
+		std::memcpy(dest.dataAddress(), from.get(), dest.size());
 	});
 }
 
@@ -412,7 +459,61 @@ MockBackend::freeProgram(ProgramId program) {
 }
 
 
-Solace::Result<std::unique_ptr<GpuCommand>, Error>
+MockBackend::Prepared
+MockBackend::prepare(gpud::command::Copy const& copy) {
+	auto from = find(copy.from, copy.fromOffset, copy.bytes);
+	auto to	  = find(copy.to, copy.toOffset, copy.bytes);
+	if (!from || !to) {
+		return from ? to.moveError() : from.moveError();
+	}
+
+	return makeTransfer(_gpu, [source = *from, dest = *to, bytes = copy.bytes]() noexcept {
+		std::memmove(dest.get(), source.get(), bytes);
+	});
+}
+
+
+MockBackend::Prepared
+MockBackend::prepare(gpud::command::Fill const& fill) {
+	auto to = find(fill.buffer, fill.offset, fill.bytes);
+	if (!to) {
+		return to.moveError();
+	}
+
+	return makeTransfer(_gpu, [dest = *to, bytes = fill.bytes, pattern = fill.pattern]() noexcept {
+		for (uint64 i = 0; i < bytes; i += pattern.size()) {
+			std::memcpy(dest.get() + i, pattern.dataAddress(), pattern.size());
+		}
+	});
+}
+
+
+MockBackend::Prepared
+MockBackend::prepare(gpud::command::Write const& write) {
+	auto to = find(write.buffer, write.offset, write.data.size());
+	if (!to) {
+		return to.moveError();
+	}
+
+	return makeTransfer(
+		_gpu, [dest = *to, data = write.data]() noexcept { std::memcpy(dest.get(), data.dataAddress(), data.size()); });
+}
+
+
+/// Nothing overlaps here anyway.
+MockBackend::Prepared
+MockBackend::prepareBarrier() {
+	return Ok(std::unique_ptr<GpuCommand>{});
+}
+
+
+Solace::Result<std::unique_ptr<GpuQueue>, Error>
+MockBackend::makeQueue(bool) {
+	return Ok(std::make_unique<GpuQueue>());
+}
+
+
+MockBackend::Prepared
 MockBackend::prepare(KernelRun const& kernel) {
 	auto const name	   = std::string_view{kernel.name.data(), kernel.nameSize};
 	auto const found   = std::ranges::find(Kernels, name, &MockKernel::name);
@@ -443,7 +544,7 @@ MockBackend::prepare(KernelRun const& kernel) {
 			if (argument.kind != KernelArgument::Kind::Value || argument.size != sizeof(uint32)) {
 				return makeError(GenericError::INVAL, "mock:argument");
 			}
-			command->work.values.push_back(static_cast<uint32>(argument.value));
+			command->work.values.push_back(static_cast<uint32>(argument.value));  // Its first bytes
 			continue;
 		}
 

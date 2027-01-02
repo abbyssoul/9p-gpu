@@ -31,12 +31,16 @@ import socket
 import ssl
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unittest
 
 from certificates import Certificates
+
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../examples"))
+from batch import WHOLE_BATCH, Batch, events_of  # noqa: E402  pylint: disable=wrong-import-position
 
 DAEMON = os.path.abspath(os.environ["NINEP_GPUD"])
 WORKER = os.path.join(os.path.dirname(DAEMON), "../libexec/9p-gpu/9p-gpu-worker")
@@ -1033,7 +1037,7 @@ class QueueTest(WorkerTest):
         daemon = self.start()
         with self.share() as client:
             number = self.open_queue(client)
-            self.assertEqual(["ctl", "submit"], self.list_of(client, "ctx", number, "queue", "0"))
+            self.assertEqual(["ctl", "events", "fence", "submit"], self.list_of(client, "ctx", number, "queue", "0"))
             a = array.array("f", (i % 1000 for i in range(count)))
             b = array.array("f", (i % 7 for i in range(count)))
             for fid, data in ((11, a), (12, b), (13, None)):
@@ -1045,8 +1049,108 @@ class QueueTest(WorkerTest):
             client.fsync(5)
             found = b"".join(client.transfer(13, [(i, 400000) for i in range(0, 4 * count, 400000)]))
             self.assertTrue(array.array("f", (x + y for x, y in zip(a, b))).tobytes() == found)
-            self.fails(errno.EOPNOTSUPP, client.write, 5, b"9PGQ")
+            self.fails(errno.EINVAL, client.write, 5, b"9PGQ")
             client.fsync(5)
+        self.stop(daemon)
+
+    @staticmethod
+    def nap(number, ms, **options):
+        return bytes(Batch(number, **options).bind(0, "sleep_ms").value(0, "I", ms).dispatch(1))
+
+    def test_batches_sent_together(self):
+        """All numbers at once, and the fsync with them. They run in their order, whatever that of their arrival was."""
+        daemon = self.start()
+        with self.share() as client:
+            number = self.open_queue(client)
+            self.assertEqual("ok 1\n", client.command(2, "alloc 4096"))
+            client.open(3, "ctx", number, "mem", "1", flags=os.O_RDWR)
+            client.open(6, "ctx", number, "queue", "0", "fence")
+            ids = list(range(8))
+            for turn in range(50):
+                random.shuffle(ids)
+                frames = []
+                for i in ids:  # Each writes over what those before it have written
+                    batch = bytes(Batch(8 * turn + i + 1).write(1, 4 * i, struct.pack("<I", turn * 100 + i) * (8 - i)))
+                    frames.append((TWRITE, struct.pack("<IQI", 5, 0, len(batch)) + batch))
+                results = client.send_batch([*frames, (TFSYNC, struct.pack("<II", 5, 0))])
+                self.assertEqual([], [result for result in results.values() if isinstance(result, RemoteError)])
+                self.assertEqual(struct.pack("<8I", *(turn * 100 + i for i in range(8))), client.read(3, 0, 32))
+                self.assertEqual(f"{8 * turn + 8}\n", client.read(6).decode())
+
+            # One of them is wrong, and the answers say which. Those before it have run
+            first = 401
+            frames = [bytes(Batch(first + i).fill(2 if i == 2 else 1, 0, 4, struct.pack("<I", i))) for i in range(4)]
+            results = client.send_batch([(TWRITE, struct.pack("<IQI", 5, 0, len(batch)) + batch) for batch in frames] +
+                                        [(TFSYNC, struct.pack("<II", 5, 0))])
+            codes = [getattr(result, "code", 0) for _, result in sorted(results.items())]
+            self.assertEqual([0, 0, errno.ENOENT], codes[:3])
+            self.assertIn(codes[3], (0, errno.ECANCELED), "before or after that one")
+            self.assertEqual(errno.ENOENT, codes[4])
+            self.assertEqual(1, struct.unpack("<I", client.read(3, 0, 4))[0])
+            self.assertRegex(client.command(4, "reset"), "^ok 40[45]\n$")
+        self.stop(daemon)
+
+    def test_events(self):
+        daemon = self.start()
+        with self.share() as client:
+            number = self.open_queue(client)
+            client.open(6, "ctx", number, "queue", "0", "events")
+            read = (TREAD, struct.pack("<IQI", 6, 0, 4096))
+            reading = client.send_frame(*read)
+            client.send_frame(*read)
+            reply, tag, payload = client.recv_frame()
+            self.assertEqual((RLERROR, errno.EBUSY), (reply, struct.unpack("<I", payload)[0]))
+            self.assertNotEqual(reading, tag)
+            self.assertEqual("9p-gpu 1\n", client.read_text("version"), "others do not wait")
+
+            client.connection.settimeout(0.2)  # It waits for as long as nothing happens
+            self.assertRaises(TimeoutError, client.connection.recv, 1)
+            client.connection.settimeout(DEADLINE)
+            client.send_frame(TWRITE, struct.pack("<IQI", 5, 0, len(self.nap(1, 1))) + self.nap(1, 1))
+            replies = {tag: (reply, payload) for reply, tag, payload in (client.recv_frame(), client.recv_frame())}
+            reply, payload = replies[reading]
+            self.assertEqual(TREAD + 1, reply)
+            (event,) = events_of(payload[4:])
+            self.assertEqual((1, WHOLE_BATCH, 0), event[:3])
+            self.assertGreaterEqual(event.end_ns - event.start_ns, 1_000_000)
+
+            # Given up, and then again
+            reading = client.send_frame(*read)
+            flush = client.send_frame(TFLUSH, struct.pack("<H", reading))
+            self.assertEqual({reading: errno.EINTR, flush: 0}, self.answers(client, 2))
+            client.write(5, self.nap(2, 1, profile=True))
+            done = []
+            while not done or done[-1].command != WHOLE_BATCH:
+                done += events_of(client.read(6))
+            self.assertEqual([(2, 2, 0), (2, WHOLE_BATCH, 0)], [event[:3] for event in done])
+
+            reading = client.send_frame(*read)
+            cancel = client.send_frame(TWRITE, struct.pack("<IQI", 4, 0, 6) + b"cancel")
+            self.assertEqual({reading: errno.ECANCELED, cancel: 0}, self.answers(client, 2))
+            reading = client.send_frame(*read)
+            client.send_frame(TWRITE, struct.pack("<IQI", 2, 0, 7) + b"destroy")
+            found = {tag: payload for _, tag, payload in (client.recv_frame(), client.recv_frame())}
+            self.assertEqual(struct.pack("<I", 0), found[reading], "the end of the file")
+        self.stop(daemon)
+
+    def test_several_queues(self):
+        daemon = self.start("max-queues-per-context: 2\n")
+        with self.share() as client:
+            number = self.open_queue(client)
+            self.assertEqual("ok 1\n", client.command(2, "queue"))
+            self.assertEqual("error ENOSPC max-queues-per-context\n", client.command(2, "queue"))
+            self.assertEqual(["0", "1"], self.list_of(client, "ctx", number, "queue"))
+            client.open(6, "ctx", number, "queue", "1", "submit", flags=os.O_WRONLY)
+            client.write(6, self.nap(2, 1))  # It waits for the first one, and the other queue does not
+            self.fails(errno.EINVAL, client.fsync, 6)
+            client.write(5, self.nap(1, 1))
+            client.fsync(5)
+            self.assertEqual("error EBUSY it has batches that are not done\n", client.command(2, "free-queue 1"))
+            client.write(6, self.nap(1, 1))
+            client.fsync(6)
+            self.assertEqual("ok\n", client.command(2, "free-queue 1"))
+            self.assertEqual(["0"], self.list_of(client, "ctx", number, "queue"))
+            self.fails(errno.ENOENT, client.fsync, 6)
         self.stop(daemon)
 
     def test_programs(self):

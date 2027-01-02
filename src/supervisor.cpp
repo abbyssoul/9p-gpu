@@ -41,7 +41,7 @@ namespace {
 constexpr std::chrono::milliseconds LimitsPace{50};
 
 /// How often to read at once from one worker. An honest one never has more messages under way, and one error can come.
-constexpr int MaxMessages = worker::MaxRequests + worker::MaxCommands + 1;
+constexpr int MaxMessages = worker::MaxRequests + worker::MaxBatches + 1;
 
 /// Marks the address of a context in an event that is about its process, and not its socket.
 constexpr uint64 OfProcess = 1;
@@ -56,6 +56,12 @@ isUnused(uint64 value) noexcept {
 constexpr bool
 isPossibleStatus(int32 status) noexcept {
 	return status == 0 || status == EIO || status == ENOENT || status == ENOMEM || status == EINVAL;
+}
+
+/// Zeros mean that nobody knows.
+constexpr bool
+isPossibleTime(BatchResult const& result) noexcept {
+	return result.submittedNs <= result.startNs && result.startNs <= result.endNs;
 }
 
 }  // anonymous namespace
@@ -473,15 +479,22 @@ Supervisor::accept(GpuContext& context, worker::Message const& message) noexcept
 		return std::ranges::all_of(message.values, isUnused) && isPossibleStatus(message.status) &&
 			   context.answer(message.request, message.status);
 	}
-	if (message.kind == worker::MessageKind::Finished) {
-		auto const result = CommandResult{
-			.status	 = message.status,
-			.startNs = message.values[0],
-			.endNs	 = message.values[1],
+	if (message.kind == worker::MessageKind::Finished || message.kind == worker::MessageKind::Profiled) {
+		auto const isBatch = message.kind == worker::MessageKind::Finished;
+		auto const command = message.values[3];
+		auto const result  = BatchResult{
+			.status		 = message.status,
+			.submittedNs = message.values[0],
+			.startNs	 = message.values[1],
+			.endNs		 = message.values[2],
 		};
-		return std::all_of(message.values.begin() + 2, message.values.end(), isUnused) &&
-			   isPossibleStatus(message.status) && result.startNs <= result.endNs &&
-			   context.finishCommand(message.request, result);
+		auto const isCanceled = isBatch && message.status == ECANCELED;
+		if (!isUnused(message.values[4]) || !isPossibleTime(result) ||
+			(!isPossibleStatus(message.status) && !isCanceled)) {
+			return false;
+		}
+		return isBatch ? isUnused(command) && context.finishBatch(message.request, result)
+					   : context.reportCommand(message.request, result, command);
 	}
 	if (message.kind != worker::MessageKind::Ready || context._supervised.isStartAnswered) {
 		return false;
@@ -533,7 +546,7 @@ Supervisor::finish(GpuContext& context, Clock::time_point now) noexcept {
 	}
 	answerStart(context);
 	context.abandonRequests();
-	context.failCommands();
+	context.failBatches();
 }
 
 
@@ -590,9 +603,9 @@ Supervisor::lookAtAll(Clock::time_point now) noexcept {
 		}
 		using Waiting	   = GpuContext::Waiting;
 		auto const waiting = context->waiting();
-		if (waiting.commandSince != Waiting::Never) {  // First: a kernel that hangs also holds up requests
+		if (waiting.batchSince != Waiting::Never) {  // First: a kernel that hangs also holds up requests
 			_hasLimits = true;
-			if (now - waiting.commandSince >= _limits.command) {
+			if (now - waiting.batchSince >= _limits.command) {
 				context->end(EndReason::KernelTimeout);
 			}
 		}

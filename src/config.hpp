@@ -92,6 +92,7 @@ struct Config {
 	// For each context
 	Solace::uint32 maxBuffers{256};  //!< "max-buffers-per-context"
 	Solace::uint32 maxPrograms{64};  //!< "max-programs-per-context"
+	Solace::uint32 maxQueues{4};  //!< "max-queues-per-context"
 	Solace::uint32 stagingMiB{32};
 	Solace::uint32 kernelTimeoutMs{10000};  //!< "kernel-timeout-ms", for each command of a queue
 	Solace::uint32 buildTimeoutMs{60000};  //!< "build-timeout-ms"

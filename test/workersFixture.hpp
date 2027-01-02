@@ -140,6 +140,19 @@ errorOf(Result<T> const& result) {
 	return result ? 0 : result.getError().value();
 }
 
+/// The number that an operation has returned, or 0 if it has failed.
+inline Solace::uint64
+orZero(Result<Solace::uint64> const& number) {
+	return number ? *number : 0;
+}
+
+/// Number of the last batch that a queue has accepted.
+inline Solace::uint64
+lastBatch(std::shared_ptr<GpuContext> const& context, QueueId queue = 0) {
+	auto const info = context->queueInfo(queue);
+	return info ? (*info).lastAccepted : 0;
+}
+
 
 inline KernelArgument
 bufferOf(BufferId buffer, Solace::uint64 offset = 0) {

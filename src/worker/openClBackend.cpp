@@ -90,40 +90,135 @@ devicesOf(OpenCl const& cl, cl_platform_id platform) {
 
 namespace gpud::worker {
 
-/// A kernel of its own for each command, as arguments belong to the kernel.
-class ClCommand final : public GpuCommand {
+/// Where commands of a batch go.
+class ClQueue final : public GpuQueue {
 public:
-	ClCommand(OpenClBackend& backend, ClKernel&& kernel) noexcept
-		: _backend{backend}
-		, _kernel{mv(kernel)} {}
+	ClQueue(OpenCl const& cl, cl_command_queue queue) noexcept
+		: _cl{cl}
+		, _queue{queue} {}
 
-	Solace::Result<void, Error> run() override {
-		auto	   event = cl_event{nullptr};
-		auto const error =
-			_backend._cl.clEnqueueNDRangeKernel(_backend._commands, _kernel.get(), dimensions, offset.data(),
-												global.data(), hasLocal ? local.data() : nullptr, 0, nullptr, &event);
-		auto const result = error == CL_SUCCESS ? _backend.waitFor(event) : error;
-		if (result != CL_SUCCESS) {
-			return _backend.fail(result);
+	~ClQueue() override { _cl.clReleaseCommandQueue(_queue); }
+
+	ClQueue(ClQueue const&)				= delete;
+	ClQueue& operator= (ClQueue const&) = delete;
+
+	void flush() noexcept override { _cl.clFlush(_queue); }
+
+	cl_command_queue get() const noexcept { return _queue; }
+
+private:
+	OpenCl const&		   _cl;
+	cl_command_queue const _queue;
+};
+
+
+/// What all commands have in common: an event tells when they are done.
+class ClWork : public GpuCommand {
+public:
+	explicit ClWork(OpenClBackend& backend) noexcept
+		: _backend{backend} {}
+
+	~ClWork() override {
+		if (_event) {
+			_backend._cl.clReleaseEvent(_event);
 		}
+	}
 
+	ClWork(ClWork const&)			  = delete;
+	ClWork& operator= (ClWork const&) = delete;
+
+	Solace::Result<void, Error> start(GpuQueue& queue) final {
+		if (auto const error = enqueue(static_cast<ClQueue&>(queue).get(), &_event); error != CL_SUCCESS) {
+			_event = nullptr;
+			return _backend.fail(error);
+		}
 		return Ok();
 	}
 
-	cl_kernel kernel() const noexcept { return _kernel.get(); }
+	Solace::Result<GpuTimes, Error> finish() final {
+		if (auto const error = _backend._cl.clWaitForEvents(1, &_event); error != CL_SUCCESS) {
+			return _backend.fail(error);
+		}
+		auto const time = [this](cl_profiling_info what) noexcept {
+			auto value = cl_ulong{0};
+			return _backend._cl.clGetEventProfilingInfo(_event, what, sizeof(value), &value, nullptr) == CL_SUCCESS
+					   ? uint64{value}
+					   : 0;
+		};
+		auto const started = time(CL_PROFILING_COMMAND_START);
+		auto const ended   = time(CL_PROFILING_COMMAND_END);
+		if (started == 0 || ended < started) {  // Some drivers do not know it
+			return Ok(GpuTimes{});
+		}
+		return Ok(GpuTimes{std::min(time(CL_PROFILING_COMMAND_SUBMIT), started), started, ended});
+	}
 
-	cl_uint								   dimensions{1};
-	std::array<size_t, 3>				   offset{};
-	std::array<size_t, 3>				   global{};
-	std::array<size_t, 3>				   local{};
-	bool								   hasLocal{false};
-	std::vector<std::shared_ptr<ClBuffer>> buffers;
-	std::vector<ClMemory>				   parts;  //!< Sub-buffers. They go before their buffers
+	std::vector<std::shared_ptr<ClBuffer>> buffers;  //!< That it uses
+
+protected:
+	virtual cl_int enqueue(cl_command_queue queue, cl_event* event) noexcept = 0;
+
+	OpenCl const& cl() const noexcept { return _backend._cl; }
 
 private:
 	OpenClBackend& _backend;
-	ClKernel	   _kernel;
+	cl_event	   _event{nullptr};
 };
+
+
+/// A kernel of its own for each command, as arguments belong to the kernel.
+class ClCommand final : public ClWork {
+public:
+	ClCommand(OpenClBackend& backend, ClKernel&& kernel) noexcept
+		: ClWork{backend}
+		, _kernel{mv(kernel)} {}
+
+	cl_kernel kernel() const noexcept { return _kernel.get(); }
+
+	cl_uint				  dimensions{1};
+	std::array<size_t, 3> offset{};
+	std::array<size_t, 3> global{};
+	std::array<size_t, 3> local{};
+	bool				  hasLocal{false};
+	std::vector<ClMemory> parts;  //!< Sub-buffers. They go before their buffers
+
+private:
+	cl_int enqueue(cl_command_queue queue, cl_event* event) noexcept override {
+		return cl().clEnqueueNDRangeKernel(queue, _kernel.get(), dimensions, offset.data(), global.data(),
+										   hasLocal ? local.data() : nullptr, 0, nullptr, event);
+	}
+
+	ClKernel _kernel;
+};
+
+
+/// Any other command, which is one call.
+template <typename Enqueue>
+class ClCall final : public ClWork {
+public:
+	ClCall(OpenClBackend& backend, Enqueue const& function) noexcept
+		: ClWork{backend}
+		, _enqueue{function} {}
+
+private:
+	cl_int enqueue(cl_command_queue queue, cl_event* event) noexcept override { return _enqueue(cl(), queue, event); }
+
+	Enqueue const _enqueue;
+};
+
+
+namespace {
+
+template <typename Enqueue>
+GpuBackend::Prepared
+makeCall(OpenClBackend& backend, std::vector<std::shared_ptr<ClBuffer>> buffers, Enqueue const& enqueue) {
+	auto made	  = std::make_unique<ClCall<Enqueue>>(backend, enqueue);
+	made->buffers = mv(buffers);
+
+	return Ok(std::unique_ptr<GpuCommand>{mv(made)});
+}
+
+}  // anonymous namespace
 
 }  // namespace gpud::worker
 
@@ -165,7 +260,7 @@ OpenClBackend::prepareDevice() noexcept {
 	if (error != CL_SUCCESS) {
 		return false;
 	}
-	for (auto* const queue : {&_transfers, &_commands}) {
+	for (auto* const queue : {&_transfers, &_probes}) {
 		*queue = _cl.clCreateCommandQueue(_context, _device, 0, &error);
 		if (error != CL_SUCCESS) {
 			return false;
@@ -264,7 +359,7 @@ OpenClBackend::fail(cl_int error) noexcept {
 	constexpr cl_uint Zero	= 0;
 	auto			  event = cl_event{nullptr};
 	auto const		  isQueued =
-		_cl.clEnqueueFillBuffer(_commands, _probe, &Zero, sizeof(Zero), 0, sizeof(Zero), 0, nullptr, &event);
+		_cl.clEnqueueFillBuffer(_probes, _probe, &Zero, sizeof(Zero), 0, sizeof(Zero), 0, nullptr, &event);
 	if (isQueued != CL_SUCCESS || waitFor(event) != CL_SUCCESS) {
 		::_exit(DeviceLost);
 	}
@@ -342,7 +437,7 @@ OpenClBackend::free(BufferId buffer) {
 }
 
 
-Solace::Result<ClBuffer const*, Error>
+Solace::Result<std::shared_ptr<ClBuffer>, Error>
 OpenClBackend::find(BufferId buffer, uint64 offset, uint64 count) const noexcept {
 	auto const found = _buffers.find(buffer);
 	if (found == _buffers.end()) {
@@ -352,7 +447,7 @@ OpenClBackend::find(BufferId buffer, uint64 offset, uint64 count) const noexcept
 		return makeError(GenericError::INVAL, "opencl:buffer");
 	}
 
-	return Ok(static_cast<ClBuffer const*>(found->second.get()));
+	return Ok(std::shared_ptr<ClBuffer>{found->second});
 }
 
 
@@ -486,10 +581,11 @@ OpenClBackend::setArgument(ClCommand& command, cl_uint index, KernelArgument con
 	auto error = cl_int{CL_SUCCESS};
 	switch (argument.kind) {
 	case KernelArgument::Kind::Value:
-		if (argument.size == 0 || argument.size > sizeof(argument.value)) {
+		if (argument.size == 0 || (!argument.data && argument.size > sizeof(argument.value))) {
 			return makeError(GenericError::INVAL, "opencl:argument");
 		}
-		error = _cl.clSetKernelArg(command.kernel(), index, argument.size, &argument.value);
+		error =
+			_cl.clSetKernelArg(command.kernel(), index, argument.size, argument.data ? argument.data : &argument.value);
 		break;
 	case KernelArgument::Kind::Local:
 		if (argument.value == 0) {
@@ -528,7 +624,83 @@ OpenClBackend::setArgument(ClCommand& command, cl_uint index, KernelArgument con
 }
 
 
-Solace::Result<std::unique_ptr<GpuCommand>, Error>
+Solace::Result<std::unique_ptr<GpuQueue>, Error>
+OpenClBackend::makeQueue(bool isOutOfOrder) {
+	auto error = cl_int{CL_SUCCESS};
+	auto flags = cl_command_queue_properties{CL_QUEUE_PROFILING_ENABLE};
+	if (isOutOfOrder) {
+		flags |= CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE;
+	}
+	auto* queue = _cl.clCreateCommandQueue(_context, _device, flags, &error);
+	if (error != CL_SUCCESS && isOutOfOrder) {  // Commands may overlap, and need not
+		queue = _cl.clCreateCommandQueue(_context, _device, CL_QUEUE_PROFILING_ENABLE, &error);
+	}
+	if (error != CL_SUCCESS) {
+		return fail(error);
+	}
+
+	return Ok(std::unique_ptr<GpuQueue>{std::make_unique<ClQueue>(_cl, queue)});
+}
+
+
+OpenClBackend::Prepared
+OpenClBackend::prepare(gpud::command::Copy const& copy) {
+	auto from = find(copy.from, copy.fromOffset, copy.bytes);
+	auto to	  = find(copy.to, copy.toOffset, copy.bytes);
+	if (!from || !to) {
+		return from ? to.moveError() : from.moveError();
+	}
+
+	return makeCall(*this, {*from, *to},
+					[copy, source = (*from)->memory.get(),
+					 dest = (*to)->memory.get()](OpenCl const& cl, cl_command_queue queue, cl_event* event) noexcept {
+						return cl.clEnqueueCopyBuffer(queue, source, dest, copy.fromOffset, copy.toOffset, copy.bytes,
+													  0, nullptr, event);
+					});
+}
+
+
+OpenClBackend::Prepared
+OpenClBackend::prepare(gpud::command::Fill const& fill) {
+	auto to = find(fill.buffer, fill.offset, fill.bytes);
+	if (!to) {
+		return to.moveError();
+	}
+
+	return makeCall(
+		*this, {*to},
+		[fill, dest = (*to)->memory.get()](OpenCl const& cl, cl_command_queue queue, cl_event* event) noexcept {
+			return cl.clEnqueueFillBuffer(queue, dest, fill.pattern.dataAddress(), fill.pattern.size(), fill.offset,
+										  fill.bytes, 0, nullptr, event);
+		});
+}
+
+
+OpenClBackend::Prepared
+OpenClBackend::prepare(gpud::command::Write const& write) {
+	auto to = find(write.buffer, write.offset, write.data.size());
+	if (!to) {
+		return to.moveError();
+	}
+
+	return makeCall(
+		*this, {*to},
+		[write, dest = (*to)->memory.get()](OpenCl const& cl, cl_command_queue queue, cl_event* event) noexcept {
+			return cl.clEnqueueWriteBuffer(queue, dest, CL_FALSE, write.offset, write.data.size(),
+										   write.data.dataAddress(), 0, nullptr, event);
+		});
+}
+
+
+OpenClBackend::Prepared
+OpenClBackend::prepareBarrier() {
+	return makeCall(*this, {}, [](OpenCl const& cl, cl_command_queue queue, cl_event* event) noexcept {
+		return cl.clEnqueueBarrierWithWaitList(queue, 0, nullptr, event);
+	});
+}
+
+
+OpenClBackend::Prepared
 OpenClBackend::prepare(KernelRun const& kernel) {
 	auto const name	 = std::string{kernel.name.data(), kernel.nameSize};
 	auto	   error = cl_int{CL_SUCCESS};

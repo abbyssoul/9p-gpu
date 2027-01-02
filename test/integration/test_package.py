@@ -160,7 +160,8 @@ class ManualTest(gpud.DaemonTest):
             f"listen: unix:{self.socket_path}\nauth: local\n{text}"))
         self.assertEqual(0, done.returncode, done)
         header = text_of(os.path.join(ROOT, "src/config.hpp"))
-        for value, member in ((16, "maxContexts"), (256, "maxBuffers"), (64, "maxPrograms"), (32, "stagingMiB"),
+        for value, member in ((16, "maxContexts"), (256, "maxBuffers"), (64, "maxPrograms"), (4, "maxQueues"),
+                              (32, "stagingMiB"),
                               (10000, "kernelTimeoutMs"), (60000, "buildTimeoutMs"), (16, "maxClients"), (512, "memoryMiB")):
             self.assertIn(f"{member}{{{value}}};", header)
             self.assertRegex(text, rf"(?m)^[a-z-]+: {value}$")

@@ -83,15 +83,20 @@ enum class MessageKind : std::uint16_t {
 	/// text about it, which is at the beginning of the shared memory. Nothing else is there yet.
 	Ready = 1,
 	Done  = 2,  //!< From the worker, once for each request, with its status
-	/// From the worker, once for each command that it has accepted, in their order, with its status. The number is that
-	/// of its Run. Values: when it began and ended, in ns of any clock, or zeros.
+	/// From the worker, once for each batch that it has accepted, with its status. Those of a queue finish in the order
+	/// of their numbers. The request is that of its Submit. Values: when the driver got it, and when it began and
+	/// ended, in ns of any clock, or zeros.
 	Finished = 3,
+	/// The same for one command of a batch with BatchHeader::Profile, before that. The last value is its index.
+	Profiled = 4,
 
 	Allocate = 16,  //!< Buffer, bytes, BufferAccess. It contains zeros
 	Free	 = 17,  //!< Buffer
 	Write	 = 18,  //!< Buffer, offset in it, bytes, offset in the shared memory
 	Read	 = 19,  //!< The same. The data is in the shared memory when it is done
-	Run = 20,  //!< Zeros, size of a KernelRun, and its offset in the shared memory. It is done when it was accepted
+	/// Queue, number of a batch in it, bytes, and their offset in the shared memory. It is done when it was accepted.
+	/// It begins once all with lower numbers are over, or were given up.
+	Submit = 20,
 
 	// Of a program. The last value says how often its source was emptied: one that is higher than before empties it
 	WriteSource = 21,  //!< Program, offset in its source, bytes, offset in the shared memory
@@ -100,11 +105,19 @@ enum class MessageKind : std::uint16_t {
 	/// there. Others are answered meanwhile.
 	Build		= 23,
 	FreeProgram = 24,  //!< Program. Commands keep what they need of it
+
+	// The queue 0 is there from the start
+	MakeQueue = 25,  //!< Queue, and 1 if commands of a batch may overlap
+	FreeQueue = 26,  //!< Queue. It has no batches
+	/// Queue, and a number. Such a batch was refused and will not come: those after it are not run.
+	SkipBatch = 27,
+	/// Queue, and a number. From this on, batches have nothing to do with what was before. Missing ones were given up.
+	ResetQueue = 28,
 };
 
 struct Message {
 	static constexpr std::uint32_t Magic   = 0x57475039;  //!< "9PGW"
-	static constexpr std::uint16_t Version = 3;
+	static constexpr std::uint16_t Version = 4;
 
 	std::uint32_t				 magic{Magic};
 	std::uint16_t				 version{Version};
@@ -117,9 +130,10 @@ struct Message {
 
 static_assert(sizeof(Message) == 64 && std::is_trivially_copyable_v<Message>);
 
-/// Most messages that can be under way in one direction. A socket of Linux has room for more, so sending never waits.
+/// Most messages that can be under way to the worker. A socket of Linux has room for more, so sending never waits.
 constexpr int MaxRequests = 128;
-constexpr int MaxCommands = 64;
+/// Most batches of a context that are not done.
+constexpr int MaxBatches = 64;
 
 /// The shared memory is divided into places of this size. A request uses one at most, and from its beginning.
 constexpr std::uint64_t PlaceSize = 1024 * 1024;
@@ -134,7 +148,7 @@ enum class BufferAccess : std::uint64_t {
 struct KernelArgument {
 	enum class Kind : std::uint32_t {
 		Buffer = 1,  //!< Its number, and where the kernel's view of it begins
-		Value  = 2,  //!< The first bytes of value, as many as size says
+		Value  = 2,  //!< As many bytes as size says, at data, or if that is null the first ones of value
 		Local  = 3,  //!< As many bytes of memory as value says, for each group
 	};
 
@@ -142,9 +156,10 @@ struct KernelArgument {
 	std::uint32_t size{0};
 	std::uint64_t value{0};
 	std::uint64_t offset{0};
+	void const*	  data{nullptr};
 };
 
-/// A kernel to run, with its arguments. It is too large for a message, so it goes through the shared memory.
+/// A kernel to run, with its arguments.
 struct KernelRun {
 	static constexpr std::size_t MaxName	  = 256;
 	static constexpr std::size_t MaxArguments = 128;
@@ -160,8 +175,6 @@ struct KernelRun {
 	std::array<char, MaxName>				 name{};
 	std::array<KernelArgument, MaxArguments> arguments{};
 };
-
-static_assert(sizeof(KernelRun) <= 4096 && std::is_trivially_copyable_v<KernelRun>);
 
 enum class BuildFormat : std::uint32_t {
 	OpenClC = 1,

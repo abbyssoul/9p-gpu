@@ -44,7 +44,7 @@ struct Pending {
 struct Finisher final : public ContextObserver {
 	void onStarted(GpuContext&) noexcept override { ++started; }
 
-	void onFinished(GpuContext&, CommandResult const& result) noexcept override {
+	void onFinished(GpuContext&, BatchResult const& result) noexcept override {
 		++finished;
 		if (result.tag != 0) {
 			auto& pending  = *reinterpret_cast<Pending*>(result.tag);

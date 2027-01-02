@@ -19,6 +19,9 @@
 
 #include <solace/posixErrorDomain.hpp>
 
+#include <algorithm>
+#include <cerrno>
+#include <cstring>
 #include <utility>
 
 #include <sys/eventfd.h>
@@ -71,6 +74,32 @@ ReadyWaits::next() noexcept {
 }
 
 
+/////////////////////////////////////////////////////////////
+/// What the supervisor tells
+/////////////////////////////////////////////////////////////
+
+void
+QueueWaits::add(QueueEvent const& event) noexcept {
+	if (!_events.empty()) {
+		_events[_eventCount % _events.size()] = event;
+		++_eventCount;
+	}
+}
+
+
+ContextWaits::ContextWaits(std::shared_ptr<ReadyWaits> ready)
+	: _ready{mv(ready)} {
+	_queues.emplace(0, std::make_shared<QueueWaits>());
+}
+
+
+QueueWaits*
+ContextWaits::find(QueueId queue) const noexcept {
+	auto const found = _queues.find(queue);
+	return found != _queues.end() ? found->second.get() : nullptr;
+}
+
+
 void
 ContextWaits::onStarted(GpuContext&) noexcept {
 	{
@@ -86,25 +115,47 @@ ContextWaits::onStarted(GpuContext&) noexcept {
 }
 
 
-/// Also called for each command that ends with the context. So no wait is left then.
+namespace {
+
+QueueEvent
+makeEvent(BatchResult const& result, uint32 command) noexcept {
+	return {result.number,
+			static_cast<uint32>(command),
+			static_cast<uint32>(result.status),
+			result.submittedNs,
+			result.startNs,
+			result.endNs};
+}
+
+}  // anonymous namespace
+
+
+/// Also called for each batch that ends with the context. So no wait for batches is left then.
 void
-ContextWaits::onFinished(GpuContext&, CommandResult const& result) noexcept {
+ContextWaits::onFinished(GpuContext&, BatchResult const& result) noexcept {
 	auto isAnyOver = false;
 	{
-		auto const lock = std::lock_guard{_ready->_mutex};
-		_lastFinished	= result.number;
+		auto const	lock  = std::lock_guard{_ready->_mutex};
+		auto* const queue = find(result.queue);
+		if (!queue) {
+			return;
+		}
+		queue->_lastFinished = result.number;
+		queue->add(makeEvent(result, QueueEvent::WholeBatch));
 		if (result.status != 0) {
-			if (_queueError == 0) {
-				_queueError = result.status;
-			}
-			for (auto* const wait : _forCommands) {  // All of them wait for this one too
-				if (wait->_error == 0) {
+			for (auto* const wait : queue->_forBatches) {  // All of them wait for this one too
+				if (wait->_error == 0 && result.number >= wait->_firstBatch) {
 					wait->_error = result.status;
 				}
 			}
 		}
-		while (!_forCommands.empty() && _forCommands.front()->_command <= _lastFinished) {
-			_forCommands.front()->moveTo(_ready->_ready);
+		auto& waits = queue->_forBatches;
+		while (!waits.empty() && waits.front()->_lastBatch <= result.number) {
+			waits.front()->moveTo(_ready->_ready);
+			isAnyOver = true;
+		}
+		while (!queue->_forEvents.empty()) {
+			queue->_forEvents.front()->moveTo(_ready->_ready);
 			isAnyOver = true;
 		}
 	}
@@ -114,28 +165,161 @@ ContextWaits::onFinished(GpuContext&, CommandResult const& result) noexcept {
 }
 
 
+/// Readers learn of it with the batch: to wake them for each of thousands would take longer than the commands.
 void
-ContextWaits::breakQueue(int32 error) noexcept {
+ContextWaits::onProfiled(GpuContext&, BatchResult const& result, uint32 command) noexcept {
 	auto const lock = std::lock_guard{_ready->_mutex};
-	if (_queueError == 0) {
-		_queueError = error;
+	if (auto* const queue = find(result.queue)) {
+		queue->add(makeEvent(result, command));
 	}
 }
 
 
 void
-ContextWaits::resetQueue() noexcept {
-	auto const lock = std::lock_guard{_ready->_mutex};
-	_queueError		= 0;
+ContextWaits::endAll(QueueWaits& queue) noexcept {
+	queue._isOver = true;
+	for (auto* const list : {&queue._forBatches, &queue._forEvents}) {
+		while (!list->empty()) {
+			list->front()->moveTo(_ready->_ready);
+		}
+	}
 }
 
 
-bool
-ContextWaits::isQueueBroken() const noexcept {
-	auto const lock = std::lock_guard{_ready->_mutex};
-	return _queueError != 0;
+void
+ContextWaits::onEnded(GpuContext&) noexcept {
+	{
+		auto const lock = std::lock_guard{_ready->_mutex};
+		for (auto const& [id, queue] : _queues) {
+			endAll(*queue);
+		}
+	}
+	_ready->signal();
 }
 
+
+void
+ContextWaits::onQueueMade(QueueId queue) {
+	auto made = std::make_shared<QueueWaits>();
+
+	auto const lock = std::lock_guard{_ready->_mutex};
+	_queues.emplace(queue, mv(made));
+}
+
+
+void
+ContextWaits::onQueueFreed(QueueId queue) noexcept {
+	auto last = std::shared_ptr<QueueWaits>{};  // Destroyed without the mutex
+	{
+		auto const lock	 = std::lock_guard{_ready->_mutex};
+		auto const found = _queues.find(queue);
+		if (found == _queues.end()) {
+			return;
+		}
+		endAll(*found->second);  // Its lists are empty now, and so nobody is left who has to find them
+		last = mv(found->second);
+		_queues.erase(found);
+	}
+	_ready->signal();
+}
+
+
+uint64
+ContextWaits::lastFinished(QueueId queue) const noexcept {
+	auto const		  lock	= std::lock_guard{_ready->_mutex};
+	auto const* const found = find(queue);
+
+	return found ? found->_lastFinished : 0;
+}
+
+
+void
+ContextWaits::cancel(QueueId queue) noexcept {
+	{
+		auto const	lock  = std::lock_guard{_ready->_mutex};
+		auto* const found = find(queue);
+		if (!found) {
+			return;
+		}
+		for (auto* const list : {&found->_forBatches, &found->_forEvents}) {
+			while (!list->empty()) {
+				auto& wait	= *list->front();
+				wait._error = ECANCELED;
+				wait.moveTo(_ready->_ready);
+			}
+		}
+	}
+	_ready->signal();
+}
+
+
+/////////////////////////////////////////////////////////////
+/// Events
+/////////////////////////////////////////////////////////////
+
+std::shared_ptr<EventReader>
+ContextWaits::openEvents(QueueId queue) {
+	auto ring = std::vector<QueueEvent>(QueueWaits::KeptEvents);  // Without the mutex. Mostly, somebody reads them
+
+	auto const lock	 = std::lock_guard{_ready->_mutex};
+	auto const found = _queues.find(queue);
+	if (found == _queues.end()) {
+		return nullptr;
+	}
+	auto& own	 = *found->second;
+	auto  reader = std::make_shared<EventReader>(_ready, found->second, own._eventCount);
+	if (own._events.empty()) {
+		own._events.swap(ring);
+	}
+
+	return reader;
+}
+
+
+gpud::Result<Optional<uint64>>
+EventReader::read(uint64 offset, MutableMemoryView dest) {
+	auto const room = dest.size() / sizeof(QueueEvent);
+	if (room == 0) {
+		return makeError(GenericError::INVAL, "events:count");
+	}
+	auto const wasShort = _endsAt && *_endsAt == offset;
+	_endsAt				= none;
+	if (wasShort) {
+		return Ok(Optional<uint64>{uint64{0}});
+	}
+
+	auto* to	= static_cast<byte*>(dest.dataAddress());
+	auto  count = uint64{0};
+	{
+		auto const	lock   = std::lock_guard{_ready->_mutex};
+		auto const& events = _queue->_events;
+		if (_queue->_eventCount - _position > events.size()) {
+			auto const missed = QueueEvent{.batch = _queue->_lastFinished, .status = EOVERFLOW};
+			std::memcpy(to, &missed, sizeof(missed));
+			_position = _queue->_eventCount;
+			count	  = 1;
+		} else {
+			for (; count < room && _position < _queue->_eventCount; ++count, ++_position) {
+				std::memcpy(to + count * sizeof(QueueEvent), &events[_position % events.size()], sizeof(QueueEvent));
+			}
+		}
+		if (count == 0) {
+			return Ok(_queue->_isOver ? Optional<uint64>{uint64{0}} : Optional<uint64>{});
+		}
+	}
+
+	auto const bytes = count * sizeof(QueueEvent);
+	if (bytes < dest.size()) {
+		_endsAt = offset + bytes;
+	}
+
+	return Ok(Optional<uint64>{bytes});
+}
+
+
+/////////////////////////////////////////////////////////////
+/// Waits
+/////////////////////////////////////////////////////////////
 
 ContextWait::ContextWait(std::shared_ptr<Context> context)
 	: _context{mv(context)} {}
@@ -181,11 +365,23 @@ ContextWait::leave() noexcept {
 
 
 ReadyWaits::List*
-ContextWait::waitForCommands(ContextWaits& waits, uint64 last) noexcept {
-	_command = last;
-	_error	 = waits._queueError;
+ContextWait::waitForBatches(ContextWaits& waits, QueueId queue) noexcept {
+	auto const	info  = _context->gpu().queueInfo(queue);
+	auto* const found = waits.find(queue);
+	if (!info || !found) {
+		_error = ENOENT;
+		return nullptr;
+	}
 
-	return _command > waits._lastFinished ? &waits._forCommands : nullptr;
+	_firstBatch = (*info).validFrom;
+	_lastBatch	= (*info).lastAccepted;
+	_error		= (*info).error;
+	if ((*info).hasGap) {  // That one may never come
+		_error = _error != 0 ? _error : EINVAL;
+		return nullptr;
+	}
+
+	return _lastBatch > found->_lastFinished && !found->_isOver ? &found->_forBatches : nullptr;
 }
 
 
@@ -204,18 +400,36 @@ StartWait::take() {
 
 /// The server starts this once all that came before it is done. So the number is not known earlier.
 ReadyWaits::List*
-CommandWait::begin(ContextWaits& waits) noexcept {
-	return waitForCommands(waits, context().gpu().lastCommand());
+BatchWait::begin(ContextWaits& waits) noexcept {
+	return waitForBatches(waits, _queue);
 }
 
 
 gpud::Result<void>
-CommandWait::take() {
+BatchWait::take() {
 	if (auto const reason = context().gpu().reason(); reason != EndReason::None) {
 		return errorFor(reason);
 	}
-	if (auto const error = errorOfCommands(); error != 0) {
-		return makeError(static_cast<GenericError>(error), "queue");
+	if (error() != 0) {
+		return makeError(static_cast<GenericError>(error()), "queue");
+	}
+
+	return Ok();
+}
+
+
+ReadyWaits::List*
+EventWait::begin(ContextWaits&) noexcept {
+	auto& queue = *_reader->_queue;
+	return queue._isOver || queue._eventCount > _reader->_position ? nullptr : &queue._forEvents;
+}
+
+
+/// If the context has ended, the reader finds the end of the file.
+gpud::Result<void>
+EventWait::take() {
+	if (error() != 0) {
+		return makeError(static_cast<GenericError>(error()), "events");
 	}
 
 	return Ok();

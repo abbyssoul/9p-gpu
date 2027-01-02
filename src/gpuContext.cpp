@@ -22,13 +22,19 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
-#include <span>
 #include <utility>
 
 #include <sys/socket.h>
 
 using namespace Solace;
 using namespace gpud;
+
+
+namespace {
+
+constexpr StringLiteral TooMany{"too many commands are not done yet"};
+
+}  // anonymous namespace
 
 
 StringLiteral
@@ -136,7 +142,7 @@ public:
 
 	/// Ask, and wait for the answer. @return An error of the worker, or why the context has ended.
 	gpud::Result<void> ask(worker::MessageKind kind, std::array<uint64, 5> const& values,
-						   Submission* submission = nullptr) {
+						   Submission const* submission = nullptr) {
 		auto& request  = _context->_requests[_index];
 		auto  message  = worker::Message{};
 		message.kind   = kind;
@@ -197,6 +203,8 @@ GpuContext::GpuContext(PassKey, Supervisor& supervisor, Settings const& settings
 	// Later, nothing is allocated for them
 	_buffers.reserve(settings.maxBuffers);
 	_programs.reserve(settings.maxPrograms);
+	_queues.reserve(settings.maxQueues);
+	_queues.push_back(Queue{});
 	_freeRequests.reserve(MaxRequests);
 	for (auto i = MaxRequests; i > 0; --i) {
 		_freeRequests.push_back(i - 1);
@@ -297,13 +305,6 @@ GpuContext::bufferCount() const noexcept {
 
 
 uint64
-GpuContext::lastCommand() const noexcept {
-	auto const lock = std::lock_guard{_mutex};
-	return _lastCommand;
-}
-
-
-uint64
 GpuContext::chargedBytes() const noexcept {
 	auto const lock = std::lock_guard{_mutex};
 	return _charge.bytes();
@@ -346,11 +347,11 @@ GpuContext::findUsable(BufferId buffer) const noexcept {
 }
 
 
-/// Forget the buffers that were freed, if no command uses them any more, and give their bytes back.
+/// Forget the buffers that were freed, if no batch uses them any more, and give their bytes back.
 void
 GpuContext::removeUnused() noexcept {
 	std::erase_if(_buffers, [this](Buffer const& buffer) noexcept {
-		auto const isUnused = buffer.state == Buffer::State::Freed && buffer.lastUse <= _finishedCommands;
+		auto const isUnused = buffer.state == Buffer::State::Freed && buffer.users == 0;
 		if (isUnused) {
 			_charge.giveBackBytes(buffer.bytes);
 			--_bufferCount;
@@ -525,64 +526,388 @@ GpuContext::read(BufferId buffer, uint64 offset, MutableMemoryView dest) {
 }
 
 
-/// Whether all can be used now. Its sizes have to be possible.
-bool
-GpuContext::hasBuffersOf(KernelRun const& kernel) const noexcept {
-	auto const arguments = std::span{kernel.arguments}.first(kernel.argumentCount);
+/////////////////////////////////////////////////////////////
+/// Queues
+/////////////////////////////////////////////////////////////
 
-	return std::ranges::all_of(arguments, [this](KernelArgument const& argument) noexcept {
-		return argument.kind != KernelArgument::Kind::Buffer || findUsable(argument.value);
-	});
+GpuContext::Queue const*
+GpuContext::findQueue(QueueId queue) const noexcept {
+	auto const found = std::ranges::lower_bound(_queues, queue, {}, &Queue::id);
+
+	return found != _queues.end() && found->id == queue ? &*found : nullptr;
 }
 
 
-gpud::Result<uint64>
-GpuContext::run(KernelRun const& kernel, uint64 tag) {
-	if (!worker::hasPossibleSizes(kernel)) {
-		return makeError(GenericError::INVAL, "these sizes are not possible");
+GpuContext::Queue*
+GpuContext::findQueue(QueueId queue) noexcept {
+	return const_cast<Queue*>(std::as_const(*this).findQueue(queue));
+}
+
+
+/// A queue for another batch.
+gpud::Result<GpuContext::Queue*>
+GpuContext::findToUse(QueueId queue) noexcept {
+	if (auto isAllowed = checkActive(); !isAllowed) {
+		return isAllowed.moveError();
 	}
-	{
-		auto const lock = std::lock_guard{_mutex};
-		if (auto isAllowed = checkActive(); !isAllowed) {
-			return isAllowed.moveError();
-		}
-		if (auto isReady = checkProgram(kernel.program); !isReady) {
-			return isReady.moveError();
-		}
-		if (!hasBuffersOf(kernel)) {
-			return makeError(GenericError::NOENT, "there is no such buffer");
-		}
-		if (_commandCount >= MaxCommands) {
-			return makeError(GenericError::BUSY, "too many commands are not done yet");
-		}
-		++_commandCount;
+	auto* const found = findQueue(queue);
+	if (!found) {
+		return makeError(GenericError::NOENT, "there is no such queue");
+	}
+	if (found->error != 0) {
+		return makeError(SystemErrors::CANCELED, "the queue is broken, and needs a reset");
 	}
 
-	auto submission = Submission{kernel, tag};
-	auto accepted	= Exchange::begin(*this, Exchange::Needs::Place).then([&](Exchange&& exchange) {
-		std::memcpy(exchange.place(), &kernel, sizeof(kernel));
-		return exchange.ask(worker::MessageKind::Run, {0, 0, sizeof(kernel), exchange.placeOffset()}, &submission);
+	return Ok(static_cast<Queue*>(found));
+}
+
+
+/// The batch that has to finish next.
+GpuContext::Batch*
+GpuContext::firstPending(QueueId queue) noexcept {
+	auto* first = static_cast<Batch*>(nullptr);
+	for (auto& batch : _batches) {
+		if (batch.request != 0 && batch.queue == queue && (!first || batch.number < first->number)) {
+			first = &batch;
+		}
+	}
+
+	return first;
+}
+
+
+/// Whether all can be used now.
+gpud::Result<void>
+GpuContext::check(BatchNeeds const& needs) const noexcept {
+	for (auto const program : needs.programs) {
+		if (auto isReady = checkProgram(program); !isReady) {
+			return isReady.moveError();
+		}
+	}
+	for (auto const& part : needs.buffers) {
+		auto const* const buffer = findUsable(part.buffer);
+		if (!buffer) {
+			return makeError(GenericError::NOENT, "there is no such buffer");
+		}
+		if (part.end > buffer->bytes) {
+			return makeError(GenericError::INVAL, "it goes past the end of a buffer");
+		}
+	}
+
+	return Ok();
+}
+
+
+gpud::Result<void>
+GpuContext::send(MemoryView batch, Submission const& submission) {
+	auto accepted = Exchange::begin(*this, Exchange::Needs::Place).then([&](Exchange&& exchange) {
+		std::memcpy(exchange.place(), batch.dataAddress(), batch.size());
+		return exchange.ask(worker::MessageKind::Submit,
+							{submission.queue, submission.number, batch.size(), exchange.placeOffset()}, &submission);
 	});
 	if (accepted) {
-		return Ok(uint64{submission.number});
+		return Ok();
 	}
 
 	auto const lock = std::lock_guard{_mutex};
-	--_commandCount;
+	--_batchCount;
+	if (auto* const queue = findQueue(submission.queue)) {
+		--queue->pendingCount;
+	}
 	auto const error = accepted.getError().value();  // Only the worker refuses with one of these
 	if (error == ENOENT) {
-		if (auto isReady = checkProgram(kernel.program); !isReady) {  // Since it was looked at above
+		if (auto isReady = check(submission.needs); !isReady) {  // Since it was looked at before
 			return isReady.moveError();
 		}
-		auto const wasFreed = !hasBuffersOf(kernel);
-		return makeError(GenericError::NOENT, wasFreed ? StringLiteral{"there is no such buffer"}
-													   : StringLiteral{"there is no such kernel"});
+		return makeError(GenericError::NOENT, "there is no such kernel");
 	}
 	if (error == EINVAL) {
 		return makeError(GenericError::INVAL, "the kernel does not take these sizes or arguments");
 	}
 
 	return accepted.moveError();
+}
+
+
+void
+GpuContext::skip(QueueId queue, uint64 number, Error const& error) {
+	breakQueue(queue, error.value());
+	Exchange::begin(*this, Exchange::Needs::Nothing).then([&](Exchange&& exchange) {
+		return exchange.ask(worker::MessageKind::SkipBatch, {queue, number});
+	});  // It only fails if the context has ended
+}
+
+
+gpud::Result<uint64>
+GpuContext::submit(QueueId queue, MemoryView batch, uint64 tag) {
+	try {
+		auto const number	 = BatchReader::numberOf(batch);
+		auto	   needs	 = BatchNeeds::of(batch);
+		auto	   isAllowed = gpud::Result<void>{Ok()};
+		{
+			auto const lock	 = std::lock_guard{_mutex};
+			auto	   found = findToUse(queue);
+			if (!found) {
+				return found.moveError();
+			}
+			auto& own = **found;
+			if (number != 0 && !own.numbers.canUse(number)) {
+				return makeError(GenericError::INVAL, "the number of this batch was used, or is too far ahead");
+			}
+			if (!needs) {
+				isAllowed = needs.moveError();
+			} else if (auto isPossible = check(*needs); !isPossible) {
+				isAllowed = isPossible.moveError();
+			} else if (_batchCount >= MaxBatches) {
+				return makeError(GenericError::BUSY, TooMany);
+			}
+			if (number != 0) {
+				own.numbers.use(number);
+			}
+			if (isAllowed) {
+				++_batchCount;
+				++own.pendingCount;
+			}
+		}
+
+		if (isAllowed) {
+			isAllowed = send(batch, Submission{*needs, queue, number, tag});
+		}
+		if (isAllowed) {
+			return Ok(uint64{number});
+		}
+		if (number != 0) {
+			skip(queue, number, isAllowed.getError());
+		}
+		return isAllowed.moveError();
+	} catch (std::bad_alloc const&) { return makeError(GenericError::NOMEM, "batch"); }
+}
+
+
+gpud::Result<uint64>
+GpuContext::run(KernelRun const& kernel, uint64 tag, QueueId queue) {
+	if (!worker::hasPossibleSizes(kernel)) {
+		return makeError(GenericError::INVAL, "these sizes are not possible");
+	}
+	try {
+		auto batch = BatchBuilder{1};
+		batch.add(kernel);
+		auto needs = BatchNeeds::of(batch.bytes());
+		if (!needs) {
+			return needs.moveError();
+		}
+
+		auto number = uint64{0};
+		{
+			auto lock  = std::unique_lock{_mutex};
+			auto found = findToUse(queue);
+			while (found &&
+				   (*found)->isDispatching) {  // It could have to give its number back, which is before this one
+				_hasRoom.wait(lock);
+				found = findToUse(queue);
+			}
+			if (!found) {
+				return found.moveError();
+			}
+			auto& own = **found;
+			if (auto isPossible = check(*needs); !isPossible) {
+				return isPossible.moveError();
+			}
+			if (own.numbers.hasGap()) {
+				return makeError(GenericError::INVAL, "the queue waits for a batch that is missing");
+			}
+			if (_batchCount >= MaxBatches) {
+				return makeError(GenericError::BUSY, TooMany);
+			}
+			number = own.numbers.next();
+			own.numbers.use(number);
+			own.isDispatching = true;
+			++_batchCount;
+			++own.pendingCount;
+		}
+
+		batch.setNumber(number);
+		auto sent	  = send(batch.bytes(), Submission{*needs, queue, number, tag});
+		auto isToSkip = false;
+		{
+			auto const lock = std::lock_guard{_mutex};
+			if (auto* const own = findQueue(queue)) {
+				own->isDispatching = false;
+				isToSkip		   = !sent && !own->numbers.giveBack(number);
+			}
+		}
+		_hasRoom.notify_all();
+		if (sent) {
+			return Ok(uint64{number});
+		}
+		if (isToSkip) {
+			skip(queue, number, sent.getError());
+		}
+		return sent.moveError();
+	} catch (std::bad_alloc const&) { return makeError(GenericError::NOMEM, "batch"); }
+}
+
+
+gpud::Result<QueueId>
+GpuContext::makeQueue(bool isOutOfOrder) {
+	auto id = QueueId{0};
+	{
+		auto const lock = std::lock_guard{_mutex};
+		if (auto isAllowed = checkActive(); !isAllowed) {
+			return isAllowed.moveError();
+		}
+		if (_queueCount >= _settings.maxQueues) {
+			return makeError(GenericError::NOSPC, "max-queues-per-context");
+		}
+		if (_lastQueue >= _settings.lastQueue) {
+			return makeError(GenericError::NOSPC, "no number is left for a queue");
+		}
+		++_queueCount;
+		id = ++_lastQueue;
+	}
+
+	auto made = gpud::Result<void>{Ok()};
+	try {
+		if (_settings.observer) {
+			_settings.observer->onQueueMade(id);
+		}
+		made = Exchange::begin(*this, Exchange::Needs::Nothing).then([&](Exchange&& exchange) {
+			return exchange.ask(worker::MessageKind::MakeQueue, {id, isOutOfOrder ? uint64{1} : uint64{0}});
+		});
+	} catch (std::bad_alloc const&) { made = makeError(GenericError::NOMEM, "queue"); }
+
+	{
+		auto const lock = std::lock_guard{_mutex};
+		if (made) {
+			_queues.insert(std::ranges::upper_bound(_queues, id, {}, &Queue::id), Queue{.id = id});
+			return Ok(id);
+		}
+		--_queueCount;
+	}
+	if (_settings.observer) {
+		_settings.observer->onQueueFreed(id);
+	}
+
+	return made.moveError();
+}
+
+
+gpud::Result<void>
+GpuContext::freeQueue(QueueId queue) {
+	{
+		auto const lock = std::lock_guard{_mutex};
+		if (auto isAllowed = checkActive(); !isAllowed) {
+			return isAllowed.moveError();
+		}
+		auto const* const found = findQueue(queue);
+		if (!found) {
+			return makeError(GenericError::NOENT, "there is no such queue");
+		}
+		if (queue == 0) {
+			return makeError(GenericError::BUSY, "the queue 0 is always there");
+		}
+		if (found->pendingCount > 0) {
+			return makeError(GenericError::BUSY, "it has batches that are not done");
+		}
+		_queues.erase(_queues.begin() + (found - _queues.data()));
+	}
+	if (_settings.observer) {
+		_settings.observer->onQueueFreed(queue);
+	}
+
+	auto freed = Exchange::begin(*this, Exchange::Needs::Nothing).then([&](Exchange&& exchange) {
+		return exchange.ask(worker::MessageKind::FreeQueue, {queue});
+	});
+	if (!freed) {
+		end(EndReason::Protocol);  // It can not refuse that
+		return errorFor(reason());
+	}
+
+	auto const lock = std::lock_guard{_mutex};
+	--_queueCount;
+
+	return Ok();
+}
+
+
+/// Until the worker knows it, the queue stays broken. Otherwise it could take a new batch for one of those before.
+gpud::Result<uint64>
+GpuContext::resetQueue(QueueId queue) {
+	auto next = uint64{0};
+	{
+		auto  lock	= std::unique_lock{_mutex};
+		auto* found = findQueue(queue);
+		while (found && found->isDispatching && _reason == EndReason::None) {  // It can give its number back
+			_hasRoom.wait(lock);
+			found = findQueue(queue);
+		}
+		if (auto isAllowed = checkActive(); !isAllowed) {
+			return isAllowed.moveError();
+		}
+		if (!found) {
+			return makeError(GenericError::NOENT, "there is no such queue");
+		}
+		next			 = found->numbers.closeGaps();
+		found->validFrom = next;
+		if (found->error == 0) {
+			found->error = ECANCELED;
+		}
+		noteTurn(*found, false);
+	}
+
+	auto reset = Exchange::begin(*this, Exchange::Needs::Nothing).then([&](Exchange&& exchange) {
+		return exchange.ask(worker::MessageKind::ResetQueue, {queue, next});
+	});
+	if (!reset) {
+		return reset.moveError();
+	}
+
+	auto const lock = std::lock_guard{_mutex};
+	if (auto* const found = findQueue(queue)) {
+		found->error = 0;
+	}
+
+	return Ok(uint64{next});
+}
+
+
+void
+GpuContext::breakQueue(QueueId queue, int32 error) noexcept {
+	auto const lock = std::lock_guard{_mutex};
+	if (auto* const found = findQueue(queue); found && found->error == 0) {
+		found->error = error;
+	}
+}
+
+
+GpuContext::QueueInfo
+GpuContext::describe(Queue const& queue) noexcept {
+	return {queue.id, queue.lastAccepted, queue.validFrom, queue.error, queue.numbers.hasGap()};
+}
+
+
+Optional<GpuContext::QueueInfo>
+GpuContext::queueInfo(QueueId queue) const noexcept {
+	auto const		  lock	= std::lock_guard{_mutex};
+	auto const* const found = findQueue(queue);
+
+	return found ? Optional<QueueInfo>{describe(*found)} : none;
+}
+
+
+Optional<GpuContext::QueueInfo>
+GpuContext::nextQueue(QueueId from) const noexcept {
+	auto const lock	 = std::lock_guard{_mutex};
+	auto const found = std::ranges::lower_bound(_queues, from, {}, &Queue::id);
+
+	return found != _queues.end() ? Optional<QueueInfo>{describe(*found)} : none;
+}
+
+
+uint32
+GpuContext::queueCount() const noexcept {
+	auto const lock = std::lock_guard{_mutex};
+	return _queueCount;
 }
 
 
@@ -908,43 +1233,78 @@ GpuContext::buildLog(ProgramId program) const {
 }
 
 
-/// The worker has accepted a command. This comes before all that it says of its end.
+/// The time limit of a batch begins when it could begin itself.
 void
-GpuContext::accept(uint64 request, Submission& submission) noexcept {
-	if (_acceptedCount == 0) {
-		_commandSince = Clock::now();
-	}
-	submission.number										  = ++_lastCommand;
-	_commands[(_firstCommand + _acceptedCount) % MaxCommands] = Command{request, submission.number, submission.tag};
-	++_acceptedCount;
-
-	for (uint32 i = 0; i < submission.kernel.argumentCount; ++i) {
-		auto const& argument = submission.kernel.arguments[i];
-		if (argument.kind != KernelArgument::Kind::Buffer) {
-			continue;
-		}
-		if (auto* const buffer = find(argument.value)) {
-			buffer->lastUse = submission.number;
-		}
+GpuContext::noteTurn(Queue& queue, bool isOneOver) noexcept {
+	auto const* const first = firstPending(queue.id);
+	if (!first || first->number >= queue.numbers.first()) {  // It waits for one that is missing
+		queue.since = Waiting::Never;
+	} else if (isOneOver || queue.since == Waiting::Never) {
+		queue.since = Clock::now();
 	}
 }
 
 
-/// @return False if this is not the command that has to finish next.
+/// The worker has accepted a batch. This comes before all that it says of its end.
+void
+GpuContext::accept(uint64 request, Submission const& submission) noexcept {
+	// There is one, as the batch was counted
+	auto const place = std::ranges::find(_batches, uint64{0}, &Batch::request);
+	*place			 = {
+		.request	  = request,
+		.queue		  = submission.queue,
+		.number		  = submission.number,
+		.tag		  = submission.tag,
+		.commandCount = submission.needs.commandCount,
+	};
+	for (auto const& part : submission.needs.buffers) {
+		if (auto* const buffer = find(part.buffer)) {
+			buffer->users |= uint64{1} << (place - _batches.begin());
+		}
+	}
+	if (auto* const queue = findQueue(submission.queue)) {
+		queue->lastAccepted = std::max(queue->lastAccepted, submission.number);
+		noteTurn(*queue, false);
+	}
+}
+
+
+/// It is over, and does not use its buffers any more.
+void
+GpuContext::forget(Batch& batch) noexcept {
+	auto const user = uint64{1} << (&batch - _batches.data());
+	for (auto& buffer : _buffers) {
+		buffer.users &= ~user;
+	}
+	batch.request = 0;
+	--_batchCount;
+	if (auto* const queue = findQueue(batch.queue)) {
+		--queue->pendingCount;
+		noteTurn(*queue, true);
+	}
+}
+
+
+/// @return False if this is not the batch that has to finish next in its queue.
 bool
-GpuContext::finishCommand(uint64 request, CommandResult result) noexcept {
+GpuContext::finishBatch(uint64 request, BatchResult result) noexcept {
 	{
-		auto const lock = std::lock_guard{_mutex};
-		if (_acceptedCount == 0 || _commands[_firstCommand].request != request) {
+		auto const lock	 = std::lock_guard{_mutex};
+		auto const batch = std::ranges::find(_batches, request, &Batch::request);
+		if (request == 0 || batch == _batches.end() || firstPending(batch->queue) != &*batch) {
 			return false;
 		}
-		result.number = _commands[_firstCommand].number;
-		result.tag	  = _commands[_firstCommand].tag;
-		_firstCommand = (_firstCommand + 1) % MaxCommands;
-		--_acceptedCount;
-		--_commandCount;
-		++_finishedCommands;
-		_commandSince = Clock::now();  // The next one could begin now
+		auto* const queue = findQueue(batch->queue);
+		if (!queue || batch->number >= queue->numbers.first()) {
+			return false;
+		}
+		if (result.status != 0 && queue->error == 0 && batch->number >= queue->validFrom) {
+			queue->error = result.status;
+		}
+		result.queue  = batch->queue;
+		result.number = batch->number;
+		result.tag	  = batch->tag;
+		forget(*batch);
 		removeUnused();
 	}
 	if (_settings.observer) {
@@ -955,26 +1315,53 @@ GpuContext::finishCommand(uint64 request, CommandResult result) noexcept {
 }
 
 
-/// The context has ended, and no command finishes any more.
+/// @return False if this command can not be the next one that is done.
+bool
+GpuContext::reportCommand(uint64 request, BatchResult result, uint64 command) noexcept {
+	{
+		auto const lock	 = std::lock_guard{_mutex};
+		auto const batch = std::ranges::find(_batches, request, &Batch::request);
+		if (request == 0 || batch == _batches.end() || command < batch->profiled || command >= batch->commandCount) {
+			return false;
+		}
+		batch->profiled = static_cast<uint32>(command) + 1;
+		result.queue	= batch->queue;
+		result.number	= batch->number;
+		result.tag		= batch->tag;
+	}
+	if (_settings.observer) {
+		_settings.observer->onProfiled(*this, result, static_cast<uint32>(command));
+	}
+
+	return true;
+}
+
+
+/// The context has ended, and no batch finishes any more.
 void
-GpuContext::failCommands() noexcept {
+GpuContext::failBatches() noexcept {
 	while (true) {
-		auto result = CommandResult{};
+		auto result = BatchResult{};
 		{
 			auto const lock = std::lock_guard{_mutex};
-			if (_acceptedCount == 0) {
-				return;
+			auto const some =
+				std::ranges::find_if(_batches, [](auto const& item) noexcept { return item.request != 0; });
+			if (some == _batches.end()) {
+				break;
 			}
-			result.tag	  = _commands[_firstCommand].tag;
-			result.number = _commands[_firstCommand].number;
+			auto& batch	  = *firstPending(some->queue);
+			result.queue  = batch.queue;
+			result.number = batch.number;
+			result.tag	  = batch.tag;
 			result.status = errorFor(_reason).value();
-			_firstCommand = (_firstCommand + 1) % MaxCommands;
-			--_acceptedCount;
-			--_commandCount;
+			forget(batch);
 		}
 		if (_settings.observer) {
 			_settings.observer->onFinished(*this, result);
 		}
+	}
+	if (_settings.observer) {
+		_settings.observer->onEnded(*this);
 	}
 }
 
@@ -1023,8 +1410,8 @@ GpuContext::Waiting
 GpuContext::waiting() const noexcept {
 	auto	   result = Waiting{};
 	auto const lock	  = std::lock_guard{_mutex};
-	if (_acceptedCount > 0) {
-		result.commandSince = _commandSince;
+	for (auto const& queue : _queues) {
+		result.batchSince = std::min(result.batchSince, queue.since);
 	}
 	if (_freeRequests.size() == MaxRequests) {
 		return result;

@@ -410,6 +410,7 @@ Daemon::share(Config const& config, Share const& share) {
 								  .maxContexts = config.maxContexts,
 								  .maxBuffers  = config.maxBuffers,
 								  .maxPrograms = config.maxPrograms,
+								  .maxQueues   = config.maxQueues,
 								  .sharedBytes = config.stagingMiB * MiB,
 								  .owner	   = _user.ids,
 							  })

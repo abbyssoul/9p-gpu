@@ -37,6 +37,12 @@ CtlFile::perform(Command const& command) {
 	if (command.kind == Command::Kind::FreeProgram) {
 		return _context->gpu().freeProgram(command.number).then([]() { return uint64{0}; });
 	}
+	if (command.kind == Command::Kind::MakeQueue) {
+		return _context->gpu().makeQueue(command.isOutOfOrder);
+	}
+	if (command.kind == Command::Kind::FreeQueue) {
+		return _context->gpu().freeQueue(command.number).then([]() { return uint64{0}; });
+	}
 	if (!_context->destroy()) {
 		return errorFor(EndReason::Closed);
 	}

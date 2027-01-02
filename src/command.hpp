@@ -38,6 +38,8 @@ struct Command {
 		Destroy,  //!< "destroy"
 		MakeProgram,  //!< "prog"
 		FreeProgram,  //!< "free-prog <program>"
+		MakeQueue,  //!< "queue [in-order|out-of-order]"
+		FreeQueue,  //!< "free-queue <queue>"
 	};
 
 	/// Most bytes of a command, with its newline.
@@ -46,6 +48,7 @@ struct Command {
 	Kind		   kind{Kind::Destroy};
 	Solace::uint64 number{0};  //!< Bytes to allocate, or what to free: any number, as the context checks it
 	BufferAccess   access{BufferAccess::ReadWrite};
+	bool		   isOutOfOrder{false};  //!< Of a queue
 
 	friend bool operator== (Command const&, Command const&) noexcept = default;
 };
@@ -54,7 +57,7 @@ struct Command {
 /**
  * Parse what was written at once: one command, with or without a newline. Nothing is ignored: if there is more than one
  * command, or a word too many, it is an error.
- * @return INVAL otherwise, or OPNOTSUPP for what is planned. Its tag says why, in words for people.
+ * @return INVAL otherwise. Its tag says why, in words for people.
  */
 auto parseCommand(Solace::StringView text) noexcept -> Result<Command>;
 
@@ -64,6 +67,7 @@ struct QueueCommand {
 	enum class Kind : Solace::byte {
 		Dispatch,  //!< "dispatch <pid> <kernel> <sizes> [--offset <numbers>] [--local <numbers>] [--args <specs>]"
 		Reset,  //!< "reset"
+		Cancel,  //!< "cancel"
 	};
 
 	/// Most bytes of a command, with its newline. That is enough for as many arguments as a kernel can have.
@@ -77,7 +81,7 @@ struct QueueCommand {
 /**
  * The same for "ctl" of a queue, with one more rule: "dispatch" has to end with a newline. Shells and dd divide long
  * text into several writes, and a part can look like a command, with its last number cut off.
- * @return INVAL, or OPNOTSUPP for what is planned. The tag says why, in words for people.
+ * @return INVAL. The tag says why, in words for people.
  */
 auto parseQueueCommand(Solace::StringView text) noexcept -> Result<QueueCommand>;
 

@@ -7,8 +7,7 @@ exposed by `9p-gpud` via `libapsio` and `libkasofs`.
 
 | Missing | Comes with |
 | --- | --- |
-| Other queues than `0`, `submit` with binary batches, `fence`, `events`, and `cancel` | [Phase 2](phase-2-plan.md), step 7 |
-| `stats`, and anything about `+changes` | Step 8 |
+| `stats`, and anything about `+changes` | [Phase 2](phase-2-plan.md), step 8 |
 
 ## 1. Protocol Dialect & Mount Model
 
@@ -123,6 +122,7 @@ max-workgroup-dims: 1024 1024 1024
 max-local-mem-bytes: 65536
 max-alloc-bytes: 4294967296
 max-contexts: 16
+max-batch-bytes: 1044480
 formats: opencl-c spirv
 extensions: int64 fp16 fp64 atomics64 subgroups
 buffer-offset-alignment: 128
@@ -207,7 +207,7 @@ bytes, Linux believes that the file is that long, and a `read` can fail with `EN
 #### Supported `ctl` commands (newline-terminated UTF-8)
 
 Spaces or tabs separate the words, and numbers are decimal, without a sign. All else gives `EINVAL`, also a second line or a word too many: nothing is
-ignored. What a daemon does not have yet, such as `queue`, gives `EOPNOTSUPP`.
+ignored.
 
 | Command | Effect | Reply | Error cases |
 | --- | --- | --- | --- |
@@ -216,7 +216,7 @@ ignored. What a daemon does not have yet, such as `queue`, gives `EOPNOTSUPP`.
 | `prog` | Creates a new empty program directory [`prog/<pid>/`](#37-ctxcidprogpid--compute-kernels) | `ok <pid>\n` | `ENOSPC` |
 | `free-prog <pid>` | Destroys program `<pid>`. Commands that were accepted before still use it | `ok\n` | `ENOENT`, or `EBUSY` while it is built |
 | `queue [in-order\|out-of-order]` | Creates a new command queue `queue/<qid>/` (default: `in-order`) | `ok <qid>\n` | `ENOSPC`, `EINVAL` |
-| `free-queue <qid>` | Destroys queue `<qid>` (`0` cannot be freed directly) | `ok\n` | `ENOENT`, `EBUSY` |
+| `free-queue <qid>` | Destroys queue `<qid>`. `0` can not be freed | `ok\n` | `ENOENT`, or `EBUSY` for `0`, and while batches are not done |
 | `destroy` | Ends context `<cid>` at once, whatever leases it has | `ok\n` | `ECANCELED` the second time |
 
 **If a command fails, the `Twrite` succeeds, and the reply is `error <name> <text>\n`**, such as `error ENOMEM
@@ -282,7 +282,7 @@ with these kernels. With other backends, it is unknown: `ENOENT`.
 | `copy` | `buf` from, `buf` to | `to[i] = from[i]`, 4 bytes each |
 | `fill` | `buf` to, `u32` value | `to[i] = value` |
 | `sleep_ms` | `u32` time | Sleeps once, and keeps the GPU meanwhile |
-| `hang`, `crash` | | Never ends, or ends the worker |
+| `hang`, `crash`, `fail` | | Never ends, ends the worker, or fails with `EIO` |
 
 Their work has one dimension. If it goes past the end of a buffer, they are refused with `EINVAL`: a real GPU need not notice that.
 
@@ -319,11 +319,15 @@ after it. This number is also what `fence` and `events` report. There are no oth
 - A batch can be up to 16 ahead of the next one that the queue needs. It waits for those before it. One that is further
   ahead, or whose number was used already, fails with `EINVAL` and changes nothing.
 - `dispatch` in `queue/<qid>/ctl` takes the next number itself. So use a queue either with `dispatch` or with `submit`, and
-  from one client only.
+  from one client only. While a batch is missing, `dispatch` fails with `EINVAL`.
+- **A batch that gets `EBUSY` has not used its number:** there was no room, and it can be sent again. After `ENOMEM`, either is possible, so use `reset`.
 
 If a batch is refused or fails, **the queue is broken**: batches after it, including those that wait already, end with
 `ECANCELED`, as they may need its results. `reset` makes the queue usable again. A time limit or a GPU fault is worse: it
 ends the whole [context](#lost-contexts).
+
+`reset` also gives up what is missing: the next batch has the number after the last one that arrived. Errors from before it are forgotten, and batches that
+were accepted before it still end with `ECANCELED`.
 
 A command for `ctl` that is refused, such as a `dispatch`, only breaks the queue if nobody could read the reply, because `ctl` was opened for writing
 alone, as by `>`. Otherwise the program knows it, and nothing has changed: after `EBUSY`, it can try again.
@@ -334,8 +338,8 @@ bytes, and **must end with `\n`:** `bash` and `dd` divide longer text, and the f
 
 | Command | Effect |
 | --- | --- |
-| `dispatch <pid> <kernel> <gx> [<gy> [<gz>]] [--offset <ox> …] [--local <lx> …] [--args <spec> …]` | Submits a batch with one kernel (arguments: `buf:<bid>`, `u32:<v>`, `u64:<v>`, `f32:<v>`, `f64:<v>`, `local:<bytes>`). `--offset` and `--local` need as many numbers as there are sizes, and come in this order. Program 0 has the kernels of the backend, if there are any. Replies `ok <batch_seq>\n`. `EBUSY` if 64 commands of the context are not done yet. |
-| `cancel` | Ends all requests that wait for this queue with `ECANCELED`. The work goes on. From Phase 2, and `EOPNOTSUPP` until then. |
+| `dispatch <pid> <kernel> <gx> [<gy> [<gz>]] [--offset <ox> …] [--local <lx> …] [--args <spec> …]` | Submits a batch with one kernel (arguments: `buf:<bid>`, `u32:<v>`, `u64:<v>`, `f32:<v>`, `f64:<v>`, `local:<bytes>`). `--offset` and `--local` need as many numbers as there are sizes, and come in this order. Program 0 has the kernels of the backend, if there are any. Replies `ok <batch_seq>\n`. `EBUSY` if 64 batches of the context are not done yet. |
+| `cancel` | Ends all requests that wait for this queue with `ECANCELED`. The work goes on, and so does the queue. |
 | `reset` | Makes a broken queue usable again. Replies `ok <batch_seq>\n` with the number that the next batch must have. |
 
 To wait, use `fsync` on `submit`. That of this `ctl` does the same, so one line can start a kernel, and tell whether it went well:
@@ -389,7 +393,9 @@ Offset  Size  Field
 | `0x0008` | `OP_FILL_BUF` | `dst_buf_id[8]`, `dst_off[8]`, `byte_len[8]`, `pattern_len[4]` (1,2,4,8,16), `reserved[4]`, `pattern[16]` |
 | `0x0009` | `OP_WRITE_BUF` | `dst_buf_id[8]`, `dst_off[8]`, `byte_len[4]` (1..65536), `reserved[4]`, `data[byte_len]` (padded to 8B) |
 
-- Reserved fields and padding must be 0. Arguments and the bound program hold for the rest of the batch, and not for the next.
+- Reserved fields and padding must be 0. Arguments and the bound program hold for the rest of the batch, and not for the next. To bind a program forgets the
+  arguments of the one before, also if it is the same.
+- **Limits:** 1,044,480 bytes, 16,384 commands, and 128 arguments of a kernel, each of 4,096 bytes at most.
 - OpenCL has no offset for a buffer argument, so the backend makes a sub-buffer from `byte_offset` to the end of the buffer.
   That is why it has to be aligned.
 - **Batches of a queue start in order, and each after the one before has completed**, also in an `out-of-order` queue: there,
@@ -421,9 +427,11 @@ Offset  Size  Field
 ```
 
 - The times are from one clock of the device: only differences between them mean something. All are 0 if they are not known.
-- There is one record for each batch, and with `PROFILE` one for each command before it.
+- There is one record for each batch that was accepted, and with `PROFILE` one for each of its dispatches, copies, fills and writes before it. Other commands have none, as
+  the GPU does nothing for them. A batch that was refused has no record: its `Twrite` failed.
 - The queue keeps the last 1024 records. A reader that is further behind gets one with `status` `EOVERFLOW`, whose
   `batch_seq` is the last batch that is done, and goes on from there.
+- **It has no end while the context lives,** so `cat` and `grep -r` wait here.
 - **A `Tread` waits if there is no record.** A second one on the same open file meanwhile fails with `EBUSY`. It returns 0
   bytes when the context ends. Waiting does nothing to the queue, however long it takes.
 - **After an answer with fewer bytes than `count`,** the next `Tread` of the same open file at exactly the offset where it
@@ -547,9 +555,9 @@ exec 3<&-
 | Operation unsupported on node (e.g., most sizes of `truncate`, `symlink`, `rename`, freeing queue `0`) | `EOPNOTSUPP` / `EBUSY` | — |
 | A batch failed, or one before it, and the queue was not `reset` | `ECANCELED`, or the first error | For `Tfsync` of `submit` |
 | A time limit, a GPU fault, or the end of the worker | `EIO` | The context is `lost`, `status` has the reason |
-| Wait ended by `cancel`, `destroy`, or the end of the context | `ECANCELED` | `events` returns 0 bytes |
+| Wait ended by `cancel`, `destroy`, or the end of the context | `ECANCELED` | At the end of the context, `events` returns 0 bytes |
 | Too many requests wait for the GPU | `EBUSY` | More than 64 of a session |
-| Too many commands are not done yet | `EBUSY` | More than 64 of a context |
+| Too many batches are not done yet | `EBUSY` | More than 64 of a context |
 | The client has given up a parked request with `Tflush` | `EINTR` | — |
 
 ### Errors through a mount

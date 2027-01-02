@@ -109,6 +109,7 @@ jobs:
       # A test makes itself root in a user namespace, which Ubuntu does not allow by default
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: make test-integration CONAN_FLAGS="$SKIP_TESTS"
+      - run: make fuzz FUZZ_SECONDS=30 CONAN_FLAGS="$SKIP_TESTS"
       - run: make codecheck CONAN_FLAGS="$SKIP_TESTS"
 
   # Races between the supervisor, the threads that start workers, and those that end them

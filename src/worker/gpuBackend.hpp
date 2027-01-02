@@ -21,6 +21,7 @@
 #ifndef GPUD_WORKER_GPUBACKEND_HPP
 #define GPUD_WORKER_GPUBACKEND_HPP
 
+#include "../batch.hpp"
 #include "../workerProtocol.hpp"
 
 #include <solace/error.hpp>
@@ -42,13 +43,32 @@ struct DeviceInfo {
 	std::string	  text{};  //!< More about it, for the file "info": lines of a name, ": " and a value
 };
 
-/// A command that was accepted: a kernel with its arguments.
+/// When something was done, in ns of a clock of the device. Zeros if nobody knows. They never go backwards.
+struct GpuTimes {
+	std::uint64_t submitted{0};
+	std::uint64_t started{0};
+	std::uint64_t ended{0};
+};
+
+/// Where a GPU gets commands. Each belongs to one thread, but for its end.
+class GpuQueue {
+public:
+	virtual ~GpuQueue() = default;
+
+	/// Have the GPU begin with what it was given.
+	virtual void flush() noexcept {}
+};
+
+/// A command that was accepted, such as a kernel with its arguments.
 class GpuCommand {
 public:
 	virtual ~GpuCommand() = default;
 
-	/// Run it, and return when it is done. That can take for ever.
-	virtual Solace::Result<void, Solace::Error> run() = 0;
+	/// Give it to the GPU, after all that the queue has got before. A backend can also do all of it here. Called once.
+	virtual Solace::Result<void, Solace::Error> start(GpuQueue& queue) = 0;
+
+	/// Wait until it is done, which can take for ever. Called once, if it was started.
+	virtual Solace::Result<GpuTimes, Solace::Error> finish() = 0;
 };
 
 /// What came of a build.
@@ -90,7 +110,20 @@ public:
 
 	/// Check a command, and keep what it needs: buffers and programs of it stay until it is destroyed, even if they are
 	/// freed.
-	virtual Solace::Result<std::unique_ptr<GpuCommand>, Solace::Error> prepare(KernelRun const& kernel) = 0;
+	using Prepared = Solace::Result<std::unique_ptr<GpuCommand>, Solace::Error>;
+
+	virtual Prepared prepare(KernelRun const& kernel)		  = 0;
+	virtual Prepared prepare(gpud::command::Copy const& copy) = 0;
+	virtual Prepared prepare(gpud::command::Fill const& fill) = 0;
+
+	/// The data has to stay until the command was destroyed.
+	virtual Prepared prepare(gpud::command::Write const& write) = 0;
+
+	/// Those after it see what those before have done. That is only needed in a queue that is out of order.
+	virtual Prepared prepareBarrier() = 0;
+
+	/// @param isOutOfOrder Whether commands may overlap. They need not.
+	virtual Solace::Result<std::unique_ptr<GpuQueue>, Solace::Error> makeQueue(bool isOutOfOrder) = 0;
 };
 
 }  // End of namespace gpud::worker

@@ -122,11 +122,16 @@ From 1 to 65536, by default 256.
 .BI max-programs-per-context: " number"
 From 1 to 1024, by default 64.
 .TP
+.BI max-queues-per-context: " number"
+From 1 to 64, by default 4, the one that is always there included.
+.TP
 .BI staging-mib: " number"
 Memory of this computer for transfers, from 1 to 1024 MiB, by default 32.
 .TP
 .BI kernel-timeout-ms: " number"
-Longest time for one kernel, from 100 to 3600000, by default 10000.
+Longest time for one batch of commands, such as a
+.B dispatch
+of one kernel, from 100 to 3600000, by default 10000.
 Then the context is ended, which can disturb others on the same GPU for a
 moment.
 Until then, a kernel that never ends can stop all of them.

@@ -109,15 +109,17 @@ isOfProgram(gpud::NodeKind kind) noexcept {
 	return kind >= gpud::NodeKind::ProgRoot && kind <= gpud::NodeKind::ProgLog;
 }
 
-/// There is one queue, with the number 0. It is there from the start.
-constexpr NamedKind Queues[] = {
-	{"0", gpud::NodeKind::QueueRoot},
-};
-
 constexpr NamedKind QueueEntries[] = {
 	{"ctl", gpud::NodeKind::QueueCtl},
 	{"submit", gpud::NodeKind::QueueSubmit},
+	{"fence", gpud::NodeKind::QueueFence},
+	{"events", gpud::NodeKind::QueueEvents},
 };
+
+constexpr bool
+isOfQueue(gpud::NodeKind kind) noexcept {
+	return kind >= gpud::NodeKind::QueueRoot && kind <= gpud::NodeKind::QueueEvents;
+}
 
 
 /// A number as it is listed. With zeros before it, it would be another name for the same file.
@@ -167,13 +169,15 @@ notSupported(StringLiteral tag) noexcept {
 
 /// An open file.
 struct OpenFile {
-	gpud::NodeId				id;
-	std::shared_ptr<Context>	context{};  //!< If it keeps one alive
-	std::string					text{};  //!< As of when it was opened
-	std::shared_ptr<ReplyFile>	ctl{};  //!< If it is one, of a context or queue: this has its replies
-	std::shared_ptr<MemFile>	mem{};  //!< If it is a buffer
-	std::shared_ptr<SourceFile> source{};  //!< If it is one of a program
-	std::weak_ptr<Context>		queue{};  //!< If it is a file of its queue
+	gpud::NodeId				 id;
+	std::shared_ptr<Context>	 context{};  //!< If it keeps one alive
+	std::string					 text{};  //!< As of when it was opened
+	std::shared_ptr<ReplyFile>	 ctl{};  //!< If it is one, of a context or queue: this has its replies
+	std::shared_ptr<MemFile>	 mem{};  //!< If it is a buffer
+	std::shared_ptr<SourceFile>	 source{};  //!< If it is one of a program
+	std::weak_ptr<Context>		 queue{};  //!< If it is a file of a queue
+	std::shared_ptr<SubmitFile>	 submit{};  //!< If it is one
+	std::shared_ptr<EventReader> events{};  //!< The same
 
 	/// Whether it keeps the context alive.
 	bool isLease() const noexcept { return id.kind == gpud::NodeKind::Clone || id.kind == gpud::NodeKind::CtxCtl; }
@@ -202,10 +206,11 @@ struct GpuFS::Tables final {
 						   "vram-limit-bytes: {}\n"
 						   "max-alloc-bytes: {}\n"
 						   "max-contexts: {}\n"
+						   "max-batch-bytes: {}\n"
 						   "kernel-timeout-ms: {}\n",
 						   settings.backend, settings.deviceText, settings.memory.total, settings.vramLimit,
 						   std::min(settings.memory.largestBuffer, settings.vramLimit), settings.maxContexts,
-						   supervisor.limits().command.count())} {}
+						   uint32{BatchReader::MaxBytes}, supervisor.limits().command.count())} {}
 
 	/// @return None if it is gone, or is hidden.
 	std::shared_ptr<Context> find(uint32 number) const noexcept {
@@ -231,6 +236,8 @@ struct GpuFS::Tables final {
 			auto const program = context ? context->gpu().programInfo(id.item) : Optional<GpuContext::ProgramInfo>{};
 			node.nLinks		   = program ? 1 : 0;
 			node.dataSize	   = program && id.kind == gpud::NodeKind::ProgSource ? (*program).sourceSize : 0;
+		} else if (isOfQueue(id.kind)) {
+			node.nLinks = context && context->gpu().queueInfo(id.item) ? 1 : 0;
 		}
 
 		return node;
@@ -293,6 +300,7 @@ public:
 												 .device	  = settings.device,
 												 .maxBuffers  = settings.maxBuffers,
 												 .maxPrograms = settings.maxPrograms,
+												 .maxQueues	  = settings.maxQueues,
 												 .sharedBytes = settings.sharedBytes,
 											 },
 											 _tables->readyWaits, mv(_place), mv(_lease));
@@ -413,17 +421,20 @@ GpuFS::lookup(INode const& dir, StringView name) {
 		findIn(ContextEntries);
 	} else if (inDir.kind == gpud::NodeKind::ProgRoot) {
 		findIn(ProgramEntries);
-	} else if (inDir.kind == gpud::NodeKind::QueueDir) {
-		findIn(Queues);
 	} else if (inDir.kind == gpud::NodeKind::QueueRoot) {
 		findIn(QueueEntries);
 	} else if (inDir.kind == gpud::NodeKind::CtxDir) {
 		if (auto const number = parseNumber(name); number && *number <= NodeId::MaxContext) {
 			found = NodeId{.kind = gpud::NodeKind::CtxRoot, .context = *number};
 		}
-	} else if (inDir.kind == gpud::NodeKind::MemDir || inDir.kind == gpud::NodeKind::ProgDir) {
+	} else if (inDir.kind == gpud::NodeKind::QueueDir && name.equals("0")) {
+		found = NodeId{.kind = gpud::NodeKind::QueueRoot, .context = inDir.context};
+	} else if (inDir.kind == gpud::NodeKind::MemDir || inDir.kind == gpud::NodeKind::ProgDir ||
+			   inDir.kind == gpud::NodeKind::QueueDir) {
 		if (auto const number = parseNumber(name); number && *number <= NodeId::MaxItem) {
-			auto const kind = inDir.kind == gpud::NodeKind::MemDir ? gpud::NodeKind::MemBuf : gpud::NodeKind::ProgRoot;
+			auto const kind = inDir.kind == gpud::NodeKind::MemDir	  ? gpud::NodeKind::MemBuf
+							  : inDir.kind == gpud::NodeKind::ProgDir ? gpud::NodeKind::ProgRoot
+																	  : gpud::NodeKind::QueueRoot;
 			found			= NodeId{.kind = kind, .context = inDir.context, .item = *number};
 		}
 	} else {
@@ -441,6 +452,7 @@ GpuFS::lookup(INode const& dir, StringView name) {
 
 
 /// Offsets in "ctx", "mem" and "prog" are numbers of what is in them, so that they stay valid when others come and go.
+/// In "queue" they are one more, as the first queue is 0.
 gpud::Result<void>
 GpuFS::readDirectory(INode const& dir, uint64 offset, kasofs::EntryDetail, EntryVisitor const& visitor) {
 	auto const maybeDir = NodeId::fromFileId(dir.fileId);
@@ -461,15 +473,13 @@ GpuFS::readDirectory(INode const& dir, uint64 offset, kasofs::EntryDetail, Entry
 	};
 	if (inDir.kind == gpud::NodeKind::ShareRoot) {
 		list(ShareEntries);
-	} else if (inDir.kind == gpud::NodeKind::CtxRoot || inDir.kind == gpud::NodeKind::QueueDir ||
-			   inDir.kind == gpud::NodeKind::QueueRoot || inDir.kind == gpud::NodeKind::ProgRoot) {
+	} else if (inDir.kind == gpud::NodeKind::CtxRoot || inDir.kind == gpud::NodeKind::QueueRoot ||
+			   inDir.kind == gpud::NodeKind::ProgRoot) {
 		if (!_tables->find(inDir.context)) {
 			return makeError(GenericError::NOENT, "readDirectory");
 		}
 		if (inDir.kind == gpud::NodeKind::CtxRoot) {
 			list(ContextEntries);
-		} else if (inDir.kind == gpud::NodeKind::QueueDir) {
-			list(Queues);
 		} else if (inDir.kind == gpud::NodeKind::ProgRoot) {
 			list(ProgramEntries);
 		} else {
@@ -515,6 +525,19 @@ GpuFS::readDirectory(INode const& dir, uint64 offset, kasofs::EntryDetail, Entry
 			auto const node =
 				_tables->describe({.kind = gpud::NodeKind::ProgRoot, .context = inDir.context, .item = number});
 			if (node.nLinks > 0 && !visitor(NumberName{number}.view(), node, number)) {
+				break;
+			}
+		}
+	} else if (inDir.kind == gpud::NodeKind::QueueDir) {
+		auto const context = _tables->find(inDir.context);
+		if (!context) {
+			return makeError(GenericError::NOENT, "readDirectory");
+		}
+		for (auto queue = context->gpu().nextQueue(offset); queue; queue = context->gpu().nextQueue((*queue).id + 1)) {
+			auto const number = static_cast<uint32>((*queue).id);
+			auto const node =
+				_tables->describe({.kind = gpud::NodeKind::QueueRoot, .context = inDir.context, .item = number});
+			if (node.nLinks > 0 && !visitor(NumberName{number}.view(), node, uint64{number} + 1)) {
 				break;
 			}
 		}
@@ -612,11 +635,21 @@ GpuFS::open(INode& node, Permissions op) {
 			} else if (id.kind == gpud::NodeKind::ProgLog) {
 				file.text = context->gpu().buildLog(id.item);
 			}
-		} else if (id.kind == gpud::NodeKind::QueueCtl) {
-			file.ctl   = std::make_shared<QueueFile>(context, op.isReadable());
+		} else if (isOfQueue(id.kind)) {
+			if (!context->gpu().queueInfo(id.item)) {
+				return makeError(GenericError::NOENT, "open");
+			}
 			file.queue = context;
-		} else if (id.kind == gpud::NodeKind::QueueSubmit) {
-			file.queue = context;
+			if (id.kind == gpud::NodeKind::QueueCtl) {
+				file.ctl = std::make_shared<QueueFile>(context, id.item, op.isReadable());
+			} else if (id.kind == gpud::NodeKind::QueueSubmit) {
+				file.submit = std::make_shared<SubmitFile>(context, id.item);
+			} else if (id.kind == gpud::NodeKind::QueueEvents) {
+				file.events = context->waits().openEvents(id.item);
+				if (!file.events) {
+					return makeError(GenericError::NOENT, "open");
+				}
+			}
 		}  // All others are directories. The server lists them by their nodes
 
 		return Ok(_tables->add(mv(file)));
@@ -645,9 +678,18 @@ GpuFS::close(OpenFID fid, INode&) {
 
 gpud::Result<Optional<GpuFS::size_type>>
 GpuFS::readAtOnce(OpenFID fid, size_type offset, MutableMemoryView dest) {
-	auto const* const file = _tables->fileOf(fid);
+	auto* const file = _tables->fileOf(fid);
 	if (!file) {
 		return makeError(GenericError::BADF, "read");
+	}
+	if (file->events) {
+		return file->events->read(offset, dest);
+	}
+	if (file->id.kind == gpud::NodeKind::QueueFence && offset == 0) {  // It tells the news without being opened again
+		auto const context = file->queue.lock();
+		try {
+			file->text = std::to_string(context ? context->waits().lastFinished(file->id.item) : 0) + '\n';
+		} catch (std::bad_alloc const&) { return makeError(GenericError::NOMEM, "read"); }
 	}
 	if (file->id.kind == gpud::NodeKind::Clone) {
 		auto const& gpu = file->context->gpu();
@@ -695,8 +737,7 @@ GpuFS::read(OpenFID fid, INode&, size_type offset, MutableMemoryView dest) {
 }
 
 
-/// Only commands, buffers and sources need another thread. All else is read at once, and can not be written, also
-/// "submit".
+/// Only commands, batches, buffers and sources need another thread. All else is read at once, and can not be written.
 gpud::Result<std::shared_ptr<kasofs::SharedContent>>
 GpuFS::share(OpenFID fid) {
 	auto const* const file = _tables->fileOf(fid);
@@ -706,6 +747,9 @@ GpuFS::share(OpenFID fid) {
 
 	if (file->mem) {
 		return Ok(std::shared_ptr<kasofs::SharedContent>{file->mem});
+	}
+	if (file->submit) {
+		return Ok(std::shared_ptr<kasofs::SharedContent>{file->submit});
 	}
 
 	return Ok(file->source ? std::shared_ptr<kasofs::SharedContent>{file->source}
@@ -765,7 +809,17 @@ GpuFS::wait(OpenFID fid, kasofs::WaitKind kind) {
 			if (!context) {
 				return errorFor(EndReason::Closed);
 			}
-			return Ok(std::unique_ptr<FileWait>{std::make_unique<CommandWait>(mv(context))});
+			return Ok(std::unique_ptr<FileWait>{std::make_unique<BatchWait>(mv(context), file->id.item)});
+		}
+		if (kind == kasofs::WaitKind::Data && file->events) {
+			if (file->events->isWaiting()) {
+				return makeError(GenericError::BUSY, "another read of this file waits already");
+			}
+			auto context = file->queue.lock();
+			if (!context) {
+				return errorFor(EndReason::Closed);
+			}
+			return Ok(std::unique_ptr<FileWait>{std::make_unique<EventWait>(mv(context), file->events)});
 		}
 
 		return Ok(std::unique_ptr<FileWait>{});

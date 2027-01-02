@@ -320,10 +320,20 @@ gpud::parseCommand(StringView text) noexcept {
 		}
 		return Ok(Command{.kind = Command::Kind::FreeProgram, .number = *program});
 	}
-	for (auto const planned : {"queue", "free-queue"}) {
-		if (name.equals(planned)) {
-			return makeError(SystemErrors::OPNOTSUPP, "more queues are not supported yet");
+	if (name.equals("queue")) {
+		auto const order		= words.next();
+		auto const isOutOfOrder = order.equals("out-of-order");
+		if ((!isOutOfOrder && !order.empty() && !order.equals("in-order")) || !words.next().empty()) {
+			return refuse("it has to be: queue [in-order|out-of-order]");
 		}
+		return Ok(Command{.kind = Command::Kind::MakeQueue, .isOutOfOrder = isOutOfOrder});
+	}
+	if (name.equals("free-queue")) {
+		auto const queue = parseNumber<uint64>(words.next());
+		if (!queue || !words.next().empty()) {
+			return refuse("it has to be: free-queue <queue>");
+		}
+		return Ok(Command{.kind = Command::Kind::FreeQueue, .number = *queue});
 	}
 
 	return refuse("there is no such command");
@@ -359,7 +369,10 @@ gpud::parseQueueCommand(StringView text) noexcept {
 		return Ok(QueueCommand{.kind = QueueCommand::Kind::Reset});
 	}
 	if (name.equals("cancel")) {
-		return makeError(SystemErrors::OPNOTSUPP, "cancel is not supported yet");
+		if (!words.next().empty()) {
+			return refuse("it has to be: cancel");
+		}
+		return Ok(QueueCommand{.kind = QueueCommand::Kind::Cancel});
 	}
 
 	return refuse("there is no such command");

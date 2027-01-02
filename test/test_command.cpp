@@ -191,14 +191,14 @@ TEST(TestCommand, saysWhy) {
 }
 
 
-/// So a client can tell a daemon that is too old from a mistake of its own.
-TEST(TestCommand, knowsWhatIsPlanned) {
-	for (auto const* const text : {"queue\n", "queue in-order\n", "free-queue 1\n"}) {
-		auto const result = parseCommand(StringView{text});
-		ASSERT_FALSE(result) << text;
-		EXPECT_EQ(EOPNOTSUPP, result.getError().value()) << text;
+TEST(TestCommand, parsesQueues) {
+	EXPECT_EQ((Command{.kind = Kind::MakeQueue}), parse("queue\n"));
+	EXPECT_EQ((Command{.kind = Kind::MakeQueue}), parse("queue in-order"));
+	EXPECT_EQ((Command{.kind = Kind::MakeQueue, .isOutOfOrder = true}), parse("queue out-of-order\n"));
+	EXPECT_EQ((Command{Kind::FreeQueue, 3}), parse("free-queue 3\n"));
+	for (auto const* const text : {"queue 1", "queue in-order 1", "queue out", "free-queue", "free-queue 1 2"}) {
+		EXPECT_FALSE(parse(text)) << text;
 	}
-	EXPECT_EQ("there is no such command", reasonOf("program\n"));
 }
 
 
@@ -568,8 +568,9 @@ TEST(TestQueueCommand, parsesOthers) {
 		EXPECT_EQ(QueueCommand::Kind::Reset, (*result).kind);
 	}
 	auto const cancel = parseForQueue("cancel\n");
-	ASSERT_FALSE(cancel);
-	EXPECT_EQ(EOPNOTSUPP, cancel.getError().value());
+	ASSERT_TRUE(cancel);
+	EXPECT_EQ(QueueCommand::Kind::Cancel, (*cancel).kind);
+	EXPECT_FALSE(parseForQueue("cancel 1\n"));
 }
 
 

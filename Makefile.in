@@ -11,12 +11,13 @@ CPPCHECK ?= cppcheck
 CONAN_FLAGS ?=
 CPPSTD ?= 23
 STRESS_SECONDS ?= 30
+FUZZ_SECONDS ?= 60
 
 ifdef CONAN_PROFILE
     CONAN_INSTALL_PROFILE = --profile:host "$(CONAN_PROFILE)"
 endif
 
-.PHONY: all build-config daemon tests test test-threads test-stress test-integration bench install
+.PHONY: all build-config daemon tests test test-threads test-stress test-integration fuzz bench install
 all: daemon
 
 # Unreleased dependencies must be in the Conan cache first: see ci/export-deps.sh.
@@ -59,6 +60,13 @@ test-stress: tests
 test-integration: daemon
 	NINEP_GPUD=$(BUILD_DIR)/bin/$(PROJECT) python3 test/integration/test_9p_gpud.py
 	NINEP_GPUD=$(BUILD_DIR)/bin/$(PROJECT) python3 test/integration/test_package.py
+
+# Any bytes for what reads batches and commands. It needs Clang: CC=clang CXX=clang++ ./configure
+fuzz: build-config
+	cmake --build $(BUILD_DIR) --target fuzz_parsers --parallel
+	mkdir -p $(BUILD_DIR)/corpus
+	$(BUILD_DIR)/bin/fuzz_parsers -max_total_time=$(FUZZ_SECONDS) -max_len=8192 -print_final_stats=1 \
+		-dict=test/fuzz/words.dict -artifact_prefix=$(BUILD_DIR)/ $(BUILD_DIR)/corpus
 
 # How fast data and kernels get to a worker and back: without 9P, and over a socket. Only a release build says something.
 bench: daemon

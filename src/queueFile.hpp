@@ -25,6 +25,8 @@
 #include "context.hpp"
 #include "replyFile.hpp"
 
+#include <kasofs/fs.hpp>
+
 #include <memory>
 
 
@@ -41,18 +43,44 @@ namespace gpud {
 class QueueFile final : public ReplyFile {
 public:
 	/// @param isReadable Whether somebody can read replies.
-	QueueFile(std::weak_ptr<Context> context, bool isReadable) noexcept
+	QueueFile(std::weak_ptr<Context> context, QueueId queue, bool isReadable) noexcept
 		: ReplyFile{isReadable}
-		, _context{Solace::mv(context)} {}
+		, _context{Solace::mv(context)}
+		, _queue{queue} {}
 
 	/// Do a command, whatever the offset.
 	auto write(size_type offset, Solace::MemoryView src) -> Result<size_type> override;
 
 private:
-	/// @return Number of the command that was accepted, or that the next one will have.
-	static auto perform(Context& context, QueueCommand const& command) -> Result<Solace::uint64>;
+	/// @return Number of the batch that was accepted, or that the next one must have, or 0.
+	auto perform(Context& context, QueueCommand const& command) const -> Result<Solace::uint64>;
 
 	std::weak_ptr<Context> const _context;
+	QueueId const				 _queue;
+};
+
+
+/**
+ * An open "submit". Each write is a whole batch, and waits until the worker has accepted it. To know when it is done,
+ * there is fsync. Like MemFile, this does not keep the context alive.
+ */
+class SubmitFile final : public kasofs::SharedContent {
+public:
+	SubmitFile(std::weak_ptr<Context> context, QueueId queue) noexcept
+		: _context{Solace::mv(context)}
+		, _queue{queue} {}
+
+	auto read(size_type offset, Solace::MutableMemoryView dest) -> Result<size_type> override;
+
+	/// Submit a batch, whatever the offset.
+	auto write(size_type offset, Solace::MemoryView src) -> Result<size_type> override;
+
+	/// GpuFS::wait is asked first, so this has nothing to do.
+	auto sync() -> Result<void> override;
+
+private:
+	std::weak_ptr<Context> const _context;
+	QueueId const				 _queue;
 };
 
 }  // End of namespace gpud

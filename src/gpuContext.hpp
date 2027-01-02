@@ -21,6 +21,7 @@
 #ifndef GPUD_GPUCONTEXT_HPP
 #define GPUD_GPUCONTEXT_HPP
 
+#include "batch.hpp"
 #include "descriptor.hpp"
 #include "nodeId.hpp"
 #include "shareQuota.hpp"
@@ -91,18 +92,24 @@ enum class BuildState : Solace::byte { Unbuilt, Building, Ready, Failed };
 using KernelRun		 = worker::KernelRun;
 using KernelArgument = worker::KernelArgument;
 
-/// What became of a command.
-struct CommandResult {
-	Solace::uint64 number{0};  //!< That run has returned
-	Solace::uint64 tag{0};  //!< That it was given to run with
+/// Number of a queue in its context. The first one is 0, and is always there. It is not used again.
+using QueueId = Solace::uint64;
+
+/// What became of a batch, or of one of its commands.
+struct BatchResult {
+	QueueId		   queue{0};
+	Solace::uint64 number{0};  //!< Of the batch in its queue
+	Solace::uint64 tag{0};  //!< That it was given to run or submit with
 	Solace::int32  status{0};  //!< 0, or an errno. If the context has ended, that of errorFor its reason
-	Solace::uint64 startNs{0};  //!< By a clock of the device: only differences mean something. Zeros if nobody knows
+	Solace::uint64 submittedNs{
+		0};  //!< By a clock of the device: only differences mean something. Zeros if nobody knows
+	Solace::uint64 startNs{0};
 	Solace::uint64 endNs{0};
 };
 
 /**
- * Learns what becomes of a context and its commands. It is called on the thread of the supervisor, and must not wait,
- * as all contexts would.
+ * Learns what becomes of a context and its batches. It is called on the thread of the supervisor, if nothing else is
+ * said, and must not wait, as all contexts would.
  *
  * Contexts share it, so it may not have references to them: none would ever be freed. The last context that is freed
  * can destroy it, on any thread.
@@ -111,12 +118,24 @@ class ContextObserver {
 public:
 	virtual ~ContextObserver() = default;
 
-	/// Called once for each context that was made, before all that is said of its commands: it is active, or has ended.
+	/// Called once for each context that was made, before all that is said of its batches: it is active, or has ended.
 	/// If it has, GpuContext::reason tells why. That can be before Supervisor::begin has returned, or without it.
 	virtual void onStarted(class GpuContext& context) noexcept = 0;
 
-	/// Called once for each command that was accepted, in their order. That can be before run has returned.
-	virtual void onFinished(class GpuContext& context, CommandResult const& result) noexcept = 0;
+	/// Called once for each batch that was accepted. Those of a queue come in the order of their numbers. That can be
+	/// before run or submit has returned.
+	virtual void onFinished(class GpuContext& context, BatchResult const& result) noexcept = 0;
+
+	/// Called before that for commands of a batch, if it has BatchHeader::Profile.
+	virtual void onProfiled(class GpuContext&, BatchResult const&, Solace::uint32 /*command*/) noexcept {}
+
+	/// Called once after the context has ended, when all is said of its batches.
+	virtual void onEnded(class GpuContext&) noexcept {}
+
+	/// Called by the thread that makes a queue, before anybody can use it, or that has freed one. This one can throw
+	/// std::bad_alloc, and then there is no queue.
+	virtual void onQueueMade(QueueId) {}
+	virtual void onQueueFreed(QueueId) noexcept {}
 };
 
 
@@ -145,11 +164,13 @@ public:
 		Solace::uint16 device{0};
 		Solace::uint32 maxBuffers{256};
 		Solace::uint32 maxPrograms{64};
+		Solace::uint32 maxQueues{4};
 		Solace::uint64 sharedBytes{
 			worker::PlaceSize};  //!< Size of the shared memory: a multiple of worker::PlaceSize. Builds get one more
 		std::shared_ptr<ContextObserver> observer{};  //!< Empty if nobody wants to know
 		BufferId  lastBuffer{NodeId::MaxItem};  //!< After it, no more can be made, as files have such numbers
 		ProgramId lastProgram{NodeId::MaxItem};  //!< The same
+		QueueId	  lastQueue{NodeId::MaxItem};
 	};
 
 	/// Most bytes of the source of a program, and of all programs together. The worker has them.
@@ -192,11 +213,29 @@ public:
 	auto read(BufferId buffer, Solace::uint64 offset, Solace::MutableMemoryView dest) -> Result<Solace::uint64>;
 
 	/**
-	 * Run a kernel, after all others that were accepted before. This only waits until it is accepted.
+	 * Run a kernel, after all batches that the queue has accepted before. This only waits until it is accepted. If it
+	 * fails, nothing has changed.
 	 * @param tag For the observer, which learns of the end. It learns nothing if this fails.
-	 * @return Number of the command: 1 for the first one that was accepted, and one more for each after it.
+	 * @return Number of its batch: 1 for the first one in this queue, and one more for each after it.
 	 */
-	auto run(KernelRun const& kernel, Solace::uint64 tag) -> Result<Solace::uint64>;
+	auto run(KernelRun const& kernel, Solace::uint64 tag, QueueId queue = 0) -> Result<Solace::uint64>;
+
+	/**
+	 * The same for a batch that has a number already, see BatchNumbers. It waits for those before it.
+	 *
+	 * If its number can be used, and the batch is refused with INVAL or NOENT, the queue is broken: those after it can
+	 * count on its work. It is the same if it fails later. Then others fail with CANCELED until the queue is reset.
+	 */
+	auto submit(QueueId queue, Solace::MemoryView batch, Solace::uint64 tag) -> Result<Solace::uint64>;
+
+	/// @param isOutOfOrder Whether commands of a batch may overlap. Batches never do.
+	auto makeQueue(bool isOutOfOrder) -> Result<QueueId>;
+
+	/// It fails with BUSY if it has batches that are not done, or if it is the queue 0.
+	auto freeQueue(QueueId queue) -> Result<void>;
+
+	/// Make a broken queue usable again, and give up what its batches wait for. @return Number of the next one.
+	auto resetQueue(QueueId queue) -> Result<Solace::uint64>;
 
 	/// Forget a program. Commands that were accepted before can still use it. It fails with BUSY while it is built.
 	auto freeProgram(ProgramId program) -> Result<void>;
@@ -236,8 +275,23 @@ public:
 	std::string describeBuild(ProgramId program) const;
 	std::string buildLog(ProgramId program) const;
 
-	/// @return Number of the last command that was accepted, or 0. It never gets less, also if the context ends.
-	Solace::uint64 lastCommand() const noexcept;
+	/// Nothing can be run in this queue from now on, until it is reset. Only the first error counts.
+	void breakQueue(QueueId queue, Solace::int32 error) noexcept;
+
+	struct QueueInfo {
+		QueueId		   id{0};
+		Solace::uint64 lastAccepted{0};  //!< Number of a batch, or 0. It never gets less, also if the context ends
+		Solace::uint64 validFrom{1};  //!< Errors of batches before this one count no more: it was reset since
+		Solace::int32  error{0};  //!< Why it is broken, or 0
+		bool		   hasGap{false};  //!< A batch before the last one is missing
+	};
+
+	auto queueInfo(QueueId queue) const noexcept -> Solace::Optional<QueueInfo>;
+
+	/// @return The first queue with this number or a higher one.
+	auto nextQueue(QueueId from) const noexcept -> Solace::Optional<QueueInfo>;
+
+	Solace::uint32 queueCount() const noexcept;
 
 	/// @return Size of a buffer, or none if there is no such one.
 	auto bufferSize(BufferId buffer) const noexcept -> Solace::Optional<Solace::uint64>;
@@ -289,7 +343,7 @@ private:
 		BufferId	   id{0};
 		Solace::uint64 bytes{0};
 		State		   state{State::Usable};
-		Solace::uint64 lastUse{0};  //!< How many commands have to finish until none uses it
+		Solace::uint64 users{0};  //!< A bit for each place in _batches whose batch uses it
 	};
 
 	struct Program {
@@ -302,19 +356,34 @@ private:
 		std::string	   kernels{};
 	};
 
-	/// A command that the worker has accepted. They finish in this order.
-	struct Command {
-		Solace::uint64 request{0};  //!< Number of the request for it
+	/// A batch that the worker has accepted.
+	struct Batch {
+		Solace::uint64 request{0};  //!< Number of the request for it, or 0 if this place is free
+		QueueId		   queue{0};
 		Solace::uint64 number{0};
 		Solace::uint64 tag{0};
+		Solace::uint32 commandCount{0};
+		Solace::uint32 profiled{0};  //!< Commands from this index on can still be reported
 	};
 
-	/// What the supervisor needs to know of a command when the worker accepts it. Nobody else may note it: the command
-	/// can have finished before the thread that has asked for it goes on.
+	struct Queue {
+		QueueId		   id{0};
+		BatchNumbers   numbers{};
+		Solace::uint64 lastAccepted{0};
+		Solace::uint64 validFrom{1};
+		Solace::int32  error{0};
+		Solace::uint32 pendingCount{0};  //!< Batches that are not done, also those that the worker was only asked for
+		bool		   isDispatching{false};  //!< A kernel got the next number, and can still have to give it back
+		Clock::time_point since{Clock::time_point::max()};  //!< When the first batch could begin, if it can
+	};
+
+	/// What the supervisor needs to know of a batch when the worker accepts it. Nobody else may note it: the batch can
+	/// have finished before the thread that has asked for it goes on.
 	struct Submission {
-		KernelRun const& kernel;
-		Solace::uint64	 tag;
-		Solace::uint64	 number{0};  //!< That it got, once it is accepted
+		BatchNeeds const& needs;
+		QueueId			  queue;
+		Solace::uint64	  number;
+		Solace::uint64	  tag;
 	};
 
 	/// A request to the worker. The thread that has taken it waits until the supervisor has answered or abandoned it.
@@ -331,13 +400,13 @@ private:
 		Solace::int32		  status{0};
 		Solace::uint64		  number{0};
 		Clock::time_point	  sentAt{};
-		Submission*			  submission{nullptr};  //!< If it is to run a command
+		Submission const*	  submission{nullptr};  //!< If it is a batch
 		bool				  isBuild{false};  //!< It has a limit of its own
 		std::binary_semaphore isOver{0};
 	};
 
 	static constexpr size_t MaxRequests = worker::MaxRequests;
-	static constexpr size_t MaxCommands = worker::MaxCommands;
+	static constexpr size_t MaxBatches	= worker::MaxBatches;
 	static constexpr size_t NoPlace		= ~size_t{0};
 
 	class Exchange;
@@ -348,31 +417,45 @@ private:
 	// For the supervisor
 	bool answer(Solace::uint64 number, Solace::int32 status) noexcept;
 	void abandonRequests() noexcept;
-	bool finishCommand(Solace::uint64 request, CommandResult result) noexcept;
-	void failCommands() noexcept;
+	bool finishBatch(Solace::uint64 request, BatchResult result) noexcept;
+	bool reportCommand(Solace::uint64 request, BatchResult result, Solace::uint64 command) noexcept;
+	void failBatches() noexcept;
 
 	/// Since when the first one waits that has a limit, if there is any.
 	struct Waiting {
 		static constexpr Clock::time_point Never = Clock::time_point::max();
 
 		Clock::time_point requestSince{Never};
-		Clock::time_point commandSince{Never};
+		Clock::time_point batchSince{Never};
 		Clock::time_point buildSince{Never};
 	};
 	Waiting waiting() const noexcept;
 
 	// With the mutex
-	auto find(BufferId buffer) noexcept -> Buffer*;  //!< In any state. Nullptr if there is none
-	auto findUsable(BufferId buffer) const noexcept -> Buffer const*;
-	auto findProgram(ProgramId program) noexcept -> Program*;
-	auto findProgram(ProgramId program) const noexcept -> Program const*;
-	void accept(Solace::uint64 request, Submission& submission) noexcept;
-	void removeUnused() noexcept;
+	auto		find(BufferId buffer) noexcept -> Buffer*;  //!< In any state. Nullptr if there is none
+	auto		findUsable(BufferId buffer) const noexcept -> Buffer const*;
+	auto		findProgram(ProgramId program) noexcept -> Program*;
+	auto		findProgram(ProgramId program) const noexcept -> Program const*;
+	auto		findQueue(QueueId queue) noexcept -> Queue*;
+	auto		findQueue(QueueId queue) const noexcept -> Queue const*;
+	auto		findToUse(QueueId queue) noexcept -> Result<Queue*>;
+	auto		firstPending(QueueId queue) noexcept -> Batch*;
+	void		accept(Solace::uint64 request, Submission const& submission) noexcept;
+	void		forget(Batch& batch) noexcept;
+	void		noteTurn(Queue& queue, bool isOneOver) noexcept;
+	static auto describe(Queue const& queue) noexcept -> QueueInfo;
+	void		removeUnused() noexcept;
 
 	/// Errors that an operation has before it asks the worker. With the mutex.
 	auto checkActive() const noexcept -> Result<void>;
-	bool hasBuffersOf(KernelRun const& kernel) const noexcept;
+	auto check(BatchNeeds const& needs) const noexcept -> Result<void>;
 	auto checkProgram(ProgramId program) const noexcept -> Result<void>;
+
+	/// Have the worker take a batch whose number was used. The queue counts it already.
+	auto send(Solace::MemoryView batch, Submission const& submission) -> Result<void>;
+
+	/// A batch was refused, and its number was used.
+	void skip(QueueId queue, Solace::uint64 number, Solace::Error const& error);
 
 	/// To change a program. With the mutex.
 	auto findToChange(ProgramId program) noexcept -> Result<Program*>;
@@ -407,13 +490,11 @@ private:
 	Solace::uint64		 _sourceBytes{0};  //!< Of all programs
 	bool				 _isBuilding{false};  //!< Somebody has the place for that. There is one build at a time
 
-	std::array<Command, MaxCommands> _commands{};  //!< A ring, of those that were accepted
-	size_t							 _firstCommand{0};
-	size_t							 _acceptedCount{0};  //!< Those in the ring
-	size_t							 _commandCount{0};  //!< Also those that the worker was only asked for
-	Solace::uint64					 _lastCommand{0};  //!< Number of the last one that was accepted
-	Solace::uint64					 _finishedCommands{0};  //!< So far, without those that the end of the context ended
-	Clock::time_point				 _commandSince{};  //!< When the first one could begin
+	std::vector<Queue>			  _queues{};  //!< By number
+	QueueId						  _lastQueue{0};
+	Solace::uint32				  _queueCount{1};  //!< Also those that are being made or freed
+	std::array<Batch, MaxBatches> _batches{};  //!< Those that were accepted
+	size_t						  _batchCount{0};  //!< Also those that the worker was only asked for
 
 	std::array<Request, MaxRequests> _requests{};
 	Solace::uint64					 _requestCount{0};  //!< So far, for their numbers

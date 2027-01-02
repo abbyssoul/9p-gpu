@@ -22,7 +22,7 @@ Each is a commit or more, with its tests, and CI stays green.
 | 4 | Confinement *(done)* | 3 | `no_new_privs`, limits, and Landlock in the worker, and a daemon that can not be read by it |
 | 5 | Package *(done)* | 6 | `.deb` with the daemon, its worker, a systemd unit, manual pages, and `mount.9ps` as a package of its own. A release on GitHub, made by CI from a tag |
 | 6 | **Version 0.1** *(release candidate, see [below](#release-candidate))* | | Installed from the release page on machines with AMD and NVIDIA, and used from another one |
-| 7 | Queues and batches | 2 | `queue`, `submit` with `9PGQ` and a fuzzer, `fence`, `events`, `cancel` |
+| 7 | Queues and batches *(done, see [below](#queues-and-batches))* | 2 | `queue`, `submit` with `9PGQ` and a fuzzer, `fence`, `events`, `cancel` |
 | 8 | `stats`, and news for `+changes` | 2 | The rest of the schema |
 
 Phases 4 and 5, a client library and OpenCL for programs that know nothing of this, come after the [decision](roadmap.md#phase-3--openclbackend) at the end of
@@ -107,6 +107,19 @@ mounted it over the local network, with `9p-gpu-client` from the same page and L
 
 On these two, the package was unpacked and the daemon run by an ordinary user, not installed as a service. CI does that on Debian 12 and 13, and Ubuntu
 22.04 and 24.04, with PoCL or the mock. What is left for 0.1.0 is the service on both computers.
+
+## Queues and batches
+
+As the [specification](filesystem-spec.md#38-ctxcidqueueqid--command-submission--synchronization) says. What was decided while it was built:
+
+- **The time limit is that of a batch,** and no longer of a kernel. The daemon can not know how far the GPU is within one, unless it asks for times.
+- **All commands of a batch are given to the driver at once.** 1,000 small kernels take 39 ms with Intel's driver in one batch, and 57 to 136 ms with 1,000 times `dispatch`, without
+  any network. On a mount, each `dispatch` is a round trip too.
+- **To bind a program forgets its arguments,** so that a batch never depends on what somebody else has set.
+- **`EBUSY` gives the number back,** and all other errors do not. Batches that overtook this one wait for it, so they have to learn that it does not come.
+- **A break is known to the worker too,** which may have got the next batches already. It ends them without running them, until `reset`.
+
+`make fuzz` tries any bytes for the parser. It was checked with faults on purpose. It missed one of four, until accepted batches were written again and compared.
 
 ## Risks
 

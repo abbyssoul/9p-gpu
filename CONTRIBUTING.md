@@ -19,6 +19,7 @@ make test
 make test-integration
 make test-threads   # with ThreadSanitizer
 make test-stress    # contexts that start and end at random, for 30 s
+make fuzz           # any bytes for what reads batches and commands, for 60 s. It needs Clang
 make bench          # how fast data and kernels get to a worker and back, with nothing else running
 ```
 

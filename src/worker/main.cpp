@@ -16,6 +16,7 @@
 #include "../confinement.hpp"
 #include "../sharedMemory.hpp"
 #include "../workerProtocol.hpp"
+#include "batches.hpp"
 #include "mockBackend.hpp"
 #include "openClBackend.hpp"
 
@@ -25,7 +26,6 @@
 #include <array>
 #include <cerrno>
 #include <charconv>
-#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -119,11 +119,6 @@ private:
 	size_t					_count{0};
 };
 
-struct Command {
-	std::uint64_t				number{0};
-	std::unique_ptr<GpuCommand> command;
-};
-
 /// A program to build.
 struct BuildJob {
 	std::uint64_t			  number{0};  //!< Of the request
@@ -136,7 +131,7 @@ struct BuildJob {
 
 using Builds   = WaitingLine<BuildJob, MaxRequests>;
 using Requests = WaitingLine<Message, MaxRequests>;
-using Commands = WaitingLine<Command, MaxCommands>;
+using Queues   = std::map<std::uint64_t, BatchQueue>;
 
 /// The part of the shared memory that a request names.
 Solace::MutableMemoryView
@@ -221,26 +216,42 @@ perform(GpuBackend& backend, Sources& sources, Message const& request, gpud::Sha
 	case MessageKind::Ready:
 	case MessageKind::Done:
 	case MessageKind::Finished:
+	case MessageKind::Profiled:
 	case MessageKind::Build:
-	case MessageKind::Run: break;  // That has an answer and a command
+	case MessageKind::Submit:
+	case MessageKind::MakeQueue:
+	case MessageKind::FreeQueue:
+	case MessageKind::SkipBatch:
+	case MessageKind::ResetQueue: break;  // They are for others
 	}
 
 	leave(BadMessage);
 }
 
-Solace::Result<std::unique_ptr<GpuCommand>, Solace::Error>
-prepare(GpuBackend& backend, Message const& request, gpud::SharedMemory const& shared) {
-	auto const place = placeOf(request, shared);
-	auto	   run	 = KernelRun{};
-	if (place.size() != sizeof(run)) {
-		leave(BadMessage);
+GpuBackend::Result
+makeQueue(GpuBackend& backend, Queues& queues, std::uint64_t id, bool isOutOfOrder) {
+	return backend.makeQueue(isOutOfOrder).then([&](std::unique_ptr<GpuQueue>&& queue) {
+		queues.try_emplace(id, std::move(queue), &send);
+	});
+}
+
+/// What is asked of a queue. Those that are not there were just freed, and nothing is left to be done.
+GpuBackend::Result
+perform(Queues& queues, Message const& request) {
+	auto const found  = queues.find(request.values[0]);
+	auto const number = request.values[1];
+	if (found == queues.end()) {
+		return Solace::Ok();
 	}
-	std::memcpy(&run, place.dataAddress(), sizeof(run));
-	if (!hasPossibleSizes(run)) {
+	if (request.kind == MessageKind::FreeQueue) {
+		queues.erase(found);
+	} else if (request.kind == MessageKind::ResetQueue) {
+		found->second.reset(number);
+	} else if (!found->second.skip(number)) {
 		leave(BadMessage);
 	}
 
-	return backend.prepare(run);
+	return Solace::Ok();
 }
 
 BuildJob
@@ -298,37 +309,18 @@ buildPrograms(GpuBackend& backend, Builds& builds) {
 }
 
 
-std::uint64_t
-nowNs() noexcept {
-	auto const now = std::chrono::steady_clock::now().time_since_epoch();
-	return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
-}
-
-/// Run commands, one after the other.
-[[noreturn]] void
-runCommands(Commands& commands) {
-	while (true) {
-		auto next		  = commands.pop();
-		auto message	  = Message{};
-		message.kind	  = MessageKind::Finished;
-		message.request	  = next.number;
-		message.values[0] = nowNs();
-		auto const result = next.command->run();
-		message.values[1] = nowNs();
-		message.status	  = result ? 0 : result.getError().value();
-		next.command.reset();  // First, as the daemon then counts its buffers as free
-		send(message);
-	}
-}
-
 /// Do what the daemon asks for, one after the other. This thread calls the backend, which can take for ever.
 void
-serve(std::string_view backendName, std::string_view device, Requests& requests, Commands& commands) {
+serve(std::string_view backendName, std::string_view device, Requests& requests) {
 	auto const shared = gpud::SharedMemory::open(gpud::Descriptor{MemoryDescriptor});
 	if (!shared) {
 		leave(BadArguments);
 	}
-	auto const backend	= makeBackend(backendName, device);
+	auto const backend = makeBackend(backendName, device);
+	auto	   queues  = Queues{};
+	if (!makeQueue(*backend, queues, 0, false)) {
+		leave(NoDevice);
+	}
 	auto const info		= backend->info();
 	auto const textSize = std::min(info.text.size(), static_cast<size_t>(MaxDeviceText));
 	std::memcpy((*shared).data(), info.text.data(), textSize);
@@ -347,11 +339,15 @@ serve(std::string_view backendName, std::string_view device, Requests& requests,
 		auto	   answer  = Message{};
 		answer.kind		   = MessageKind::Done;
 		answer.request	   = request.request;
-		if (request.kind == MessageKind::Run) {
-			auto prepared = prepare(*backend, request, *shared);
-			answer.status = prepared ? 0 : prepared.getError().value();
+		if (request.kind == MessageKind::Submit) {
+			auto const queue = queues.find(request.values[0]);
+			if (queue == queues.end()) {
+				leave(BadMessage);
+			}
+			auto batch	  = PreparedBatch::make(*backend, placeOf(request, *shared));
+			answer.status = batch ? 0 : batch.getError().value();
 			send(answer);  // Before it can finish
-			if (prepared && !commands.push({request.request, prepared.moveResult()})) {
+			if (batch && !queue->second.push(request.values[1], request.request, batch.moveResult())) {
 				leave(BadMessage);
 			}
 			continue;
@@ -364,8 +360,13 @@ serve(std::string_view backendName, std::string_view device, Requests& requests,
 			continue;  // The builder answers
 		}
 
-		auto const result = perform(*backend, sources, request, *shared);
-		answer.status	  = result ? 0 : result.getError().value();
+		auto const isOfQueue = request.kind == MessageKind::FreeQueue || request.kind == MessageKind::SkipBatch ||
+							   request.kind == MessageKind::ResetQueue;
+		auto const result	 = request.kind == MessageKind::MakeQueue
+								   ? makeQueue(*backend, queues, request.values[0], request.values[1] != 0)
+							   : isOfQueue ? perform(queues, request)
+										   : perform(*backend, sources, request, *shared);
+		answer.status		 = result ? 0 : result.getError().value();
 		send(answer);
 	}
 }
@@ -420,8 +421,6 @@ main(int argc, char const* argv[]) {
 	}
 
 	auto	   requests = Requests{};
-	auto	   commands = Commands{};
-	auto const server	= std::jthread{[&]() { serve(argv[1], argv[2], requests, commands); }};
-	auto const runner	= std::jthread{[&]() { runCommands(commands); }};
+	auto const server	= std::jthread{[&]() { serve(argv[1], argv[2], requests); }};
 	control(requests);
 }

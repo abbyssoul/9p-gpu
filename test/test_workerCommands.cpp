@@ -35,7 +35,7 @@ namespace {
 
 struct Results final : public ContextObserver {
 	struct Entry {
-		CommandResult	  result;
+		BatchResult		  result;
 		Clock::time_point at;
 		uint64			  chargedBytes;
 	};
@@ -46,7 +46,7 @@ struct Results final : public ContextObserver {
 		++started;
 	}
 
-	void onFinished(GpuContext& context, CommandResult const& result) noexcept override {
+	void onFinished(GpuContext& context, BatchResult const& result) noexcept override {
 		{
 			auto const lock = std::lock_guard{mutex};
 			all.push_back({result, Clock::now(), context.chargedBytes()});
@@ -72,11 +72,6 @@ struct Results final : public ContextObserver {
 
 	std::atomic<std::chrono::milliseconds> delay{0ms};  //!< Holds the supervisor up
 };
-
-uint64
-orZero(gpud::Result<uint64> const& number) {
-	return number ? *number : 0;
-}
 
 template <typename T>
 Bytes
@@ -124,14 +119,14 @@ TEST_F(TestWorkerCommands, runsKernels) {
 	beginHonest();
 	auto const context = startObserved();
 	ASSERT_TRUE(context);
-	EXPECT_EQ(0U, context->lastCommand());
+	EXPECT_EQ(0U, lastBatch(context));
 	auto const a   = store<float>(context, {1, 2, 3, 4});
 	auto const b   = store<float>(context, {10, 20, 30, 40});
 	auto const sum = store<float>(context, {0, 0, 0, 0, 0});
 	auto const n   = store<uint32>(context, {1, 2, 3, 4});
 
 	EXPECT_TRUE(context->run(makeRun("vec_add", {bufferOf(a), bufferOf(b), bufferOf(sum)}, 4), 7));
-	EXPECT_EQ(1U, context->lastCommand());
+	EXPECT_EQ(1U, lastBatch(context));
 	EXPECT_TRUE(context->run(makeRun("saxpy", {valueOf(0.5F), bufferOf(a), bufferOf(b)}, 3), 8));
 	EXPECT_TRUE(context->run(makeRun("copy", {bufferOf(n), bufferOf(a, 4)}, 2), 9));
 	auto second		 = makeRun("fill", {bufferOf(n), valueOf(uint32{99})}, 2);
@@ -178,6 +173,7 @@ TEST_F(TestWorkerCommands, refusesWhatIsWrong) {
 	};
 	auto const			  good		  = makeRun("fill", {bufferOf(buffer), valueOf(uint32{7})}, 4);
 	constexpr auto const* NotPossible = "these sizes are not possible";
+	constexpr auto const* NoWork	  = "dispatch: a size is 0, or one that is not used is not";
 	auto const			  cases		  = std::vector<Case>{
 		{"kernel", ENOENT, makeRun("nothing"), "there is no such kernel"},
 		{"part of a name", ENOENT, makeRun("fil", {bufferOf(buffer), valueOf(uint32{7})}), "there is no such kernel"},
@@ -195,11 +191,12 @@ TEST_F(TestWorkerCommands, refusesWhatIsWrong) {
 		{"size of value", EINVAL, with(good, [](auto& run) { run.arguments[1].size = 8; })},
 		{"no dimensions", EINVAL, with(good, [](auto& run) { run.dimensions = 0; }), NotPossible},
 		{"too many dimensions", EINVAL, with(good, [](auto& run) { run.dimensions = 4; }), NotPossible},
-		{"no work", EINVAL, with(good, [](auto& run) { run.global[0] = 0; })},
+		{"no work", EINVAL, with(good, [](auto& run) { run.global[0] = 0; }), NoWork},
 		{"past the buffer", EINVAL, with(good, [](auto& run) { run.global[0] = 5; })},
 		{"offset past the buffer", EINVAL, with(good, [](auto& run) { run.offset[0] = 1; })},
 		{"view past the buffer", EINVAL, with(good, [](auto& run) { run.arguments[0].offset = 4; })},
-		{"view far past the buffer", EINVAL, with(good, [](auto& run) { run.arguments[0].offset = 400; })},
+		{"view far past the buffer", EINVAL, with(good, [](auto& run) { run.arguments[0].offset = 400; }),
+		 "it goes past the end of a buffer"},
 		{"odd view", EINVAL,
 		 with(good,
 			  [](auto& run) {
@@ -214,7 +211,7 @@ TEST_F(TestWorkerCommands, refusesWhatIsWrong) {
 				  run.hasLocal = 1;
 				  run.local[0] = 3;
 			  })},
-		{"no groups", EINVAL, with(good, [](auto& run) { run.hasLocal = 1; })},
+		{"no groups", EINVAL, with(good, [](auto& run) { run.hasLocal = 1; }), NoWork},
 	};
 	for (auto round = 0; round < 4; ++round) {  // More than there can be commands: each gives its place back
 		for (auto const& [name, error, run, words] : cases) {
@@ -277,7 +274,7 @@ TEST_F(TestWorkerCommands, limitsTheirNumber) {
 	auto const refused = context->run(fill, 64);
 	ASSERT_EQ(EBUSY, errorOf(refused));
 	EXPECT_STREQ("too many commands are not done yet", refused.getError().tag().data());
-	EXPECT_EQ(64U, context->lastCommand());
+	EXPECT_EQ(64U, lastBatch(context));
 	EXPECT_EQ(0U, results.count());
 	results.waitFor(64);
 	EXPECT_EQ(65U, orZero(context->run(fill, 65)));
@@ -315,7 +312,7 @@ TEST_F(TestWorkerCommands, endsAKernelThatHangs) {
 	EXPECT_EQ(3U, all[2].result.tag);
 	EXPECT_EQ(2U, all[1].result.number);
 	EXPECT_EQ(3U, all[2].result.number);
-	EXPECT_EQ(3U, context->lastCommand()) << "It does not go back with the context";
+	EXPECT_EQ(3U, lastBatch(context)) << "It does not go back with the context";
 	EXPECT_LE(400ms, all[1].at - began);
 	EXPECT_GT(1s, all[1].at - began);
 	EXPECT_EQ(EndReason::KernelTimeout, context->reason());
@@ -579,7 +576,7 @@ TEST_F(TestWorkerCommands, numbersThemInTheirOrder) {
 		ASSERT_EQ(tags[i + 1], all[i].result.tag + 1);
 	}
 	EXPECT_TRUE(contains(context, last, 0, bytesOf<uint32>({static_cast<uint32>(all.back().result.tag)})));
-	EXPECT_EQ(Threads * Each, context->lastCommand());
+	EXPECT_EQ(Threads * Each, lastBatch(context));
 }
 
 

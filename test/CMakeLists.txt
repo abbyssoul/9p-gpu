@@ -2,6 +2,7 @@ set(TEST_SOURCE_FILES
         ci/teamcity_messages.cpp
         ci/teamcity_gtest.cpp
         main_gtest.cpp
+        test_batch.cpp
         test_command.cpp
         test_config.cpp
         test_daemon.cpp
@@ -42,6 +43,7 @@ add_executable(test_workers EXCLUDE_FROM_ALL main_gtest.cpp ci/teamcity_messages
     test_mem.cpp
     test_program.cpp
     test_queue.cpp
+    test_submit.cpp
     )
 target_link_libraries(test_workers ${PROJECT_NAME}_workers GTest::gtest)
 target_compile_definitions(test_workers PRIVATE LYING_WORKER="$<TARGET_FILE:lying-worker>")
@@ -67,6 +69,16 @@ add_executable(test_gpuFsAllocation EXCLUDE_FROM_ALL test_gpuFsAllocation.cpp)
 target_link_libraries(test_gpuFsAllocation ${PROJECT_NAME}_workers)
 add_dependencies(test_gpuFsAllocation 9p-gpu-worker)
 add_test(NAME test_gpuFsAllocation COMMAND test_gpuFsAllocation)
+
+# Any bytes for what reads batches and commands, see "make fuzz". Only Clang has libFuzzer
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  add_executable(fuzz_parsers EXCLUDE_FROM_ALL fuzz/parsers.cpp ../src/batch.cpp ../src/command.cpp)
+  target_include_directories(fuzz_parsers PRIVATE ${PROJECT_SOURCE_DIR}/src)
+  target_compile_features(fuzz_parsers PRIVATE cxx_std_23)
+  target_compile_options(fuzz_parsers PRIVATE -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all)
+  target_link_options(fuzz_parsers PRIVATE -fsanitize=fuzzer,address,undefined)
+  target_link_libraries(fuzz_parsers PRIVATE libapsio::libapsio)
+endif()
 
 # Not a test, see "make bench". It is only built with the tests, so that it does not get old
 add_executable(bench_transfers EXCLUDE_FROM_ALL bench/transfers.cpp)

@@ -26,4 +26,5 @@ install(TARGETS mount.9ps RUNTIME DESTINATION ${CMAKE_INSTALL_SBINDIR} COMPONENT
 install(FILES ${MOUNT_HELPER_DIR}/mount.9ps.8 DESTINATION ${CMAKE_INSTALL_MANDIR}/man8 COMPONENT client)
 # Not with the documents, which minimal systems leave out, such as Ubuntu's
 install(PROGRAMS ${PROJECT_SOURCE_DIR}/examples/vec_add.sh ${PROJECT_SOURCE_DIR}/examples/sgemm.py
+  ${PROJECT_SOURCE_DIR}/examples/batch.py
   DESTINATION ${CMAKE_INSTALL_DATADIR}/9p-gpu-client/examples COMPONENT client)

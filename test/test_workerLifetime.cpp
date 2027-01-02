@@ -52,7 +52,7 @@ struct Observer final : public ContextObserver {
 		++_told->started;  // Last: tests wait for this
 	}
 
-	void onFinished(GpuContext&, CommandResult const&) noexcept override {}
+	void onFinished(GpuContext&, BatchResult const&) noexcept override {}
 
 private:
 	std::shared_ptr<Told> const _told;  //!< The supervisor can be the last that has the context

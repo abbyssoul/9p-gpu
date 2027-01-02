@@ -454,7 +454,8 @@ fails(lambda: os.pread(g, 10, 0), errno.ECANCELED)
         self.mount()
         examples = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../examples")
         for command, last in ((["sh", f"{examples}/vec_add.sh"], "65536 sums are right"),
-                              ([sys.executable, f"{examples}/sgemm.py"], "The result is right")):
+                              ([sys.executable, f"{examples}/sgemm.py"], "The result is right"),
+                              ([sys.executable, f"{examples}/batch.py"], "The result is right")):
             done = self.run_as_user([*command, self.mount_point])
             self.assertEqual((0, "", last), (done.returncode, done.stderr, done.stdout.splitlines()[-1]), done)
         self.unmount(self.mount_point)
@@ -539,6 +540,75 @@ assert done.returncode == 0
 assert command(b"reset") == b"ok 2\\n"
 """)
         self.assertEqual((0, ""), (res.returncode, res.stderr))
+
+    def test_batches(self):
+        """A program gets each record of "events" at once, although it asks for more, and can wait for the next."""
+        # Its text, as others may not read this directory
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../examples/batch.py"), encoding="utf-8") as f:
+            module = f"__name__ = 'batch'\n{f.read()}"
+        res = self.python(module + """
+import threading
+clone = os.open("clone", os.O_RDONLY)
+queue = "ctx/" + os.read(clone, 100).decode().strip() + "/queue/0/"
+ctl = os.open("ctx/1/ctl", os.O_RDWR)
+os.write(ctl, b"alloc 4096")
+assert os.read(ctl, 100) == b"ok 1\\n"
+submit = os.open(queue + "submit", os.O_WRONLY)
+events = os.open(queue + "events", os.O_RDONLY)
+fence = os.open(queue + "fence", os.O_RDONLY)
+def nap(number, ms):
+    return bytes(Batch(number).bind(0, "sleep_ms").value(0, "I", ms).dispatch(1))
+for number in range(1, 20):
+    begin = time.monotonic()
+    os.write(submit, nap(number, 20))
+    done = events_of(os.read(events, 4096))
+    took = time.monotonic() - begin
+    assert [(e.batch, e.command, e.status) for e in done] == [(number, WHOLE_BATCH, 0)], done
+    assert 0.02 <= took < 0.5, took
+    assert os.pread(fence, 100, 0) == b"%d\\n" % number
+
+# A large one, with an effect
+many = Batch(20)
+for i in range(3000):
+    many.fill(1, i % 1024 * 4, 4, i.to_bytes(4, "little"))
+assert os.write(submit, bytes(many)) == len(bytes(many))
+os.fsync(submit)
+with open("ctx/1/mem/1", "rb", buffering=0) as mem:
+    assert mem.read(4) == (2048).to_bytes(4, "little")
+assert len(events_of(os.read(events, 4096))) == 1
+
+# A batch is refused, and those after it do not run. The errors of write are only sure to arrive with fsync
+try:
+    os.write(submit, bytes(Batch(21).bind(7, "a")))
+    os.fsync(submit)
+    print("nobody has said that it was refused")
+except OSError as error:
+    assert error.errno == errno.ENOENT, error
+q = os.open(queue + "ctl", os.O_RDWR)
+os.write(q, b"reset")
+assert os.read(q, 100) == b"ok 22\\n"
+
+# A read that waits can be given up, and ends with the context
+waiting = threading.Thread(target=lambda: print(len(os.read(events, 4096)), flush=True))
+waiting.start()
+time.sleep(0.2)
+os.write(ctl, b"destroy")
+waiting.join(5)
+""")
+        self.assertEqual((0, "0\n", ""), (res.returncode, res.stdout, res.stderr))
+
+    def test_killed_during_events(self):
+        """To read events waits for as long as it takes, and a signal ends it at once."""
+        holder = self.background(["bash", "-c", "exec 3<clone; read c <&3; echo $c; read"])
+        number = holder.stdout.readline().strip()
+        reading = self.background(["cat", f"ctx/{number}/queue/0/events"])
+        time.sleep(0.3)
+        self.assertIsNone(reading.poll())
+        begin = time.monotonic()
+        reading.terminate()
+        reading.wait(5)
+        self.assertLess(time.monotonic() - begin, 1)
+        self.assertEqual("9p-gpu 1\n", self.shell("cat version"))
 
     def test_killed_during_fsync(self):
         """A signal that ends a program ends its wait. One that it handles does not. That is Linux."""
@@ -805,6 +875,7 @@ for what, expected in (("destroy", errno.ECANCELED), ("crash", errno.EIO), ("han
                              (status.st_mode, status.st_uid, status.st_size), name)
         found = self.shell("exec 3<clone; read c <&3; cd ctx/$c/queue; stat -c '%n %a %F %s' . 0 0/*")
         self.assertEqual([". 555 directory", "0 555 directory", "0/ctl 666 regular empty file 0",
+                          "0/events 444 regular empty file 0", "0/fence 444 regular empty file 0",
                           "0/submit 222 regular empty file 0"],
                          [line if "file" in line else line.rsplit(" ", 1)[0] for line in found.splitlines()])
 
