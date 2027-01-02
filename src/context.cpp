@@ -106,6 +106,7 @@ Context::describe() const {
 					   "lost-reason: {}\n"
 					   "vram-allocated-bytes: {}\n"
 					   "buffers: {}\n"
+					   "queues: 1\n"
 					   "last-error: {}\n",
 					   number(), name, nameOf(reason).data(), _gpu->chargedBytes(), _gpu->bufferCount(),
 					   lastError.data());

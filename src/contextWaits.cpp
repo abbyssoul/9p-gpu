@@ -75,14 +75,66 @@ void
 ContextWaits::onStarted(GpuContext&) noexcept {
 	{
 		auto const lock = std::lock_guard{_ready->_mutex};
-		if (_waiting.empty()) {
+		if (_forStart.empty()) {
 			return;
 		}
-		while (!_waiting.empty()) {
-			_waiting.front()->moveTo(_ready->_ready);
+		while (!_forStart.empty()) {
+			_forStart.front()->moveTo(_ready->_ready);
 		}
 	}
 	_ready->signal();
+}
+
+
+/// Also called for each command that ends with the context. So no wait is left then.
+void
+ContextWaits::onFinished(GpuContext&, CommandResult const& result) noexcept {
+	auto isAnyOver = false;
+	{
+		auto const lock = std::lock_guard{_ready->_mutex};
+		_lastFinished	= result.number;
+		if (result.status != 0) {
+			if (_queueError == 0) {
+				_queueError = result.status;
+			}
+			for (auto* const wait : _forCommands) {  // All of them wait for this one too
+				auto& error = static_cast<CommandWait*>(wait)->_error;
+				if (error == 0) {
+					error = result.status;
+				}
+			}
+		}
+		while (!_forCommands.empty() && static_cast<CommandWait*>(_forCommands.front())->_command <= _lastFinished) {
+			_forCommands.front()->moveTo(_ready->_ready);
+			isAnyOver = true;
+		}
+	}
+	if (isAnyOver) {
+		_ready->signal();
+	}
+}
+
+
+void
+ContextWaits::breakQueue(int32 error) noexcept {
+	auto const lock = std::lock_guard{_ready->_mutex};
+	if (_queueError == 0) {
+		_queueError = error;
+	}
+}
+
+
+void
+ContextWaits::resetQueue() noexcept {
+	auto const lock = std::lock_guard{_ready->_mutex};
+	_queueError		= 0;
+}
+
+
+bool
+ContextWaits::isQueueBroken() const noexcept {
+	auto const lock = std::lock_guard{_ready->_mutex};
+	return _queueError != 0;
 }
 
 
@@ -96,28 +148,21 @@ ContextWait::~ContextWait() {
 }
 
 
-/// The supervisor changes the state first, and then takes the mutex to look for waits. Here it is the other way round,
-/// so one of both sees the other.
 void
 ContextWait::start(Listener& listener) noexcept {
-	auto& waits	  = _context->waits();
-	auto  hasOver = false;
+	auto& waits	 = _context->waits();
+	auto& ready	 = *waits._ready;
+	auto  isOver = false;
 	{
-		auto const lock = std::lock_guard{waits._ready->_mutex};
-		_listener		= &listener;
-		hasOver			= _context->gpu().state() != ContextState::Starting;
-		moveTo(hasOver ? waits._ready->_ready : waits._waiting);
+		auto const	lock = std::lock_guard{ready._mutex};
+		auto* const list = begin(waits);
+		_listener		 = &listener;
+		isOver			 = list == nullptr;
+		moveTo(isOver ? ready._ready : *list);
 	}
-	if (hasOver) {
-		waits._ready->signal();
+	if (isOver) {
+		ready.signal();
 	}
-}
-
-
-/// What came of the start is what a read returns now.
-gpud::Result<void>
-ContextWait::take() {
-	return Ok();
 }
 
 
@@ -133,4 +178,40 @@ ContextWait::leave() noexcept {
 	if (_list != &_own) {
 		moveTo(_own);
 	}
+}
+
+
+ReadyWaits::List*
+StartWait::begin(ContextWaits& waits) noexcept {
+	return context().gpu().state() == ContextState::Starting ? &waits._forStart : nullptr;
+}
+
+
+/// What came of the start is what a read returns now.
+gpud::Result<void>
+StartWait::take() {
+	return Ok();
+}
+
+
+/// The server starts this once all that came before it is done. So the number is not known earlier.
+ReadyWaits::List*
+CommandWait::begin(ContextWaits& waits) noexcept {
+	_command = context().gpu().lastCommand();
+	_error	 = waits._queueError;
+
+	return _command > waits._lastFinished ? &waits._forCommands : nullptr;
+}
+
+
+gpud::Result<void>
+CommandWait::take() {
+	if (auto const reason = context().gpu().reason(); reason != EndReason::None) {
+		return errorFor(reason);
+	}
+	if (_error != 0) {  // Nobody changes it any more
+		return makeError(static_cast<GenericError>(_error), "queue");
+	}
+
+	return Ok();
 }

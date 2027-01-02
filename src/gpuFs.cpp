@@ -19,6 +19,7 @@
 #include "contextWaits.hpp"
 #include "ctlFile.hpp"
 #include "memFile.hpp"
+#include "queueFile.hpp"
 #include "shareQuota.hpp"
 
 #include <solace/posixErrorDomain.hpp>
@@ -64,11 +65,14 @@ attributesOf(gpud::NodeKind kind) noexcept {
 	if (kind == ShareRoot) {
 		return {kasofs::NodeKind::Directory, 0555};
 	}
-	if (kind == CtxDir || kind == CtxRoot || kind == MemDir) {
+	if (kind == CtxDir || kind == CtxRoot || kind == MemDir || kind == QueueDir || kind == QueueRoot) {
 		return {kasofs::NodeKind::Directory, 0550};
 	}
-	if (kind == Clone || kind == CtxCtl || kind == MemBuf) {
+	if (kind == Clone || kind == CtxCtl || kind == MemBuf || kind == QueueCtl) {
 		return {kasofs::NodeKind::File, 0660};
+	}
+	if (kind == QueueSubmit) {
+		return {kasofs::NodeKind::File, 0220};
 	}
 
 	return {kasofs::NodeKind::File, 0444};
@@ -91,6 +95,17 @@ constexpr NamedKind ContextEntries[] = {
 	{"ctl", gpud::NodeKind::CtxCtl},
 	{"status", gpud::NodeKind::CtxStatus},
 	{"mem", gpud::NodeKind::MemDir},
+	{"queue", gpud::NodeKind::QueueDir},
+};
+
+/// There is one queue, with the number 0. It is there from the start.
+constexpr NamedKind Queues[] = {
+	{"0", gpud::NodeKind::QueueRoot},
+};
+
+constexpr NamedKind QueueEntries[] = {
+	{"ctl", gpud::NodeKind::QueueCtl},
+	{"submit", gpud::NodeKind::QueueSubmit},
 };
 
 
@@ -141,19 +156,17 @@ notSupported(StringLiteral tag) noexcept {
 
 /// An open file.
 struct OpenFile {
-	gpud::NodeId			 id;
-	std::shared_ptr<Context> context{};  //!< If it keeps one alive
-	std::string				 text{};  //!< As of when it was opened
-	std::shared_ptr<CtlFile> ctl{};  //!< If it is one: this has its replies
-	std::shared_ptr<MemFile> mem{};  //!< If it is a buffer
+	gpud::NodeId			   id;
+	std::shared_ptr<Context>   context{};  //!< If it keeps one alive
+	std::string				   text{};  //!< As of when it was opened
+	std::shared_ptr<ReplyFile> ctl{};  //!< If it is one, of a context or queue: this has its replies
+	std::shared_ptr<MemFile>   mem{};  //!< If it is a buffer
+	std::weak_ptr<Context>	   queue{};  //!< If it is a file of its queue
 
 	/// Whether it keeps the context alive.
 	bool isLease() const noexcept { return id.kind == gpud::NodeKind::Clone || id.kind == gpud::NodeKind::CtxCtl; }
 
-	bool isDirectory() const noexcept {
-		return id.kind == gpud::NodeKind::ShareRoot || id.kind == gpud::NodeKind::CtxDir ||
-			   id.kind == gpud::NodeKind::CtxRoot || id.kind == gpud::NodeKind::MemDir;
-	}
+	bool isDirectory() const noexcept { return attributesOf(id.kind).kind == kasofs::NodeKind::Directory; }
 };
 
 }  // anonymous namespace
@@ -380,6 +393,10 @@ GpuFS::lookup(INode const& dir, StringView name) {
 		findIn(ShareEntries);
 	} else if (inDir.kind == gpud::NodeKind::CtxRoot) {
 		findIn(ContextEntries);
+	} else if (inDir.kind == gpud::NodeKind::QueueDir) {
+		findIn(Queues);
+	} else if (inDir.kind == gpud::NodeKind::QueueRoot) {
+		findIn(QueueEntries);
 	} else if (inDir.kind == gpud::NodeKind::CtxDir) {
 		if (auto const number = parseNumber(name); number && *number <= NodeId::MaxContext) {
 			found = NodeId{.kind = gpud::NodeKind::CtxRoot, .context = *number};
@@ -421,11 +438,18 @@ GpuFS::readDirectory(INode const& dir, uint64 offset, kasofs::EntryDetail, Entry
 	};
 	if (inDir.kind == gpud::NodeKind::ShareRoot) {
 		list(ShareEntries);
-	} else if (inDir.kind == gpud::NodeKind::CtxRoot) {
+	} else if (inDir.kind == gpud::NodeKind::CtxRoot || inDir.kind == gpud::NodeKind::QueueDir ||
+			   inDir.kind == gpud::NodeKind::QueueRoot) {
 		if (!_tables->find(inDir.context)) {
 			return makeError(GenericError::NOENT, "readDirectory");
 		}
-		list(ContextEntries);
+		if (inDir.kind == gpud::NodeKind::CtxRoot) {
+			list(ContextEntries);
+		} else if (inDir.kind == gpud::NodeKind::QueueDir) {
+			list(Queues);
+		} else {
+			list(QueueEntries);
+		}
 	} else if (inDir.kind == gpud::NodeKind::CtxDir) {
 		if (offset >= NodeId::MaxContext) {
 			return Ok();
@@ -537,6 +561,11 @@ GpuFS::open(INode& node, Permissions op) {
 			file.context = context;
 		} else if (id.kind == gpud::NodeKind::MemBuf) {
 			file.mem = std::make_shared<MemFile>(context, id.item);
+		} else if (id.kind == gpud::NodeKind::QueueCtl) {
+			file.ctl   = std::make_shared<QueueFile>(context, op.isReadable());
+			file.queue = context;
+		} else if (id.kind == gpud::NodeKind::QueueSubmit) {
+			file.queue = context;
 		}  // All others are directories. The server lists them by their nodes
 
 		return Ok(_tables->add(mv(file)));
@@ -615,7 +644,7 @@ GpuFS::read(OpenFID fid, INode&, size_type offset, MutableMemoryView dest) {
 }
 
 
-/// Only commands and buffers need another thread. All else is read at once, and can not be written.
+/// Only commands and buffers need another thread. All else is read at once, and can not be written, also "submit".
 gpud::Result<std::shared_ptr<kasofs::SharedContent>>
 GpuFS::share(OpenFID fid) {
 	auto const* const file = _tables->fileOf(fid);
@@ -669,12 +698,21 @@ GpuFS::wait(OpenFID fid, kasofs::WaitKind kind) {
 	if (!file) {
 		return makeError(GenericError::BADF, "wait");
 	}
-	if (kind != kasofs::WaitKind::Data || file->id.kind != gpud::NodeKind::Clone) {
-		return Ok(std::unique_ptr<FileWait>{});
-	}
 
+	auto const isQueue = file->id.kind == gpud::NodeKind::QueueCtl || file->id.kind == gpud::NodeKind::QueueSubmit;
 	try {
-		return Ok(std::unique_ptr<FileWait>{std::make_unique<ContextWait>(file->context)});
+		if (kind == kasofs::WaitKind::Data && file->id.kind == gpud::NodeKind::Clone) {
+			return Ok(std::unique_ptr<FileWait>{std::make_unique<StartWait>(file->context)});
+		}
+		if (kind == kasofs::WaitKind::Sync && isQueue) {
+			auto context = file->queue.lock();
+			if (!context) {
+				return errorFor(EndReason::Closed);
+			}
+			return Ok(std::unique_ptr<FileWait>{std::make_unique<CommandWait>(mv(context))});
+		}
+
+		return Ok(std::unique_ptr<FileWait>{});
 	} catch (std::bad_alloc const&) { return makeError(GenericError::NOMEM, "wait"); }
 }
 

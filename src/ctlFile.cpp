@@ -18,8 +18,6 @@
 #include <solace/posixErrorDomain.hpp>
 
 #include <algorithm>
-#include <cstring>
-#include <string_view>
 
 using namespace Solace;
 using namespace gpud;
@@ -48,52 +46,14 @@ CtlFile::write(size_type, MemoryView src) {
 		static_cast<StringView::size_type>(std::min(src.size(), MemoryView::size_type{Command::MaxSize + 1}))};
 	auto done = parseCommand(text).then([this](Command const& command) { return perform(command); });
 	if (!done) {
-		auto const& error = done.getError();
-		_context->noteError(error);
-		if (!_isReadable) {
-			return done.moveError();
-		}
-		reply("error {} {}\n", nameOf(error).data(), error.tag().data());
-	} else if (auto const buffer = *done; buffer != 0) {
+		_context->noteError(done.getError());
+		return refuse(done.moveError(), src.size());
+	}
+	if (auto const buffer = *done; buffer != 0) {
 		reply("ok {}\n", buffer);
 	} else {
 		reply("ok\n");
 	}
 
 	return Ok(size_type{src.size()});
-}
-
-
-template <typename... Args>
-void
-CtlFile::reply(std::format_string<Args const&...> format, Args const&... args) noexcept {
-	auto const lock = std::lock_guard{_mutex};
-	auto const end	= std::format_to_n(_reply.data(), _reply.size(), format, args...).out;
-	_size			= static_cast<size_t>(end - _reply.data());
-	_taken			= 0;
-}
-
-
-CtlFile::size_type
-CtlFile::takeReply(MutableMemoryView dest) noexcept {
-	auto const lock	 = std::lock_guard{_mutex};
-	auto const count = std::min(size_type{dest.size()}, size_type{_size - _taken});
-	if (count > 0) {
-		std::memcpy(dest.dataAddress(), _reply.data() + _taken, count);
-		_taken += count;
-	}
-
-	return count;
-}
-
-
-gpud::Result<CtlFile::size_type>
-CtlFile::read(size_type, MutableMemoryView dest) {
-	return Ok(takeReply(dest));
-}
-
-
-gpud::Result<void>
-CtlFile::sync() {
-	return Ok();
 }

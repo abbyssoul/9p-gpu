@@ -1,6 +1,6 @@
 # Step 5 of Phase 1: The Queue
 
-**Status:** accepted, January 2027, with all [decisions](#decisions). [Part 1](#order-of-work) is built. It has the details for
+**Status:** accepted, January 2027, with all [decisions](#decisions). [Parts 1 and 2](#order-of-work) are built. It has the details for
 [step 5 of the plan](phase-1-plan.md#5-queue0).
 
 **Result:** `ctx/<cid>/queue/0/`: a shell starts a built-in kernel with one line of text, and waits for its end without a thread of the daemon.
@@ -96,7 +96,8 @@ dispatch <pid> <kernel> <gx> [<gy> [<gz>]] [--offset <ox> …] [--local <lx> …
 
 ### A broken queue
 
-- It breaks by a command that fails, or by a `dispatch` that is refused without a reply, see [decision 2](#decisions).
+- It breaks by a kernel that fails, or by a command for `ctl` that is refused without a reply, see [decision 2](#decisions). That is any command: one that
+  is not understood can have been a `dispatch` too.
 - It keeps the **first** error, for each `fsync` until `reset`. What is refused only because the queue is broken does not replace `last-error` in
   `status`. With the throwaway server it did, and the reason was lost.
 - `reset` replies `ok <batch_seq>` with the next number. For a queue that is not broken, it does nothing else.
@@ -143,7 +144,7 @@ start of a context work already.
 | File | Change |
 | --- | --- |
 | `src/command.{hpp,cpp}` | `parseQueueCommand`: `dispatch` and `reset`. It makes a `KernelRun`, without allocating |
-| `src/queueFile.{hpp,cpp}` | `QueueFile`: the `SharedContent` of an open `queue/0/ctl`. It shares the replies with `CtlFile` |
+| `src/queueFile.{hpp,cpp}` | `QueueFile`: the `SharedContent` of an open `queue/0/ctl`. Replies, which `CtlFile` has too, are in `src/replyFile.{hpp,cpp}` |
 | `src/contextWaits.{hpp,cpp}` | The list of waits for commands, both counters, and the first error of the queue |
 | `src/gpuContext.{hpp,cpp}` | `run` returns the number of the command. Words for its errors |
 | `src/gpuFs.cpp` | `queue` and its files, `wait` for `Sync` |
@@ -171,7 +172,9 @@ Each is a commit with its tests:
 1. **Below the files** *(done)*: the parser, numbers and words of `run`, and `kernel-timeout-ms`. Of 33 faults that were caused on purpose, 32
    were noticed, two of them only after better tests. The last one changes nothing: if the daemon does not look whether a buffer exists, the worker
    does. That transfers get 10 s more than a command is not tested yet: that needs a kernel that hangs in the daemon, in part 3.
-2. **The files and waits,** with the tests in C++.
+2. **The files and waits** *(done)*, with the tests in C++. Of 36 faults that were caused on purpose, 31 were noticed at first, and all after better tests.
+   One of them has a kernel that gets more work if a wait came too late, and less if it was too early, so that thousands of waits begin when the command
+   ends: a fixed delay missed that moment with ThreadSanitizer. The mock refuses kernels that read a `wo` buffer, or write to a `ro` one.
 3. **Whole daemon:** the Python client, the mount, and the benchmark.
 
 **Stop if** an `fsync` needs a thread while it waits, or if the supervisor has to allocate or wait to end one.

@@ -30,6 +30,7 @@
 #include <cerrno>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -237,6 +238,73 @@ protected:
 	}
 
 	std::unique_ptr<kasofs::Vfs> vfs;
+};
+
+
+using Content = std::shared_ptr<kasofs::SharedContent>;
+
+/// Write a command, as a thread of the server does. @return 0, or the error of the write.
+inline int
+send(Content const& content, std::string_view command, Solace::uint64 offset = 0) {
+	auto const written = content->write(offset, Solace::wrapMemory(command.data(), command.size()));
+	if (written) {
+		EXPECT_EQ(command.size(), *written);
+	}
+	return errorOf(written);
+}
+
+
+/// Tests of files that take commands.
+class TestCommands : public TestShare {
+protected:
+	/// An open "ctl", with what threads use of it.
+	struct Ctl {
+		File	file;
+		Content content;
+	};
+
+	std::unique_ptr<Ctl> openCtl(std::string const& path, kasofs::Permissions mode = ReadWrite,
+								 bool truncates = false) {
+		auto file = open(path + "/ctl", mode, truncates);
+		if (!file) {
+			return {};
+		}
+		auto content = (*file).share(kasofs::Permissions{kasofs::Permissions::WRITE});
+		if (!content || !*content) {
+			return {};
+		}
+		return std::make_unique<Ctl>(Ctl{file.moveResult(), content.moveResult()});
+	}
+
+	/// What is to be read, by reads of some size.
+	static std::string take(File& file, size_t atOnce = 300, Solace::uint64 offset = 0) {
+		auto text = std::string{};
+		while (true) {
+			auto	   part	 = std::string(atOnce, '?');
+			auto const count = file.readAtOnce(offset, Solace::wrapMemory(part.data(), part.size()));
+			if (!count || !*count) {
+				return "error " + std::to_string(errorOf(count));
+			}
+			if (**count == 0) {
+				return text;
+			}
+			text += part.substr(0, **count);
+		}
+	}
+
+	static std::string ask(Ctl& ctl, std::string_view command) {
+		auto const error = send(ctl.content, command);
+		return error == 0 ? take(ctl.file) : "write failed: " + std::to_string(error);
+	}
+
+	std::string lineOf(std::string const& path, std::string const& key) {
+		auto const text	 = textOf(path + "/status");
+		auto const begin = text.find(key + ": ");
+		if (begin == std::string::npos) {
+			return "missing in: " + text;
+		}
+		return text.substr(begin, text.find('\n', begin) - begin);
+	}
 };
 
 }  // End of namespace gpud::test

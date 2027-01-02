@@ -81,7 +81,7 @@ TEST_F(TestGpuFs, hasTheFilesOfAShare) {
 	auto const context = clone();
 	ASSERT_TRUE(context);
 	EXPECT_EQ("ctx/1", context->path);
-	EXPECT_EQ((Names{"ctl", "status", "mem"}), list("ctx/1"));
+	EXPECT_EQ((Names{"ctl", "status", "mem", "queue"}), list("ctx/1"));
 	EXPECT_EQ(Names{"1"}, list("ctx"));
 	auto all = std::set<uint64>{};
 	for (auto const& expected :
@@ -158,6 +158,7 @@ TEST_F(TestGpuFs, opensCloneWithoutWaiting) {
 			  "lost-reason: none\n"
 			  "vram-allocated-bytes: 0\n"
 			  "buffers: 0\n"
+			  "queues: 1\n"
 			  "last-error: none\n",
 			  textOf("ctx/1/status"));
 }
@@ -468,7 +469,7 @@ TEST_F(TestGpuFs, listsWhileContextsComeAndGo) {
 	EXPECT_EQ((Names{"5", "6"}), list("ctx", 3, 2));
 	EXPECT_EQ(list("ctx"), listOneByOne("ctx"));
 	EXPECT_EQ(list(""), listOneByOne(""));
-	EXPECT_EQ((Names{"ctl", "status", "mem"}), listOneByOne("ctx/1"));
+	EXPECT_EQ((Names{"ctl", "status", "mem", "queue"}), listOneByOne("ctx/1"));
 	EXPECT_EQ((Names{"7", "8", "9", "10", "11", "13"}), list("ctx", 6));
 	EXPECT_EQ(Names{}, list("ctx", 13));
 	EXPECT_EQ(Names{}, list("ctx", ~uint64{0}));
@@ -573,6 +574,7 @@ TEST_F(TestGpuFs, describesAContext) {
 			  "lost-reason: none\n"
 			  "vram-allocated-bytes: 1024\n"
 			  "buffers: 2\n"
+			  "queues: 1\n"
 			  "last-error: none\n",
 			  context->describe());
 

@@ -318,8 +318,8 @@ If a batch is refused or fails, **the queue is broken**: batches after it, inclu
 `ECANCELED`, as they may need its results. `reset` makes the queue usable again. A time limit or a GPU fault is worse: it
 ends the whole [context](#lost-contexts).
 
-A `dispatch` that is refused only breaks the queue if nobody could read the reply, because `ctl` was opened for writing alone, as by
-`>`. Otherwise the program knows it, and nothing has changed: after `EBUSY`, it can try again.
+A command for `ctl` that is refused, such as a `dispatch`, only breaks the queue if nobody could read the reply, because `ctl` was opened for writing
+alone, as by `>`. Otherwise the program knows it, and nothing has changed: after `EBUSY`, it can try again.
 
 #### `queue/<qid>/ctl` (0660)
 Text commands for shells and tests. Replies and syntax are as for [`ctl`](#35-ctxcidctl-0660--ctxcidstatus-0444) of the context. But `dispatch` can have 4,096

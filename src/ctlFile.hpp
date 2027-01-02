@@ -23,59 +23,29 @@
 
 #include "command.hpp"
 #include "context.hpp"
+#include "replyFile.hpp"
 
-#include <kasofs/fs.hpp>
-
-#include <array>
-#include <format>
 #include <memory>
-#include <mutex>
 
 
 namespace gpud {
 
-/**
- * An open "ctl": each write is a command for its context, and the reply is what this file has to read then. Nothing is
- * allocated for that.
- *
- * Commands can wait for the worker, so writes are not for the thread of the server. Reads are: they never wait for a
- * command. If commands overlap, the reply is that of the one that was done last.
- */
-class CtlFile final : public kasofs::SharedContent {
+/// An open "ctl" of a context.
+class CtlFile final : public ReplyFile {
 public:
 	/// @param isReadable Whether somebody can read replies. If not, a command that fails fails its write.
 	CtlFile(std::shared_ptr<Context> context, bool isReadable) noexcept
-		: _context{Solace::mv(context)}
-		, _isReadable{isReadable} {}
+		: ReplyFile{isReadable}
+		, _context{Solace::mv(context)} {}
 
 	/// Do a command, whatever the offset.
 	auto write(size_type offset, Solace::MemoryView src) -> Result<size_type> override;
 
-	/// Take what was not read of the reply yet, whatever the offset: a shell moves one position by reads and writes.
-	auto read(size_type offset, Solace::MutableMemoryView dest) -> Result<size_type> override;
-	auto sync() -> Result<void> override;
-
-	/// The same as read.
-	size_type takeReply(Solace::MutableMemoryView dest) noexcept;
-
 private:
-	/// Most bytes of a reply, with its newline.
-	static constexpr size_t MaxReply = 256;
-
 	/// @return Number of the buffer that was made, or 0.
 	auto perform(Command const& command) -> Result<BufferId>;
 
-	template <typename... Args>
-	void reply(std::format_string<Args const&...> format, Args const&... args) noexcept;
-
 	std::shared_ptr<Context> const _context;
-	bool const					   _isReadable;
-
-	/// Nobody waits while holding it.
-	std::mutex				   _mutex{};
-	std::array<char, MaxReply> _reply{};
-	size_t					   _size{0};
-	size_t					   _taken{0};
 };
 
 }  // End of namespace gpud

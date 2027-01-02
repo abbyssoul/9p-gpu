@@ -7,6 +7,8 @@ add_library(${PROJECT_NAME}_workers STATIC
         gpuContext.cpp
         gpuFs.cpp
         memFile.cpp
+        queueFile.cpp
+        replyFile.cpp
         sharedMemory.cpp
         signals.cpp
         supervisor.cpp

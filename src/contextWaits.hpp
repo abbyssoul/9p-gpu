@@ -46,6 +46,8 @@ class ReadyWaits final {
 	};
 
 public:
+	using List = std::list<ContextWait*>;
+
 	static auto make() -> Result<std::shared_ptr<ReadyWaits>>;
 
 	ReadyWaits(PassKey, Descriptor&& event) noexcept
@@ -63,8 +65,6 @@ private:
 	friend class ContextWaits;
 	friend class ContextWait;
 
-	using List = std::list<ContextWait*>;
-
 	void signal() noexcept;
 	auto next() noexcept -> kasofs::FileWait::Listener*;
 
@@ -77,35 +77,59 @@ private:
 };
 
 
-/// The waits of one context. This is its observer, and so has no reference to it.
+/**
+ * The waits of one context, and the state of its queue that they need. This is the observer of the context, and so has
+ * no reference to it.
+ */
 class ContextWaits final : public ContextObserver {
 public:
 	explicit ContextWaits(std::shared_ptr<ReadyWaits> ready) noexcept
 		: _ready{Solace::mv(ready)} {}
 
 	void onStarted(GpuContext& context) noexcept override;
-	void onFinished(GpuContext&, CommandResult const&) noexcept override {}
+	void onFinished(GpuContext& context, CommandResult const& result) noexcept override;
+
+	/// Nothing can be dispatched from now on, until it is reset. Only the first error counts. Any thread can do this.
+	void breakQueue(Solace::int32 error) noexcept;
+	void resetQueue() noexcept;
+	bool isQueueBroken() const noexcept;
 
 private:
 	friend class ContextWait;
+	friend class StartWait;
+	friend class CommandWait;
 
 	std::shared_ptr<ReadyWaits> const _ready;
-	ReadyWaits::List				  _waiting{};  //!< With the mutex of _ready
+
+	// With the mutex of _ready
+	ReadyWaits::List _forStart{};
+	ReadyWaits::List _forCommands{};  //!< In the order of the numbers that they wait for
+	Solace::uint64	 _lastFinished{0};  //!< Number of the last command that has finished, or ended with the context
+	Solace::int32	 _queueError{0};  //!< Why the queue is broken, or 0
 };
 
 
-/// A request that waits until the start of a context is over, whatever came of it.
-class ContextWait final : public kasofs::FileWait {
+/// A request that waits for a context.
+class ContextWait : public kasofs::FileWait {
 public:
-	explicit ContextWait(std::shared_ptr<Context> context);
-
 	~ContextWait() override;
 
 	ContextWait(ContextWait const&)				= delete;
 	ContextWait& operator= (ContextWait const&) = delete;
 
-	void start(Listener& listener) noexcept override;
-	auto take() -> Result<void> override;
+	void start(Listener& listener) noexcept final;
+
+protected:
+	explicit ContextWait(std::shared_ptr<Context> context);
+
+	Context& context() const noexcept { return *_context; }
+
+	/**
+	 * Find out what to wait for, with the mutex of the lists. The supervisor changes the state first, and then takes
+	 * this mutex to look for waits. Here it is the other way round, so one of both sees the other.
+	 * @return The list to wait in, or null if it is over already.
+	 */
+	virtual ReadyWaits::List* begin(ContextWaits& waits) noexcept = 0;
 
 private:
 	friend class ReadyWaits;
@@ -122,6 +146,41 @@ private:
 	List				 _own{this};  //!< Its entry while it is in no other list, so that none is allocated later
 	List::iterator const _entry{_own.begin()};
 	List*				 _list{&_own};  //!< The one that has the entry
+};
+
+
+/// A request that waits until the start of a context is over, whatever came of it.
+class StartWait final : public ContextWait {
+public:
+	explicit StartWait(std::shared_ptr<Context> context)
+		: ContextWait{Solace::mv(context)} {}
+
+	auto take() -> Result<void> override;
+
+private:
+	ReadyWaits::List* begin(ContextWaits& waits) noexcept override;
+};
+
+
+/**
+ * A request that waits for all commands that were accepted before it was started. It fails if one of them has, if the
+ * queue was broken by then, or if the context has ended, as their results are gone.
+ */
+class CommandWait final : public ContextWait {
+public:
+	explicit CommandWait(std::shared_ptr<Context> context)
+		: ContextWait{Solace::mv(context)} {}
+
+	auto take() -> Result<void> override;
+
+private:
+	friend class ContextWaits;
+
+	ReadyWaits::List* begin(ContextWaits& waits) noexcept override;
+
+	// With the mutex of the list
+	Solace::uint64 _command{0};  //!< Number of the last one that it waits for
+	Solace::int32  _error{0};
 };
 
 }  // End of namespace gpud

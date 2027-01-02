@@ -102,6 +102,25 @@ run(Supervisor& supervisor) {
 		return vfs.open(Me, (*node).nodeId,
 						kasofs::Permissions{kasofs::Permissions::READ | kasofs::Permissions::WRITE});
 	}();
+	auto const openInQueue = [&](char const* name, kasofs::Permissions mode) {
+		auto const contexts = vfs.lookup(*mounted, "ctx");
+		auto const first	= vfs.lookup((*contexts).nodeId, "1");
+		auto const queues	= vfs.lookup((*first).nodeId, "queue");
+		auto const queue	= vfs.lookup((*queues).nodeId, "0");
+		auto const node		= vfs.lookup((*queue).nodeId, StringView{name, static_cast<uint16>(std::strlen(name))});
+		return vfs.open(Me, (*node).nodeId, mode);
+	};
+	auto const writes = kasofs::Permissions{kasofs::Permissions::WRITE};
+	auto	   queue  = openInQueue("ctl", kasofs::Permissions{kasofs::Permissions::READ | kasofs::Permissions::WRITE});
+	auto	   silent = openInQueue("ctl", writes);
+	auto	   submit = openInQueue("submit", writes);
+	auto	   dispatches = (*queue).share(writes).moveResult();
+	auto	   unheard	  = (*silent).share(writes).moveResult();
+	auto	   done		  = Listener{};
+	auto	   syncs	  = std::vector<std::unique_ptr<kasofs::FileWait>>{};
+	for (auto i = 0; i < 4; ++i) {
+		syncs.push_back((*submit).wait(kasofs::WaitKind::Sync).moveResult());
+	}
 	auto bytes	 = (*mem).share(kasofs::Permissions{kasofs::Permissions::WRITE}).moveResult();
 	auto content = (*ctl).share(kasofs::Permissions{kasofs::Permissions::WRITE}).moveResult();
 
@@ -114,20 +133,50 @@ run(Supervisor& supervisor) {
 	wrong += !bytes->write(97, view(3)) || bytes->write(0, view(101)) || bytes->write(100, view(1));
 	data[0] = 'x';
 	wrong += !bytes->read(97, view(100)) || data[0] != 'a' || !bytes->sync();
-	for (auto const& [command, expected] : {
-			 std::pair{"free 1\n", "ok\n"},
-			 std::pair{"alloc 500\n", "ok 2\n"},
-			 std::pair{"alloc 501\n", "error ENOMEM vram-mib\n"},
-			 std::pair{"free 2\n", "ok\n"},
-			 std::pair{"nonsense\n", "error EINVAL there is no such command\n"},
-			 std::pair{"destroy\n", "ok\n"},
-			 std::pair{"alloc 1\n", "error ECANCELED closed\n"},
-		 }) {
+	auto const ask = [&](char const* command, std::string_view expected) {
 		auto	   reply   = std::array<char, 100>{};
 		auto const written = content->write(0, wrapMemory(command, std::strlen(command)));
 		auto const read	   = (*ctl).readAtOnce(0, wrapMemory(reply.data(), reply.size()));
 		wrong += !written || !read || std::string_view{reply.data()} != expected;
-	}
+	};
+	auto const dispatch = [&](auto const& file, char const* command) {
+		return file->write(0, wrapMemory(command, std::strlen(command))).isOk();
+	};
+	auto const waitForSyncs = [&](int count) {
+		auto const limit = std::chrono::steady_clock::now() + 5s;
+		while (done.calls < count && std::chrono::steady_clock::now() < limit) {
+			vfs.takeReady();
+			std::this_thread::sleep_for(1ms);
+		}
+		wrong += done.calls != count;
+	};
+	// One wait ends with its command, one is given up, one ends with the context, and one begins after that
+	wrong += !dispatch(dispatches, "dispatch 0 sleep_ms 1 --args u32:20\n");
+	wrong += !dispatch(dispatches, "dispatch 0 fill 25 --args buf:1 u32:1\n");
+	syncs[0]->start(done);
+	waitForSyncs(1);
+	wrong += !syncs[0]->take();
+	wrong += dispatch(unheard, "dispatch 0 nothing 1\n") || dispatch(unheard, "dispatch 0 nothing 1\n") ||
+			 !dispatch(dispatches, "reset\n") || !dispatch(dispatches, "nonsense\n");
+	ask("free 1\n", "ok\n");
+	ask("alloc 500\n", "ok 2\n");
+	ask("alloc 501\n", "error ENOMEM vram-mib\n");
+	ask("free 2\n", "ok\n");
+	ask("nonsense\n", "error EINVAL there is no such command\n");
+	wrong += !dispatch(dispatches, "dispatch 0 hang 1\n");
+	syncs[1]->start(done);
+	syncs[2]->start(done);
+	syncs[1].reset();
+	ask("destroy\n", "ok\n");
+	ask("alloc 1\n", "error ECANCELED closed\n");
+	waitForSyncs(2);
+	syncs[3]->start(done);
+	waitForSyncs(3);
+	wrong += syncs[2]->take() || syncs[3]->take() || dispatch(unheard, "reset\n");
+	syncs.clear();
+	dispatches.reset();
+	unheard.reset();
+	{ auto const closed = std::array{queue.moveResult(), silent.moveResult(), submit.moveResult()}; }
 	wrong += bool{bytes->read(0, view(1))};
 	bytes.reset();
 	{ auto const closed = mem.moveResult(); }

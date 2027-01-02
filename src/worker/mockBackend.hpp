@@ -64,9 +64,11 @@ struct MockBuffer {
 		void operator() (Solace::byte* address) const noexcept { std::free(address); }
 	};
 
-	MockBuffer(Solace::byte* buffer, std::uint64_t size, std::atomic<std::uint64_t>& used) noexcept
+	MockBuffer(Solace::byte* buffer, std::uint64_t size, BufferAccess theAccess,
+			   std::atomic<std::uint64_t>& used) noexcept
 		: memory{buffer}
 		, bytes{size}
+		, access{theAccess}
 		, usedBytes{used} {
 		usedBytes += size;
 	}
@@ -74,6 +76,7 @@ struct MockBuffer {
 
 	std::unique_ptr<Solace::byte[], Releaser> memory;
 	std::uint64_t							  bytes;
+	BufferAccess							  access;  //!< For kernels
 	std::atomic<std::uint64_t>&				  usedBytes;
 };
 

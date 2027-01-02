@@ -108,17 +108,26 @@ crash(MockWork const&) {
 
 struct MockKernel {
 	std::string_view name;
-	std::string_view arguments;  //!< 'b' for a buffer of elements with 4 bytes, 'v' for a value of 4 bytes
+	/// 'v' for a value of 4 bytes. For buffers with such elements: 'r' if it is read, 'w' if it is written, 'b' for
+	/// both
+	std::string_view arguments;
 	void (*function)(MockWork const&);
 };
 
 constexpr auto Kernels = std::array{
-	MockKernel{"vec_add", "bbb", &vecAdd}, MockKernel{"saxpy", "vbb", &saxpy},	  MockKernel{"copy", "bb", &copy},
-	MockKernel{"fill", "bv", &fill},	   MockKernel{"sleep_ms", "v", &sleepMs}, MockKernel{"hang", "", &hang},
+	MockKernel{"vec_add", "rrw", &vecAdd}, MockKernel{"saxpy", "vrb", &saxpy},	  MockKernel{"copy", "rw", &copy},
+	MockKernel{"fill", "wv", &fill},	   MockKernel{"sleep_ms", "v", &sleepMs}, MockKernel{"hang", "", &hang},
 	MockKernel{"crash", "", &crash},
 };
 
 constexpr uint64 ElementSize = 4;
+
+/// Whether a kernel can use such a buffer as it does.
+constexpr bool
+isAllowed(BufferAccess access, char use) noexcept {
+	return access == BufferAccess::ReadWrite || (access == BufferAccess::ReadOnly && use == 'r') ||
+		   (access == BufferAccess::WriteOnly && use == 'w');
+}
 
 class MockCommand final : public GpuCommand {
 public:
@@ -168,7 +177,7 @@ MockBackend::info() {
 
 
 MockBackend::Result
-MockBackend::allocate(BufferId buffer, uint64 bytes, BufferAccess) {
+MockBackend::allocate(BufferId buffer, uint64 bytes, BufferAccess access) {
 	auto const use = MockGpu::Use{_gpu};  // A new buffer is cleared by the GPU
 	if (bytes > Device.memoryBytes - _usedBytes) {
 		return makeError(GenericError::NOMEM, "mock:allocate");
@@ -179,7 +188,7 @@ MockBackend::allocate(BufferId buffer, uint64 bytes, BufferAccess) {
 	if (!memory) {
 		return makeError(GenericError::NOMEM, "mock:allocate");
 	}
-	if (!_buffers.try_emplace(buffer, std::make_shared<MockBuffer>(memory, bytes, _usedBytes)).second) {
+	if (!_buffers.try_emplace(buffer, std::make_shared<MockBuffer>(memory, bytes, access, _usedBytes)).second) {
 		return makeError(GenericError::INVAL, "mock:allocate");
 	}
 
@@ -203,12 +212,12 @@ MockBackend::find(BufferId buffer, uint64 offset, uint64 count) {
 	if (found == _buffers.end()) {
 		return makeError(GenericError::NOENT, "mock:buffer");
 	}
-	auto const& [memory, bytes, used] = *found->second;
-	if (offset > bytes || count > bytes - offset) {
+	auto const& memory = *found->second;
+	if (offset > memory.bytes || count > memory.bytes - offset) {
 		return makeError(GenericError::INVAL, "mock:buffer");
 	}
 
-	return Ok(memory.get() + offset);
+	return Ok(memory.memory.get() + offset);
 }
 
 
@@ -265,7 +274,7 @@ MockBackend::prepare(KernelRun const& kernel) {
 			return makeError(GenericError::NOENT, "mock:argument");
 		}
 		// A GPU would not notice this, and do something else each time
-		if (argument.offset > buffer->second->bytes ||
+		if (!isAllowed(buffer->second->access, found->arguments[i]) || argument.offset > buffer->second->bytes ||
 			begin + count > (buffer->second->bytes - argument.offset) / ElementSize) {
 			return makeError(GenericError::INVAL, "mock:argument");
 		}
