@@ -126,7 +126,7 @@ TEST_F(TestMem, hasNamesAndSizes) {
 		ASSERT_TRUE(node);
 		auto const& attributes = (*node).attributes;
 		EXPECT_EQ(size, attributes.dataSize);
-		EXPECT_EQ(0660U, attributes.permissions.value);
+		EXPECT_EQ(0666U, attributes.permissions.value);
 		EXPECT_EQ(Me, attributes.owner);
 		EXPECT_EQ(1U, attributes.nLinks);
 		EXPECT_EQ(kasofs::NodeKind::File, attributes.kind);
@@ -238,7 +238,6 @@ TEST_F(TestMem, needsAThread) {
 	auto onlyRead = open("ctx/1/mem/1", ReadOnly);
 	ASSERT_TRUE(onlyRead);
 	EXPECT_FALSE((*onlyRead).share(WriteOnly));
-	EXPECT_EQ(EPERM, errorOf(vfs->open(kasofs::User{1001, 1001}, (*find("ctx/1/mem/1")).id, ReadOnly)));
 }
 
 

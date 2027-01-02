@@ -138,10 +138,10 @@ TEST_F(TestQueue, hasItsFiles) {
 	EXPECT_EQ((Names{"ctl", "submit"}), listOneByOne("ctx/1/queue/0"));
 
 	auto ids = std::set<uint64>{(*find("ctx/1/ctl")).attributes.fileId};
-	for (auto const& [name, kind, mode] : {std::tuple{"queue", kasofs::NodeKind::Directory, 0550U},
-										   std::tuple{"queue/0", kasofs::NodeKind::Directory, 0550U},
-										   std::tuple{"queue/0/ctl", kasofs::NodeKind::File, 0660U},
-										   std::tuple{"queue/0/submit", kasofs::NodeKind::File, 0220U}}) {
+	for (auto const& [name, kind, mode] : {std::tuple{"queue", kasofs::NodeKind::Directory, 0555U},
+										   std::tuple{"queue/0", kasofs::NodeKind::Directory, 0555U},
+										   std::tuple{"queue/0/ctl", kasofs::NodeKind::File, 0666U},
+										   std::tuple{"queue/0/submit", kasofs::NodeKind::File, 0222U}}) {
 		SCOPED_TRACE(name);
 		auto const node = find(std::string{"ctx/1/"} + name);
 		ASSERT_TRUE(node);

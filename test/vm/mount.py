@@ -75,9 +75,9 @@ class MountTest(gpud.WorkerTest):
         self.addCleanup(self.ends_well)
         self.mount()
 
-    def mount(self, name="gpu0", at=None):
+    def mount(self, name="gpu0", at=None, access="any"):
         at = at or self.mount_point
-        options = (f"trans=unix,version=9p2000.L,uname={gpud.USER.pw_name},access=any,cache=none,"
+        options = (f"trans=unix,version=9p2000.L,uname={gpud.USER.pw_name},access={access},cache=none,"
                    "msize=1048576" + (f",aname={name}" if name else ""))
         subprocess.run(["mount", "-i", "-t", "9p", self.socket_path, at, "-o", options], check=True,
                        timeout=gpud.DEADLINE)
@@ -90,14 +90,20 @@ class MountTest(gpud.WorkerTest):
             self.stop(self.daemon)
         self.assertEqual(0, self.daemon.returncode, self._read_log(self.daemon))
 
+    def user(self):
+        """Who uses the mount, for subprocess."""
+        return gpud.as_user()
+
     @staticmethod
     def unmount(at):
-        if os.path.ismount(at):
+        with open("/proc/mounts", encoding="utf-8") as f:  # Not os.path.ismount: root may not look at one of somebody else
+            is_mounted = any(line.split()[1] == at for line in f)
+        if is_mounted:
             subprocess.run(["umount", at], check=True, timeout=gpud.DEADLINE)
 
     def run_as_user(self, command, **options):
         return subprocess.run(command, cwd=self.mount_point, capture_output=True, text=True, timeout=gpud.DEADLINE,
-                              check=False, **gpud.as_user(), **options)
+                              check=False, **self.user(), **options)
 
     def shell(self, script, shell="bash"):
         """What a script prints. It may not fail, nor complain."""
@@ -110,7 +116,7 @@ class MountTest(gpud.WorkerTest):
 
     def background(self, command):
         proc = subprocess.Popen(command, cwd=self.mount_point, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True, **gpud.as_user())
+                                stderr=subprocess.PIPE, text=True, **self.user())
         self.addCleanup(proc.communicate)
         self.addCleanup(proc.kill)
         return proc
@@ -173,7 +179,7 @@ class MountTest(gpud.WorkerTest):
                     exec 3<clone; read c <&3; cd ctx/$c
                     echo "alloc 16" > ctl
                     echo "alloc 4096" >> ctl
-                    touch -d 2001-01-01 ctl
+                    if [ -O ctl ]; then touch -d 2001-01-01 ctl; fi  # Only the owner may set them
                     exec 4<>ctl
                     echo "alloc 32" >&4; read a <&4; echo "$a"
                     echo "free 1" >&4; read a <&4; echo "$a"
@@ -298,7 +304,7 @@ for i in range(1, 21):
                         cmp $F mem/1 && cat mem/1 | cmp - $F && dd if=mem/1 bs=1M status=none | cmp - $F && echo same
                         cp $F-short mem/1; cmp -n 1000 $F-short mem/1 && cmp -i 1000 $F mem/1 && echo the rest stays
                         truncate -s 0 mem/1; truncate -s {size} mem/1; stat -c "%s %a" mem/1""", shell)
-                    self.assertEqual(f"1\nsame\nthe rest stays\n{size} 660\n", out)
+                    self.assertEqual(f"1\nsame\nthe rest stays\n{size} 666\n", out)
         self.nothing_is_left()
 
     def test_buffer_with_too_much(self):
@@ -429,7 +435,7 @@ fails(lambda: os.pread(g, 10, 0), errno.ECANCELED)
                 continue
             with self.subTest(shell=shell):
                 res = subprocess.run([*shell.split(), "-c", "set -e\n" + self.walkthrough()], cwd=directory, text=True,
-                                     capture_output=True, timeout=gpud.DEADLINE, check=False, **gpud.as_user())
+                                     capture_output=True, timeout=gpud.DEADLINE, check=False, **self.user())
                 self.assertEqual((0, "", self.text("info")), (res.returncode, res.stderr, res.stdout))
                 with open(os.path.join(directory, "c.bin"), "rb") as f:
                     self.assertTrue(array.array("f", (x + y for x, y in zip(a, b))).tobytes() == f.read())
@@ -706,13 +712,17 @@ for what, expected in (("destroy", errno.ECANCELED), ("crash", errno.EIO), ("han
                 self.assertEqual(1, res.returncode, res)
         self.assertEqual("clone\nctx\ninfo\nversion\n", self.shell("ls"))
 
-        # Nobody else gets in, though there is only one connection for all users
-        other = gpud.USER.pw_uid + 1
+    def test_mount_for_one_user(self):
+        """The option of the mount decides who can use it. The daemon only sees one connection for all."""
+        user = self.user().get("user", gpud.USER.pw_uid)
+        self.unmount(self.mount_point)
+        self.mount(access=user)
+        other = user + 1
         for script in ("cat clone", "ls ctx"):
             res = subprocess.run(["bash", "-c", script], cwd=self.mount_point, check=False, capture_output=True,
                                  text=True, user=other, group=other, extra_groups=[], timeout=gpud.DEADLINE)
             self.assertNotEqual(0, res.returncode, res)
-            self.assertIn("Permission denied", res.stderr)
+            self.assertRegex(res.stderr, "Permission denied|Operation not permitted")
         self.assertEqual(1, self.last_number())
 
     def test_start_that_takes_long_delays_nobody(self):
@@ -770,14 +780,14 @@ for what, expected in (("destroy", errno.ECANCELED), ("crash", errno.EIO), ("han
         subprocess.run(["umount", self.mount_point], check=True, timeout=gpud.DEADLINE)
 
     def test_attributes(self):
-        for name, kind, mode in (("version", stat.S_IFREG, 0o444), ("clone", stat.S_IFREG, 0o660),
-                                 ("ctx", stat.S_IFDIR, 0o550)):
+        for name, kind, mode in (("version", stat.S_IFREG, 0o444), ("clone", stat.S_IFREG, 0o666),
+                                 ("ctx", stat.S_IFDIR, 0o555)):
             status = os.stat(os.path.join(self.mount_point, name))
             self.assertEqual((kind | mode, gpud.USER.pw_uid, 0 if kind == stat.S_IFREG else status.st_size),
                              (status.st_mode, status.st_uid, status.st_size), name)
         found = self.shell("exec 3<clone; read c <&3; cd ctx/$c/queue; stat -c '%n %a %F %s' . 0 0/*")
-        self.assertEqual([". 550 directory", "0 550 directory", "0/ctl 660 regular empty file 0",
-                          "0/submit 220 regular empty file 0"],
+        self.assertEqual([". 555 directory", "0 555 directory", "0/ctl 666 regular empty file 0",
+                          "0/submit 222 regular empty file 0"],
                          [line if "file" in line else line.rsplit(" ", 1)[0] for line in found.splitlines()])
 
 
@@ -786,15 +796,23 @@ class TlsMountTest(gpud.TlsTest, MountTest):
 
     TLS = ""  # More options for mount.9ps
 
+    def setUp(self):
+        super().setUp()
+        os.chmod(self.directory, 0o711)
+
+    def user(self):
+        """Somebody whom the server does not know: on another computer, accounts have other numbers."""
+        return {"user": 4321, "group": 4321, "extra_groups": []}
+
     def default_config(self, extra="", threads=2):
         return self.tls_config(f"gpu-threads: {threads}\n{extra}")
 
-    def mount(self, name="gpu0", at=None):
+    def mount(self, name="gpu0", at=None, access="any"):
         at = at or self.mount_point
         keys = ",".join(f"{option}={self.keys[file]}" for option, file in
                         (("cert", "user.crt"), ("key", "user.key"), ("ca", "servers.crt")))
         done = subprocess.run([os.environ["MOUNT_9PS"], f"127.0.0.1:/{name}", at, "-o",
-                               f"port={self.port},{keys},access=any,cache=none,msize=1048576{self.TLS}"],
+                               f"port={self.port},{keys},access={access},cache=none,msize=1048576{self.TLS}"],
                               capture_output=True, text=True, timeout=gpud.DEADLINE, check=False)
         self.assertEqual(0, done.returncode, done)
         self.addCleanup(self.unmount, at)

@@ -99,8 +99,8 @@ TEST_F(TestProgram, isMadeAndFreed) {
 	EXPECT_EQ((Names{"source", "build", "log"}), list(path));
 	EXPECT_EQ((Names{"source", "build", "log"}), listOneByOne(path));
 	for (auto const& [name, kind, mode] :
-		 {std::tuple{"", kasofs::NodeKind::Directory, 0550U}, std::tuple{"/source", kasofs::NodeKind::File, 0660U},
-		  std::tuple{"/build", kasofs::NodeKind::File, 0660U}, std::tuple{"/log", kasofs::NodeKind::File, 0444U}}) {
+		 {std::tuple{"", kasofs::NodeKind::Directory, 0555U}, std::tuple{"/source", kasofs::NodeKind::File, 0666U},
+		  std::tuple{"/build", kasofs::NodeKind::File, 0666U}, std::tuple{"/log", kasofs::NodeKind::File, 0444U}}) {
 		auto const node = find(path + name);
 		ASSERT_TRUE(node) << name;
 		EXPECT_EQ(kind, (*node).attributes.kind);

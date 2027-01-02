@@ -43,22 +43,22 @@ exposed by `9p-gpud` via `libapsio` and `libkasofs`.
 ├── version                         (0444 file) Schema version string: "9p-gpu 1\n"
 ├── info                            (0444 file) Static device capabilities (RFC 822 / libkvic key-value)
 ├── stats                           (0444 file) Live GPU telemetry (RFC 822 / libkvic key-value)
-├── clone                           (0660 file) Plan 9 context allocator & lease handle
-└── ctx/                            (0550 dir)  Active execution contexts belonging to this daemon's user
-    └── <cid>/                      (0550 dir)  Context directory (decimal id, never reused)
-        ├── ctl                     (0660 file) Line-oriented context control & per-open reply channel
+├── clone                           (0666 file) Plan 9 context allocator & lease handle
+└── ctx/                            (0555 dir)  Active execution contexts belonging to this daemon's user
+    └── <cid>/                      (0555 dir)  Context directory (decimal id, never reused)
+        ├── ctl                     (0666 file) Line-oriented context control & per-open reply channel
         ├── status                  (0444 file) Current context state, VRAM usage, and last error detail
-        ├── mem/                    (0550 dir)  VRAM buffer objects
-        │   └── <bid>               (0660 file) Fixed-size seekable VRAM buffer (st_size = allocated bytes)
-        ├── prog/                   (0550 dir)  Compute programs / kernels
-        │   └── <pid>/              (0550 dir)  Program directory
-        │       ├── source          (0660 file) Program bytes (OpenCL C text or SPIR-V binary)
-        │       ├── build           (0660 file) Write build spec to compile; read build status
+        ├── mem/                    (0555 dir)  VRAM buffer objects
+        │   └── <bid>               (0666 file) Fixed-size seekable VRAM buffer (st_size = allocated bytes)
+        ├── prog/                   (0555 dir)  Compute programs / kernels
+        │   └── <pid>/              (0555 dir)  Program directory
+        │       ├── source          (0666 file) Program bytes (OpenCL C text or SPIR-V binary)
+        │       ├── build           (0666 file) Write build spec to compile; read build status
         │       └── log             (0444 file) Compiler diagnostics and kernel/argument reflection
-        └── queue/                  (0550 dir)  Execution command queues (queue `0` created with context)
-            └── <qid>/              (0550 dir)  Queue directory
-                ├── ctl             (0660 file) Text queue control & simple debug dispatch
-                ├── submit          (0220 file) Binary command-buffer submission; Tfsync waits for completion
+        └── queue/                  (0555 dir)  Execution command queues (queue `0` created with context)
+            └── <qid>/              (0555 dir)  Queue directory
+                ├── ctl             (0666 file) Text queue control & simple debug dispatch
+                ├── submit          (0222 file) Binary command-buffer submission; Tfsync waits for completion
                 ├── fence           (0444 file) Latest completed batch sequence number ("<seq>\n"); watchable
                 └── events          (0444 file) Stream of completed fence records (40 bytes each)
 ```
@@ -71,8 +71,12 @@ exposed by `9p-gpud` via `libapsio` and `libkasofs`.
 - Every synthetic node has a stable, unique `INode::fileId` that is never 0
   ([encoded](architecture.md#41-inodefileid) from kind and ids), so `libkasofs` `TreeNodes` and 9P Qids never collide.
 - Symbolic links and hard links are unsupported (`EOPNOTSUPP`). Renames are unsupported (`EOPNOTSUPP`).
-- `Tunlinkat` / `Tremove` is unsupported too. Buffers, programs, and queues are destroyed by [commands of `ctl`](#35-ctxcidctl-0660--ctxcidstatus-0444).
+- `Tunlinkat` / `Tremove` is unsupported too. Buffers, programs, and queues are destroyed by [commands of `ctl`](#35-ctxcidctl-0666--ctxcidstatus-0444).
   A session stands still while a name is removed, so behind a GPU that hangs, an `rm` would stop the whole mount.
+
+- **Permissions say what can be done with a file, and not by whom:** everybody can open all files. The daemon lets a single user in, and
+  files belong to that account of *its* computer. On another one it has another number or does not exist, so with 0660 only
+  root could open them there. Who may use a mount is the choice of its option `access=`.
 
 ### Truncation
 
@@ -150,7 +154,7 @@ contexts-lost-total: 0
 workers-stuck: 0
 ```
 
-### 3.4 `clone` (0660) — Context Allocation & Lease Handle
+### 3.4 `clone` (0666) — Context Allocation & Lease Handle
 Follows the Plan 9 `/net/tcp/clone` pattern:
 
 1. **`Tlopen` on `clone`** (mode `O_RDONLY` or `O_RDWR`):
@@ -184,7 +188,7 @@ context is `lost`. Then `status` tells why, every other operation in it fails wi
 are closed. Nothing in it can be used again: open `clone` for a new one. Other contexts go on, unless the driver had to reset
 the GPU.
 
-### 3.5 `ctx/<cid>/ctl` (0660) & `ctx/<cid>/status` (0444)
+### 3.5 `ctx/<cid>/ctl` (0666) & `ctx/<cid>/status` (0444)
 
 Opening `ctx/<cid>/ctl` also increments the context lease count (decremented on clunk), so a client may either hold
 `clone` open or hand off the lease to `ctx/<cid>/ctl`.
@@ -240,7 +244,7 @@ last-error: none
 `state` is `starting`, `active` or `lost`. `lost-reason` is `none`, `kernel-timeout`, `build-timeout`, `worker-timeout`,
 `worker-exit` or `protocol`.
 
-### 3.6 `ctx/<cid>/mem/<bid>` (0660) — Seekable VRAM Buffer
+### 3.6 `ctx/<cid>/mem/<bid>` (0666) — Seekable VRAM Buffer
 
 - **`Tgetattr`:** Reports `st_size == <allocated_bytes>`. Buffers are fixed-size after allocation (see
   [truncation](#truncation)): allocate a new one instead.
@@ -282,17 +286,17 @@ with these kernels. With other backends, it is unknown: `ENOENT`.
 
 Their work has one dimension. If it goes past the end of a buffer, they are refused with `EINVAL`: a real GPU need not notice that.
 
-1. **`source` (0660):** OpenCL C as text, or a SPIR-V module.
+1. **`source` (0666):** OpenCL C as text, or a SPIR-V module.
    - It is written and read like a file, with offsets. `>` and `O_TRUNC` empty it.
    - At most 16 MiB, or `EFBIG`. All sources of a context have 64 MiB together, or `ENOMEM`. They are in the worker's memory.
    - Any change makes the program `unbuilt`. While it is built, `EBUSY`.
-2. **`build` (0660):** one line starts the compiler, and the `Twrite` has its answer when that is done:
+2. **`build` (0666):** one line starts the compiler, and the `Twrite` has its answer when that is done:
    ```text
    format=opencl-c options=-cl-fast-relaxed-math -DN=4
    ```
    - `format` is `opencl-c` or `spirv`. `options` is optional, and has all the rest of the line, 2,048 bytes at most.
    - **It fails with `EINVAL`** if the compiler refuses the source. Whoever has opened it for reading too gets a reply instead, `ok` or
-     `error EINVAL …`, as for [`ctl`](#35-ctxcidctl-0660--ctxcidstatus-0444).
+     `error EINVAL …`, as for [`ctl`](#35-ctxcidctl-0666--ctxcidstatus-0444).
    - A context builds one program at a time, and others wait. Transfers and commands go on meanwhile.
    - A build that takes longer than `build-timeout-ms` ends the context, see [lost contexts](#lost-contexts).
    - Who opens it can read its state first: `unbuilt`, `building`, `failed` or `ready`. Only what is ready has more than that line:
@@ -324,8 +328,8 @@ ends the whole [context](#lost-contexts).
 A command for `ctl` that is refused, such as a `dispatch`, only breaks the queue if nobody could read the reply, because `ctl` was opened for writing
 alone, as by `>`. Otherwise the program knows it, and nothing has changed: after `EBUSY`, it can try again.
 
-#### `queue/<qid>/ctl` (0660)
-Text commands for shells and tests. Replies and syntax are as for [`ctl`](#35-ctxcidctl-0660--ctxcidstatus-0444) of the context. But `dispatch` can have 4,096
+#### `queue/<qid>/ctl` (0666)
+Text commands for shells and tests. Replies and syntax are as for [`ctl`](#35-ctxcidctl-0666--ctxcidstatus-0444) of the context. But `dispatch` can have 4,096
 bytes, and **must end with `\n`:** `bash` and `dd` divide longer text, and the first part could otherwise run with its last number cut off.
 
 | Command | Effect |
@@ -346,7 +350,7 @@ printf 'dispatch …\n' | dd of="$ctx/queue/0/ctl" bs=4k conv=notrunc,fsync stat
 - **Linux sends one `fsync` of a file after the other,** and no `write` to this file meanwhile. So who waits with `ctl` keeps others
   of the same mount from it. A program that waits for its turn can not be killed until then.
 
-#### `queue/<qid>/submit` (0220) — Binary Command Batches
+#### `queue/<qid>/submit` (0222) — Binary Command Batches
 A `Twrite` is one whole batch, and its offset is ignored. `info` has the largest size, `max-batch-bytes`. It must also fit
 into a message: the kernel's client splits larger writes, and then each part is refused.
 
@@ -486,9 +490,9 @@ while the GPU works on the first.
 ## 5. End-to-End Shell Walkthrough
 
 ```bash
-# Mount exported GPU over TLS 1.3 (cache=none is mandatory for synthetic files)
+# Mount exported GPU over TLS 1.3 (cache=none is mandatory for synthetic files), for one user of this computer
 sudo mount -t 9ps gpuhost.lan:/gpu0 /mnt/gpu0 \
-    -o port=5641,cert=$HOME/.certs/me.crt,key=$HOME/.certs/me.key,ca=$HOME/.certs/ca.crt,cache=none,msize=1048576
+    -o port=5641,cert=$HOME/.certs/me.crt,key=$HOME/.certs/me.key,ca=$HOME/.certs/ca.crt,cache=none,msize=1048576,access=$(id -u)
 
 # Inspect device capabilities
 cat /mnt/gpu0/info
@@ -554,7 +558,7 @@ Measured with `cache=none`. Errors of `open` and `read` arrive as they are. **Th
 With 6.17, `write` returns 0, and the next `write` to that file fails with `EIO` and **is never sent**, also if it is from another
 program. So:
 
-- Replies of `ctl` tell errors, see [3.5](#35-ctxcidctl-0660--ctxcidstatus-0444).
+- Replies of `ctl` tell errors, see [3.5](#35-ctxcidctl-0666--ctxcidstatus-0444).
 - Shells notice a failed `>`, as they try again after 0. With 6.17 they always say "Input/output error".
 - For other files, such as `mem/<bid>`: a program has to take 0 for an error. `fsync` then gives the real one, and the
   next `write` works again. Without it, the next call for that file fails with `EIO`, also if it is a `read`.

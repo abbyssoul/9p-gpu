@@ -60,22 +60,21 @@ struct Attributes {
 	uint32			 permissions;
 };
 
+/// All can open them: only one user gets in, whose number means nothing on the computers of clients. The mount there
+/// decides who may use it.
 Attributes
 attributesOf(gpud::NodeKind kind) noexcept {
 	using enum gpud::NodeKind;
-	if (kind == ShareRoot) {
+	if (kind == ShareRoot || kind == CtxDir || kind == CtxRoot || kind == MemDir || kind == ProgDir ||
+		kind == ProgRoot || kind == QueueDir || kind == QueueRoot) {
 		return {kasofs::NodeKind::Directory, 0555};
-	}
-	if (kind == CtxDir || kind == CtxRoot || kind == MemDir || kind == ProgDir || kind == ProgRoot ||
-		kind == QueueDir || kind == QueueRoot) {
-		return {kasofs::NodeKind::Directory, 0550};
 	}
 	if (kind == Clone || kind == CtxCtl || kind == MemBuf || kind == ProgSource || kind == ProgBuild ||
 		kind == QueueCtl) {
-		return {kasofs::NodeKind::File, 0660};
+		return {kasofs::NodeKind::File, 0666};
 	}
 	if (kind == QueueSubmit) {
-		return {kasofs::NodeKind::File, 0220};
+		return {kasofs::NodeKind::File, 0222};
 	}
 
 	return {kasofs::NodeKind::File, 0444};

@@ -86,10 +86,10 @@ TEST_F(TestGpuFs, hasTheFilesOfAShare) {
 	auto all = std::set<uint64>{};
 	for (auto const& expected :
 		 {Expected{"", kasofs::NodeKind::Directory, 0555}, Expected{"version", kasofs::NodeKind::File, 0444},
-		  Expected{"info", kasofs::NodeKind::File, 0444}, Expected{"clone", kasofs::NodeKind::File, 0660},
-		  Expected{"ctx", kasofs::NodeKind::Directory, 0550}, Expected{"ctx/1", kasofs::NodeKind::Directory, 0550},
-		  Expected{"ctx/1/ctl", kasofs::NodeKind::File, 0660}, Expected{"ctx/1/status", kasofs::NodeKind::File, 0444},
-		  Expected{"ctx/1/mem", kasofs::NodeKind::Directory, 0550}}) {
+		  Expected{"info", kasofs::NodeKind::File, 0444}, Expected{"clone", kasofs::NodeKind::File, 0666},
+		  Expected{"ctx", kasofs::NodeKind::Directory, 0555}, Expected{"ctx/1", kasofs::NodeKind::Directory, 0555},
+		  Expected{"ctx/1/ctl", kasofs::NodeKind::File, 0666}, Expected{"ctx/1/status", kasofs::NodeKind::File, 0444},
+		  Expected{"ctx/1/mem", kasofs::NodeKind::Directory, 0555}}) {
 		SCOPED_TRACE(expected.path);
 		auto const node = find(expected.path);
 		ASSERT_TRUE(node);
@@ -528,13 +528,13 @@ TEST_F(TestGpuFs, refusesWhatThereIsNot) {
 	EXPECT_NE(0, errorOf(vfs->rename(Me, root.id, "info", "x")));
 	EXPECT_EQ((Names{"version", "info", "clone", "ctx"}), list(""));
 	EXPECT_EQ(EPERM, errorOf(open("version", ReadWrite)));
-	EXPECT_EQ(EPERM, errorOf(vfs->open(kasofs::User{1001, 1001}, (*find("clone")).id, ReadOnly)));
+	EXPECT_TRUE(vfs->open(kasofs::User{1001, 1001}, (*find("info")).id, ReadOnly)) << "Who gets in is not decided here";
 
 	auto changed  = ctl.attributes;
 	changed.mtime = 1;
 	changed.atime = 1;
 	EXPECT_TRUE(vfs->updateNode(ctl.id, changed)) << "Shells set the times with '>'";
-	changed.permissions = kasofs::FilePermissions{0666};
+	changed.permissions = kasofs::FilePermissions{0600};
 	EXPECT_EQ(EPERM, errorOf(vfs->updateNode(ctl.id, changed)));
 	changed		  = ctl.attributes;
 	changed.owner = kasofs::User{0, 0};
