@@ -25,7 +25,9 @@
 #include "config.hpp"
 #include "log.hpp"
 #include "signals.hpp"
+#include "supervisor.hpp"
 #include "threadPool.hpp"
+#include "workerProcess.hpp"
 
 #include <apsio/server.hpp>
 
@@ -42,8 +44,8 @@ namespace gpud {
 /**
  * A server for GPU shares belonging to the user that runs it. Refuses to run as root.
  *
- * The thread that calls run is that of the server, and does nothing else. Another thread waits for signals and stops
- * the server on SIGTERM or SIGINT.
+ * The thread that calls run is that of the server, and does nothing else. Another thread waits for signals, and on
+ * SIGTERM or SIGINT ends all contexts, and then stops the server.
  */
 class Daemon final {
 private:
@@ -60,10 +62,10 @@ private:
 public:
 	enum class Mode {
 		Serve,
-		Check  //!< Validate configuration and environment without listening
+		Check  //!< Validate configuration and environment, devices included, without listening
 	};
 
-	/// Get everything ready: check account, create shares, and listen.
+	/// Get everything ready: check account, ask the devices, create shares, and listen.
 	/// @param log Has to outlive the daemon.
 	static apsio::Result<std::unique_ptr<Daemon>> make(Config const& config, Log& log, Mode mode = Mode::Serve);
 
@@ -79,8 +81,13 @@ public:
 	void run(Signals const& signals);
 
 private:
+	apsio::Result<void> makeSupervisor();
 	apsio::Result<void> makeServer();
-	apsio::Result<void> share(Share const& share);
+	apsio::Result<void> share(Config const& config, Share const& share);
+
+	/// Start a worker to learn what the device has, and end it.
+	Result<DeviceMemory> askDevice(Share const& share);
+
 	apsio::Result<void> listen(Config const& config, Solace::DialString const& endpoint);
 
 	/// Wait for signals until the server has to stop.
@@ -89,8 +96,11 @@ private:
 	Log& _log;
 	User _user;
 
-	// Destruction order matters: the server ends before its threads, VFS, and memory manager.
+	// Destruction order matters: the server ends before its threads and VFS, as they have its work. All of them have
+	// contexts, so the supervisor comes after them.
 	Solace::MemoryManager		   _memory;
+	WorkerProcesses				   _processes;
+	std::unique_ptr<Supervisor>	   _supervisor;
 	kasofs::Vfs					   _vfs;
 	std::optional<ThreadPool>	   _gpuThreads;
 	std::unique_ptr<apsio::Server> _server;

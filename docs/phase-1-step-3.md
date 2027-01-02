@@ -1,6 +1,6 @@
 # Step 3 of Phase 1: `GpuFS` with Contexts
 
-**Status:** accepted, January 2027, with all [decisions](#decisions). **Parts 1 to 4 of [6](#order-of-work) are built.** It has the details for
+**Status:** accepted, January 2027, with all [decisions](#decisions). **Parts 1 to 5 of [6](#order-of-work) are built.** It has the details for
 [step 3 of the plan](phase-1-plan.md#3-gpufs-with-contexts).
 
 **Result:** `version`, `info`, `clone`, and `ctx/<cid>/` with `ctl` (`alloc`, `free`, `destroy`) and `status`, for programs and for shells
@@ -173,9 +173,12 @@ This is built. Two rules came out of it:
 ## Daemon
 
 - **At the start, and for `--check`,** a worker is started for each share, and ended when it has told its numbers. If that fails, the daemon does not
-  start.
+  start. Signals wait until it serves, so a driver that hangs can delay `SIGTERM` by the 10 s that a start may take, for each share.
+- **Open files are counted:** one for each client, 4 for each context that may exist, and 32 for the daemon. If the limit is too low for that, it does
+  not start. Otherwise `clone` would fail later, or nobody could connect.
 - **Order at the end:** the control thread calls `Supervisor::stop`, then `Server::stop`. When `run` returns, server, threads, VFS, and supervisor
-  are destroyed in this order.
+  are destroyed in this order. With today's libapsio, `Server::stop` alone is as fast: it closes all sessions, the leases are given back, and that ends
+  the contexts, and with them the waits of threads. `Supervisor::stop` does not rely on that.
 
 New settings, each refused if it is out of range:
 
@@ -206,8 +209,7 @@ Each is a commit with its tests:
 
 1. **The supervisor** *(done)*: the five changes above. Tests: a start that nobody waits for, a context that is dropped after it was lost, all of it
    without memory, and `stop` while threads wait for answers, requests, and places. 14 faults that were caused on purpose were all noticed.
-2. **Without threads** *(done)*: `fileId`, the parser, and the settings. Nothing uses them before parts 3 to 5: until then there are no contexts that
-   the settings could limit. Tests: all kinds differ, and none is 0. Each malformed command, with random bytes too, and
+2. **Without threads** *(done)*: `fileId`, the parser, and the settings. Tests: all kinds differ, and none is 0. Each malformed command, with random bytes too, and
    compared with a second parser. 20 faults that were caused on purpose were all noticed.
 3. **The tree** *(done)*: `version`, `info`, `clone`, `ctx/`, and `status`, used through a `Vfs` in C++. Tests: leases in each order, a start that is slow,
    fails, or ends while somebody waits, and a wait that ends at the moment when it begins. What is gone, also by a node from before.
@@ -215,8 +217,11 @@ Each is a commit with its tests:
    moment when a wait could be missed takes thousands of waits for each start.
 4. **`ctl`** *(done)*: replies read byte by byte and at any offset, commands at the same time, all quotas with their errors, and the two ways to report
    them. 18 faults that were caused on purpose were all noticed. That `ro` and `wo` reach the worker is not tested before kernels use buffers, in step 5.
-5. **The daemon:** `--check`, `SIGTERM` during each operation, and clients that leave at any moment of `clone`. Afterwards, no process, place, or
-   descriptor is left. With the Python client.
+5. **The daemon** *(done)*: `--check`, `SIGTERM` during each operation, and clients that leave at any moment of `clone`. Afterwards, no process, place, or
+   descriptor is left. With the Python client, which found at once that no directory could be opened: the tests of part 3 list them
+   by their nodes, as the server does, but it opens them before. 15 of 17 faults that were caused on purpose were noticed. The other two change
+   nothing that can be seen: to leave out `Supervisor::stop`, for the reason above, and to destroy the supervisor before the server, as
+   no context is left by then.
 6. **The mount:** each line of [what Linux does](#what-linux-does) is a test. It does not run in CI, as it needs a kernel that can be read.
 
 AddressSanitizer and ThreadSanitizer run on 1, 3 and 4, and faults are caused on purpose as in step 2.

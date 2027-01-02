@@ -8,8 +8,8 @@ A Plan 9-style synthetic 9P filesystem server for remote GPU compute, built on
 after [apsiod](https://github.com/abbyssoul/apsiod).
 
 > **Not usable yet.** The design was tried on [real GPUs](docs/gpu-process-spike.md), and [Phase 1](docs/phase-1-plan.md) has begun:
-> `9p-gpud` starts, lets its user in on a Unix socket, and shows an empty directory for each GPU. Worker processes can be started and
-> ended, but nothing uses them yet. There are no transfers or kernels, and no client.
+> `9p-gpud` starts, lets its user in on a Unix socket, and has a directory for each GPU, so far only a mock one. Clients can make
+> contexts, and allocate buffers in them. There are no transfers or kernels yet, and no client.
 
 ## Idea
 

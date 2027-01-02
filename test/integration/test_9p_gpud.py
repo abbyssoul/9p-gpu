@@ -20,22 +20,28 @@
 import errno
 import os
 import pwd
+import random
+import resource
+import select
 import shutil
 import signal
 import socket
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 
 DAEMON = os.path.abspath(os.environ["NINEP_GPUD"])
+WORKER = os.path.join(os.path.dirname(DAEMON), "../libexec/9p-gpu/9p-gpu-worker")
 IS_ROOT = os.getuid() == 0
 USER = (next(a for a in pwd.getpwall() if 1000 <= a.pw_uid < 60000) if IS_ROOT else pwd.getpwuid(os.getuid()))
 
 NOFID = 0xFFFFFFFF
 NOTAG = 0xFFFF
 DEADLINE = 10
+SHARE = ["clone", "ctx", "info", "version"]
 
 # 9P2000.L message types
 RLERROR = 7
@@ -44,6 +50,7 @@ TREADDIR = 40
 TFSYNC = 50
 TVERSION = 100
 TATTACH = 104
+TFLUSH = 108
 TWALK = 110
 TREAD = 116
 TWRITE = 118
@@ -193,6 +200,23 @@ class Client:
     def fsync(self, fid, datasync=0):
         self.call(TFSYNC, struct.pack("<II", fid, datasync))
 
+    def open(self, fid, *names, flags=os.O_RDONLY, start=0):
+        self.walk(start, fid, *names)
+        self.lopen(fid, flags)
+
+    def read_text(self, *names, fid=8):
+        """All of a small text file."""
+        self.open(fid, *names)
+        try:
+            return self.read(fid).decode("utf-8")
+        finally:
+            self.clunk(fid)
+
+    def command(self, fid, text):
+        """Do a command of ctl, and read its reply."""
+        self.write(fid, text.encode("utf-8"))
+        return self.read(fid).decode("utf-8")
+
     def clunk(self, fid):
         self.call(TCLUNK, struct.pack("<I", fid))
 
@@ -215,6 +239,8 @@ class Client:
 
 
 class DaemonTest(unittest.TestCase):
+    """What tests need to run the daemon."""
+
     def setUp(self):
         self.directory = tempfile.mkdtemp(prefix="9p-gpud-test-")
         self.addCleanup(shutil.rmtree, self.directory)
@@ -238,15 +264,16 @@ class DaemonTest(unittest.TestCase):
             f"{extra}"
         )
 
-    def run_daemon(self, *args):
-        return subprocess.run([DAEMON, *args], capture_output=True, text=True, timeout=DEADLINE, check=False, **as_user())
+    def run_daemon(self, *args, program=DAEMON):
+        return subprocess.run([program, *args], capture_output=True, text=True, timeout=DEADLINE, check=False, **as_user())
 
-    def start_daemon(self, config_text, name="9p-gpud.conf"):
+    def start_daemon(self, config_text, name="9p-gpud.conf", program=DAEMON, **options):
         config_path = self.write_config(config_text, name)
         log_path = os.path.join(self.directory, f"log-{name}")
         log_file = open(log_path, "w+", encoding="utf-8")
         self.addCleanup(log_file.close)
-        proc = subprocess.Popen([DAEMON, "--config", config_path], stdout=log_file, stderr=log_file, **as_user())
+        proc = subprocess.Popen([program, "--config", config_path], stdout=log_file, stderr=log_file, **options,
+                                **as_user())
         proc.log_path = log_path
         self.addCleanup(self._kill_if_running, proc)
 
@@ -279,12 +306,22 @@ class DaemonTest(unittest.TestCase):
 
     def connect(self, dialect="9P2000.L+ordered"):
         conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        conn.connect(self.socket_path)
+        try:
+            conn.connect(self.socket_path)
+        except BaseException:
+            conn.close()
+            raise
         client = Client(conn)
-        _, negotiated = client.version(dialect=dialect)
+        try:
+            _, negotiated = client.version(dialect=dialect)
+        except BaseException:
+            conn.close()
+            raise
         self.assertEqual(dialect, negotiated)
         return client
 
+
+class ServingTest(DaemonTest):
     def test_version_and_help(self):
         res = self.run_daemon("--version")
         self.assertEqual(0, res.returncode, res)
@@ -336,13 +373,13 @@ class DaemonTest(unittest.TestCase):
                 self.assertIn("not as root", res.stderr)
                 self.assertFalse(os.path.exists(self.socket_path))
 
-    def test_attach_and_list_empty_directory(self):
+    def test_attach_and_list(self):
         cfg = self.default_config("share: gpu1 mock:1\n")
         daemon = self.start_daemon(cfg)
 
         with self.connect() as client:
             client.attach("gpu0")
-            self.assertEqual([], client.list_dir())
+            self.assertEqual(SHARE, client.list_dir())
 
         with self.connect() as client:
             client.attach("")
@@ -376,7 +413,7 @@ class DaemonTest(unittest.TestCase):
         with self.connect() as c1, self.connect() as c2:
             c1.attach("gpu0")
             c2.attach("gpu0")
-            self.assertEqual([], c1.list_dir())
+            self.assertEqual(SHARE, c1.list_dir())
 
             start = time.monotonic()
             daemon.send_signal(signal.SIGTERM)
@@ -398,6 +435,380 @@ class DaemonTest(unittest.TestCase):
 
         daemon.send_signal(signal.SIGTERM)
         self.assertEqual(0, daemon.wait(DEADLINE), self._read_log(daemon))
+
+
+class ContextTest(DaemonTest):
+    """The daemon with contexts. A copy of it gets a worker that can be told to misbehave, and can be found."""
+
+    def setUp(self):
+        super().setUp()
+        os.makedirs(os.path.join(self.directory, "bin"))
+        os.makedirs(os.path.join(self.directory, "libexec/9p-gpu"))
+        self.program = shutil.copy(DAEMON, os.path.join(self.directory, "bin"))
+        self.real_worker = shutil.copy(WORKER, os.path.join(self.directory, "real-worker"))
+        self.mode_path = os.path.join(self.directory, "mode")
+        self.worker = os.path.join(self.directory, "libexec/9p-gpu/9p-gpu-worker")
+        self.set_mode("honest")
+        with open(self.worker, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\n"
+                    f"read mode < '{self.mode_path}'\n"
+                    'case "$mode" in\n'
+                    f"honest) exec '{self.real_worker}' \"$@\";;\n"
+                    f"silent) exec tail -f '{self.mode_path}';;\n"
+                    "esac\n"
+                    "exit 7\n")
+        os.chmod(self.worker, 0o755)
+
+    def set_mode(self, mode):
+        """How workers behave that start from now on."""
+        with open(self.mode_path + ".new", "w", encoding="utf-8") as f:
+            f.write(mode + "\n")
+        os.chmod(self.mode_path + ".new", 0o644)
+        os.rename(self.mode_path + ".new", self.mode_path)
+
+    def workers(self):
+        """The processes of this test's workers, whoever is their parent now, but no zombies."""
+        found = []
+        for pid in filter(str.isdigit, os.listdir("/proc")):
+            try:
+                with open(f"/proc/{pid}/cmdline", "rb") as f:
+                    words = f.read().split(b"\0")
+            except OSError:
+                continue
+            mine = {self.real_worker.encode(), self.mode_path.encode()}
+            if mine.intersection(words):
+                found.append(int(pid))
+        return found
+
+    @staticmethod
+    def children(daemon):
+        """All children, also those that only have to be reaped."""
+        found = []
+        for task in os.listdir(f"/proc/{daemon.pid}/task"):
+            with open(f"/proc/{daemon.pid}/task/{task}/children", encoding="ascii") as f:
+                found += f.read().split()
+        return found
+
+    @staticmethod
+    def descriptors(daemon):
+        return len(os.listdir(f"/proc/{daemon.pid}/fd"))
+
+    def becomes(self, expected, ask, what):
+        deadline = time.monotonic() + DEADLINE
+        while (value := ask()) != expected:
+            if time.monotonic() > deadline:
+                self.fail(f"{what}: {value} instead of {expected}")
+            time.sleep(0.005)
+
+    def start(self, extra=""):
+        daemon = self.start_daemon(self.default_config(extra), program=self.program)
+        # The connection that start_daemon tried is closed some time later
+        with self.share():
+            pass
+        self.becomes([], lambda: self.children(daemon), "workers after the start")
+        self.becomes(True, lambda: self.descriptors(daemon) == self._settled(daemon), "descriptors do not settle")
+        return daemon
+
+    def _settled(self, daemon):
+        time.sleep(0.05)
+        return self.descriptors(daemon)
+
+    def share(self, name="gpu0"):
+        client = self.connect()
+        try:
+            client.attach(name)
+        except BaseException:
+            client.connection.close()
+            raise
+        return client
+
+    def clone(self, client, fid=1):
+        client.open(fid, "clone", flags=os.O_RDWR)
+        return client.read(fid).decode("utf-8").strip()
+
+    def stop(self, daemon):
+        """SIGTERM. It has to end soon, whatever it does, and to leave nothing behind."""
+        start = time.monotonic()
+        daemon.send_signal(signal.SIGTERM)
+        self.assertEqual(0, daemon.wait(DEADLINE), self._read_log(daemon))
+        elapsed = time.monotonic() - start
+        self.assertLess(elapsed, 2.0, self._read_log(daemon))
+        self.assertEqual([], self.workers())
+        self.assertFalse(os.path.exists(self.socket_path))
+
+    def check(self, extra=""):
+        cfg = self.write_config(self.default_config(extra), "check.conf")
+        return self.run_daemon("--check", "--config", cfg, program=self.program)
+
+    def test_check_asks_the_device(self):
+        res = self.check("vram-mib: 8192\n")
+        self.assertEqual(0, res.returncode, res)
+        self.assertIn("8192 of its 8192 MiB", res.stdout + res.stderr)
+
+        def fails(extra, *expected):
+            for arguments in (["--check"], []):
+                cfg = self.write_config(self.default_config(extra), "check.conf")
+                res = self.run_daemon(*arguments, "--config", cfg, program=self.program)
+                self.assertEqual(1, res.returncode, res)
+                for text in expected:
+                    self.assertIn(text, res.stderr)
+                self.assertEqual([], self.workers())
+                self.assertFalse(os.path.exists(self.socket_path))
+
+        fails("vram-mib: 8193\n", "'vram-mib' is 8193", "mock:0", "only has 8192")
+        self.set_mode("exits")
+        fails("", "Can not use mock:0 for 'gpu0'")
+        os.remove(self.worker)
+        fails("", "no program for workers")
+
+    def test_refuses_more_than_its_open_files(self):
+        def few():
+            resource.setrlimit(resource.RLIMIT_NOFILE, (200, 200))
+
+        for contexts, expected in ((40, 0), (41, 1)):  # 32 + 8 + 4 * 40 is 200
+            with self.subTest(contexts=contexts):
+                text = self.default_config(f"max-clients: 8\nmax-contexts: {contexts}\n")
+                if expected == 0:
+                    self.stop(self.start_daemon(text, program=self.program, preexec_fn=few))
+                    continue
+                cfg = self.write_config(text)
+                res = subprocess.run([self.program, "--config", cfg], capture_output=True, text=True, timeout=DEADLINE,
+                                     check=False, preexec_fn=few, **as_user())
+                self.assertEqual(expected, res.returncode, res)
+                self.assertIn("max-contexts", res.stderr)
+
+    def test_context_from_clone_to_destroy(self):
+        daemon = self.start("vram-mib: 64\nmax-contexts: 3\nmax-buffers-per-context: 2\n")
+        before = self.descriptors(daemon)
+        with self.share() as client:
+            self.assertEqual("9p-gpu 1\n", client.read_text("version"))
+            info = client.read_text("info").splitlines()
+            for line in ("backend: mock", f"vram-total-bytes: {8192 << 20}", f"vram-limit-bytes: {64 << 20}",
+                         "max-contexts: 3"):
+                self.assertIn(line, info)
+
+            number = self.clone(client)
+            self.assertEqual("1", number)
+            self.assertEqual([number], self.list_of(client, "ctx"))
+            client.open(2, "ctx", number, "ctl", flags=os.O_RDWR)
+
+            self.assertEqual("ok 1\n", client.command(2, "alloc 1048576\n"))
+            self.assertEqual("ok 2\n", client.command(2, "alloc 16"))
+            self.assertEqual("error ENOSPC", client.command(2, "alloc 16")[:12])  # A third buffer
+            self.assertEqual("ok\n", client.command(2, "free 2"))
+            self.assertEqual("error ENOMEM", client.command(2, f"alloc {64 << 20}")[:12])
+            self.assertEqual("error EINVAL", client.command(2, "alloc many")[:12])
+            status = client.read_text("ctx", number, "status").splitlines()
+            for line in ("state: active", "buffers: 1", "vram-allocated-bytes: 1048576"):
+                self.assertIn(line, status)
+
+            # Another client of the same user, and the other lease, keep nothing once it is destroyed
+            with self.share() as other:
+                self.assertEqual([number], self.list_of(other, "ctx"))
+                other.open(1, "ctx", number, "ctl", flags=os.O_RDWR)
+                self.assertEqual("ok\n", other.command(1, "destroy"))
+                self.assertEqual("error ECANCELED", client.command(2, "alloc 16")[:15])
+                self.assertEqual([], self.list_of(client, "ctx"))
+            self.becomes([], lambda: self.children(daemon), "workers")
+        self.becomes(before, lambda: self.descriptors(daemon), "descriptors")
+        self.stop(daemon)
+
+    def list_of(self, client, *names):
+        client.walk(0, 20, *names)
+        try:
+            return client.list_dir(20, 21)
+        finally:
+            client.clunk(20)
+
+    def test_lease_outlives_clone_but_not_the_client(self):
+        daemon = self.start("max-contexts: 1\n")
+        with self.share() as watcher:
+            with self.share() as client:
+                number = self.clone(client)
+                client.open(2, "ctx", number, "ctl", flags=os.O_RDWR)
+                client.clunk(1)
+                self.assertEqual("ok 1\n", client.command(2, "alloc 16"))
+                with self.assertRaises(RemoteError) as refused:
+                    self.clone(watcher)
+                self.assertEqual(errno.ENOSPC, refused.exception.code)
+                watcher.clunk(1)
+            self.becomes([], lambda: self.list_of(watcher, "ctx"), "contexts")
+            self.becomes([], lambda: self.children(daemon), "workers")
+            self.assertEqual("2", self.clone(watcher))
+        self.stop(daemon)
+
+    def test_shares_are_separate(self):
+        daemon = self.start("share: gpu1 mock:1\nmax-contexts: 1\n")
+        with self.share() as first, self.share("gpu1") as second:
+            self.assertEqual(self.clone(first), "1")
+            self.assertEqual(self.clone(second), "1")
+            self.assertEqual(2, len(self.workers()))
+            first.clunk(1)
+            self.becomes(1, lambda: len(self.workers()), "workers")
+            second.open(2, "ctx", "1", "ctl", flags=os.O_RDWR)
+            self.assertEqual("ok 1\n", second.command(2, "alloc 16"))
+        self.stop(daemon)
+
+    def test_start_that_takes_long_delays_nobody(self):
+        daemon = self.start()
+        before = self.descriptors(daemon)
+        self.set_mode("silent")
+        with self.share() as client, self.share() as other:
+            client.open(1, "clone", flags=os.O_RDWR)
+            waiting = client.send_frame(TREAD, struct.pack("<IQI", 1, 0, 100))
+
+            # The same session, more often than there are threads, and another one
+            for _ in range(5):
+                self.assertEqual("9p-gpu 1\n", client.read_text("version"))
+                self.assertIn("state: starting", client.read_text("ctx", "1", "status"))
+                self.assertEqual(["1"], self.list_of(other, "ctx"))
+
+            # A program that is interrupted: its request ends, and then only the lease is left
+            flush = client.send_frame(TFLUSH, struct.pack("<H", waiting))
+            answers = []
+            while not answers or answers[-1][1] != flush:
+                answers.append(client.recv_frame())
+            self.assertEqual(TFLUSH + 1, answers[-1][0])
+            for reply, tag, payload in answers[:-1]:
+                self.assertEqual((RLERROR, waiting, struct.pack("<I", errno.EINTR)), (reply, tag, payload))
+            self.assertEqual(["1"], self.list_of(other, "ctx"))
+            client.clunk(1)
+            self.assertEqual([], self.list_of(other, "ctx"))
+        self.becomes([], lambda: self.children(daemon), "workers")
+        self.becomes(before, lambda: self.descriptors(daemon), "descriptors")
+        self.stop(daemon)
+
+    def test_worker_that_ends_at_once(self):
+        daemon = self.start()
+        self.set_mode("exits")
+        with self.share() as client:
+            client.open(1, "clone", flags=os.O_RDWR)
+            with self.assertRaises(RemoteError) as failed:
+                client.read(1)
+            self.assertEqual(errno.EIO, failed.exception.code)
+            self.assertIn("lost-reason: worker-exit", client.read_text("ctx", "1", "status"))
+            self.set_mode("honest")
+            self.assertEqual("2", self.clone(client, 2))
+        self.stop(daemon)
+
+    def leave_during_clone(self, moment):
+        """Send all of a clone at once, and close the connection after some answers and a pause."""
+        frames = [
+            (TVERSION, struct.pack("<I", 65536) + Client.text("9P2000.L+ordered")),
+            (TATTACH, struct.pack("<II", 0, NOFID) + Client.text(USER.pw_name) + Client.text("gpu0")
+             + struct.pack("<I", USER.pw_uid)),
+            (TWALK, struct.pack("<IIH", 0, 1, 1) + Client.text("clone")),
+            (TLOPEN, struct.pack("<II", 1, os.O_RDWR)),
+            (TREAD, struct.pack("<IQI", 1, 0, 100)),
+        ]
+        connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        connection.connect(self.socket_path)
+        with Client(connection) as client:
+            client.call(*frames[0])
+            for kind, body in frames[1:]:
+                client.send_frame(kind, body)
+            replies = moment.randrange(len(frames))
+            for _ in range(replies):
+                reply, _, payload = client.recv_frame()
+                if reply == RLERROR:  # All places are taken, which is tested elsewhere
+                    self.assertEqual(errno.ENOSPC, struct.unpack("<I", payload)[0])
+                    return "full"
+            time.sleep(moment.choice([0, 0, moment.uniform(0, 0.004)]))
+            return replies
+
+    def test_clients_that_leave_at_any_moment_of_clone(self):
+        contexts = 8
+        daemon = self.start(f"max-contexts: {contexts}\n")
+        before = self.descriptors(daemon)
+        left = []
+        failures = []
+
+        def leave(seed):
+            moment = random.Random(seed)
+            try:
+                for _ in range(60):
+                    left.append(self.leave_during_clone(moment))
+            except Exception as error:  # pylint: disable=broad-except
+                failures.append(error)
+
+        threads = [threading.Thread(target=leave, args=(seed,)) for seed in range(6)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual([], failures)
+        for replies in range(5):
+            self.assertGreater(left.count(replies), 5, "too few left at this moment")
+
+        self.becomes([], lambda: self.children(daemon), "workers")
+        self.becomes(before, lambda: self.descriptors(daemon), "descriptors")
+        with self.share() as client:
+            self.assertEqual([], self.list_of(client, "ctx"))
+            numbers = [int(self.clone(client, fid)) for fid in range(1, contexts + 1)]  # Each place is free
+            self.assertGreater(numbers[0], 100)  # So the others did make contexts
+            self.assertEqual(contexts, len(self.workers()))
+        self.stop(daemon)
+
+    def test_sigterm_during_start_of_worker(self):
+        daemon = self.start()
+        self.set_mode("silent")
+        with self.share() as client:
+            client.open(1, "clone", flags=os.O_RDWR)
+            client.send_frame(TREAD, struct.pack("<IQI", 1, 0, 100))
+            self.becomes(1, lambda: len(self.workers()), "workers")
+            self.stop(daemon)
+
+    def test_sigterm_during_commands(self):
+        daemon = self.start()
+        clients = [self.share() for _ in range(3)]  # More than there are threads
+        try:
+            for client in clients:
+                client.open(2, "ctx", self.clone(client), "ctl", flags=os.O_RDWR)
+            stopped = self.workers()
+            self.assertEqual(3, len(stopped))
+            for pid in stopped:
+                os.kill(pid, signal.SIGSTOP)
+            for client in clients:
+                client.send_frame(TWRITE, struct.pack("<IQI", 2, 0, 8) + b"alloc 16")
+            time.sleep(0.1)
+            answered, _, _ = select.select([client.connection for client in clients], [], [], 0)
+            self.assertEqual([], answered, "the threads do not wait")
+            self.stop(daemon)
+        finally:
+            for client in clients:
+                client.connection.close()
+
+    def test_sigterm_at_any_moment(self):
+        for seed in range(12):
+            with self.subTest(seed=seed):
+                daemon = self.start("max-contexts: 64\n")
+                ends = threading.Event()
+                made = []
+
+                def work(ends=ends, made=made):
+                    try:
+                        while not ends.is_set():
+                            with self.share() as client:
+                                client.open(2, "ctx", self.clone(client), "ctl", flags=os.O_RDWR)
+                                client.command(2, "alloc 4096")
+                                client.command(2, "free 1")
+                                client.command(2, "destroy")
+                                made.append(1)
+                    except (OSError, EOFError, RemoteError):
+                        pass  # It is stopping
+
+                threads = [threading.Thread(target=work) for _ in range(4)]
+                for thread in threads:
+                    thread.start()
+                self.becomes(True, lambda made=made: len(made) > 8, "contexts")
+                time.sleep(random.Random(seed).uniform(0, 0.02))
+                try:
+                    self.assertTrue(all(thread.is_alive() for thread in threads), self._read_log(daemon))
+                    self.stop(daemon)
+                finally:
+                    ends.set()
+                    for thread in threads:
+                        thread.join()
 
 
 if __name__ == "__main__":

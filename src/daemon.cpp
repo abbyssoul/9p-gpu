@@ -15,6 +15,9 @@
  */
 #include "daemon.hpp"
 
+#include "gpuFs.hpp"
+#include "shareQuota.hpp"
+
 #include <solace/output_utils.hpp>
 #include <solace/posixErrorDomain.hpp>
 
@@ -38,6 +41,20 @@ namespace {
 
 /// Fids of one client.
 constexpr uint32 MaxFids = 4096;
+
+/// Open files of one context while it starts: two sockets, the shared memory, and the process.
+constexpr uint64 FilesOfContext = 4;
+
+/// Open files of the daemon itself, generously: sockets, the log, events, and what libraries have.
+constexpr uint64 OwnFiles = 32;
+
+constexpr uint64 MiB = 1024 * 1024;
+
+
+std::string
+toString(StringView text) {
+	return {text.data(), text.size()};
+}
 
 
 template <typename T>
@@ -127,6 +144,25 @@ Daemon::~Daemon() = default;
 
 
 apsio::Result<void>
+Daemon::makeSupervisor() {
+	auto program = findWorkerProgram().then(openWorkerProgram);
+	if (!program) {
+		_log.error("There is no program for workers: {}. It has to be in ../libexec/9p-gpu of the daemon's program",
+				   describe(program.getError()));
+		return program.moveError();
+	}
+	auto supervisor = Supervisor::make(program.moveResult(), {}, _processes, &_log);
+	if (!supervisor) {
+		_log.error("Can not look after workers: {}", describe(supervisor.getError()));
+		return supervisor.moveError();
+	}
+	_supervisor = supervisor.moveResult();
+
+	return Ok();
+}
+
+
+apsio::Result<void>
 Daemon::makeServer() {
 	auto const workers = apsio::Workers{
 		.files = _gpuThreads ? &*_gpuThreads : nullptr,
@@ -158,20 +194,25 @@ Daemon::make(Config const& config, Log& log, Mode mode) {
 	}
 
 	auto const mostFiles = allowManyFiles();
-	if (mode == Mode::Serve && config.maxClients >= mostFiles) {
-		log.error("There can not be {} clients with only {} open files: raise that limit, or lower 'max-clients'",
-				  config.maxClients, mostFiles);
+	auto const contexts	 = uint64{config.shares.size()} * config.maxContexts;
+	if (mode == Mode::Serve && OwnFiles + config.maxClients + contexts * FilesOfContext > mostFiles) {
+		log.error("There can not be {} clients and {} contexts with only {} open files: raise that limit, or lower "
+				  "'max-clients' or 'max-contexts'",
+				  config.maxClients, contexts, mostFiles);
 		return makeError(GenericError::MFILE, "max-clients");
 	}
 
 	auto daemon = std::make_unique<Daemon>(
 		PassKey{}, config, log, User{account->pw_name, kasofs::User{account->pw_uid, account->pw_gid}}, mode);
+	if (auto made = daemon->makeSupervisor(); !made) {
+		return made.moveError();
+	}
 	if (auto made = daemon->makeServer(); !made) {
 		return made.moveError();
 	}
 
 	for (auto const& item : config.shares) {
-		if (auto shared = daemon->share(item); !shared) {
+		if (auto shared = daemon->share(config, item); !shared) {
 			return shared.moveError();
 		}
 	}
@@ -188,15 +229,63 @@ Daemon::make(Config const& config, Log& log, Mode mode) {
 }
 
 
-apsio::Result<void>
-Daemon::share(Share const& share) {
-	// Step 1 exposes an empty directory per configured share. GpuFS replaces this in Step 3.
-	auto created = _vfs.createDirectory(_vfs.rootId(), share.name, kasofs::User{0, 0}, kasofs::FilePermissions{0555});
-	if (!created) {
-		_log.error("Can not share '{}': {}", std::string{share.name.data(), share.name.size()},
-				   describe(created.getError()));
-		return created.moveError();
+gpud::Result<DeviceMemory>
+Daemon::askDevice(Share const& share) {
+	auto const backend = toString(share.backend);
+	auto const quota   = std::make_shared<ShareQuota>(1, 0);
+	auto	   made	   = _supervisor->makeContext({.backend = backend.c_str(), .device = share.device},
+												  ShareQuota::takePlace(quota).move());
+	if (!made) {
+		return made.moveError();
 	}
+
+	auto const context = made.moveResult();
+	if (auto started = _supervisor->start(*context); !started) {
+		return started.moveError();
+	}
+	auto const memory = context->deviceMemory();
+	context->end(EndReason::Closed);
+
+	return Ok(DeviceMemory{memory});
+}
+
+
+apsio::Result<void>
+Daemon::share(Config const& config, Share const& share) {
+	auto const name	  = toString(share.name);
+	auto const device = toString(share.backend) + ':' + std::to_string(uint32{share.device});
+
+	auto asked = askDevice(share);
+	if (!asked) {
+		_log.error("Can not use {} for '{}': {}", device, name, describe(asked.getError()));
+		return asked.moveError();
+	}
+	auto const memory = *asked;
+	auto const limit  = config.vramMiB ? *config.vramMiB * MiB : memory.total;
+	if (limit > memory.total) {  // It would limit nothing
+		_log.error("'vram-mib' is {}, but {} for '{}' only has {}", *config.vramMiB, device, name, memory.total / MiB);
+		return makeError(GenericError::INVAL, "vram-mib");
+	}
+
+	auto shared = GpuFS::make(*_supervisor,
+							  {
+								  .backend	   = toString(share.backend),
+								  .device	   = share.device,
+								  .memory	   = memory,
+								  .vramLimit   = limit,
+								  .maxContexts = config.maxContexts,
+								  .maxBuffers  = config.maxBuffers,
+								  .sharedBytes = config.stagingMiB * MiB,
+								  .owner	   = _user.ids,
+							  })
+					  .then([this](std::unique_ptr<GpuFS>&& driver) { return _vfs.registerFilesystem(mv(driver)); })
+					  .then([&](kasofs::VfsId id) { return _vfs.mount(_vfs.rootId(), share.name, id); });
+	if (!shared) {
+		_log.error("Can not share '{}': {}", name, describe(shared.getError()));
+		return shared.moveError();
+	}
+	_log.info("Sharing {} as '{}': {} of its {} MiB, for up to {} contexts", device, name, limit / MiB,
+			  memory.total / MiB, config.maxContexts);
 
 	return Ok();
 }
@@ -248,6 +337,7 @@ Daemon::control(Signals const& signals) noexcept {
 			continue;
 		}
 		_log.info("Stopping");
+		_supervisor->stop();  // First: the server waits for its threads, and those can wait for workers
 		_server->stop();
 		return;
 	}

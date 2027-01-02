@@ -509,6 +509,28 @@ TEST_F(TestGpuFs, closesWithoutWaiting) {
 }
 
 
+/// The server opens them too, and then lists them by their nodes.
+TEST_F(TestGpuFs, opensDirectories) {
+	beginHonest();
+	mount();
+	auto context = clone();
+	ASSERT_TRUE(context);
+	for (auto const* const path : {"", "ctx", "ctx/1"}) {
+		auto directory = open(path);
+		ASSERT_TRUE(directory) << path;
+		EXPECT_EQ((std::pair<std::string, int>{"", EISDIR}), readAll(*directory)) << path;
+		EXPECT_EQ(EPERM, errorOf(open(path, ReadWrite))) << path;
+	}
+
+	// It is no lease
+	auto directory = open("ctx/1");
+	ASSERT_TRUE(directory);
+	context.reset();
+	EXPECT_EQ(Names{}, list("ctx"));
+	EXPECT_TRUE(isEmpty());
+}
+
+
 TEST_F(TestGpuFs, refusesWhatThereIsNot) {
 	beginHonest();
 	mount();
@@ -521,7 +543,6 @@ TEST_F(TestGpuFs, refusesWhatThereIsNot) {
 	EXPECT_NE(0, errorOf(vfs->unlink(Me, root.id, "clone")));
 	EXPECT_NE(0, errorOf(vfs->rename(Me, root.id, "info", "x")));
 	EXPECT_EQ((Names{"version", "info", "clone", "ctx"}), list(""));
-	EXPECT_EQ(EISDIR, errorOf(open("ctx")));
 	EXPECT_EQ(EPERM, errorOf(open("version", ReadWrite)));
 	EXPECT_EQ(EPERM, errorOf(vfs->open(kasofs::User{1001, 1001}, (*find("clone")).id, ReadOnly)));
 

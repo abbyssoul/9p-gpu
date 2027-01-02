@@ -30,6 +30,11 @@ and the decisions. Do not open those again without a new reason.
   mount](docs/filesystem-spec.md#errors-through-a-mount) before you design a file that programs write to.
 - **Build with Clang before you push,** see [CONTRIBUTING.md](CONTRIBUTING.md): `CXX=clang++ ./configure` still uses GCC. CI failed for that, and
   the first fix was wrong too.
+- **Try each new file through the daemon too, not only through a `Vfs` in C++.** No directory could be opened by clients, and a C++ test
+  had confirmed the error as right.
+- **ThreadSanitizer on the daemon reports hundreds of races in hand-overs of libapsio,** as it does not see the atomics of a library
+  built without it. They are false: with libapsio and libkasofs built with `-fsanitize=thread` too, there were none. Do that before you
+  believe or dismiss one.
 - **GPU tests on a computer that others use:** ask first, and say what has to stop. Read the [results](docs/gpu-process-spike.md) for its
   driver. Go from harmless to harmful: `self`, `cost`, `kill`, then `alloc` and `fault`, and hangs of 15 s last. Look at the
   kernel's log and all services before and after.

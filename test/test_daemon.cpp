@@ -33,6 +33,16 @@ constexpr StringLiteral ValidConfig{"listen: unix:/tmp/9p-gpud-unit-test-unused.
 									"share: gpu0 mock:0\n"
 									"auth: local\n"};
 
+/// The mock device has 8 GiB
+constexpr StringLiteral AllOfTheMemory{"listen: unix:/tmp/9p-gpud-unit-test-unused.sock\n"
+									   "share: gpu0 mock:0\n"
+									   "auth: local\n"
+									   "vram-mib: 8192\n"};
+constexpr StringLiteral TooMuchMemory{"listen: unix:/tmp/9p-gpud-unit-test-unused.sock\n"
+									  "share: gpu0 mock:0\n"
+									  "auth: local\n"
+									  "vram-mib: 8193\n"};
+
 }  // anonymous namespace
 
 
@@ -48,4 +58,21 @@ TEST(TestDaemon, checkModeSucceedsForUnprivilegedUserWithoutBindingSocket) {
 	auto const checked = Daemon::make(*parsed, log, Daemon::Mode::Check);
 	ASSERT_TRUE(checked);
 	EXPECT_NE(nullptr, (*checked).get());
+}
+
+
+TEST(TestDaemon, refusesLimitThatLimitsNothing) {
+	if (::geteuid() == 0) {
+		GTEST_SKIP() << "Running as root";
+	}
+
+	auto log = Log{apsio::LogLevel::Failure};
+
+	auto const possible = parseConfig(AllOfTheMemory);
+	ASSERT_TRUE(possible);
+	EXPECT_TRUE(Daemon::make(*possible, log, Daemon::Mode::Check));
+
+	auto const tooMuch = parseConfig(TooMuchMemory);
+	ASSERT_TRUE(tooMuch);
+	EXPECT_FALSE(Daemon::make(*tooMuch, log, Daemon::Mode::Check));
 }

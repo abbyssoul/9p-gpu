@@ -122,12 +122,17 @@ notSupported(StringLiteral tag) noexcept {
 /// An open file.
 struct OpenFile {
 	gpud::NodeId			 id;
-	std::shared_ptr<Context> context{};  //!< If it has one
+	std::shared_ptr<Context> context{};  //!< If it keeps one alive
 	std::string				 text{};  //!< As of when it was opened
 	std::shared_ptr<CtlFile> ctl{};  //!< If it is one: this has its replies
 
 	/// Whether it keeps the context alive.
 	bool isLease() const noexcept { return id.kind == gpud::NodeKind::Clone || id.kind == gpud::NodeKind::CtxCtl; }
+
+	bool isDirectory() const noexcept {
+		return id.kind == gpud::NodeKind::ShareRoot || id.kind == gpud::NodeKind::CtxDir ||
+			   id.kind == gpud::NodeKind::CtxRoot;
+	}
 };
 
 }  // anonymous namespace
@@ -476,7 +481,7 @@ GpuFS::open(INode& node, Permissions op) {
 		return makeError(GenericError::NOENT, "open");
 	}
 	try {
-		auto file = OpenFile{.id = id, .context = context};
+		auto file = OpenFile{.id = id};
 		if (id.kind == gpud::NodeKind::Version) {
 			file.text = VersionText.data();
 		} else if (id.kind == gpud::NodeKind::Info) {
@@ -486,10 +491,9 @@ GpuFS::open(INode& node, Permissions op) {
 		} else if (id.kind == gpud::NodeKind::Clone) {  // To make a context takes a task. This is to change its size
 			return notSupported("open:clone");
 		} else if (id.kind == gpud::NodeKind::CtxCtl) {
-			file.ctl = std::make_shared<CtlFile>(context, op.isReadable());
-		} else {
-			return makeError(GenericError::ISDIR, "open");
-		}
+			file.ctl	 = std::make_shared<CtlFile>(context, op.isReadable());
+			file.context = context;
+		}  // All others are directories. The server lists them by their nodes
 
 		return Ok(_tables->add(mv(file)));
 	} catch (std::bad_alloc const&) { return makeError(GenericError::NOMEM, "open"); }
@@ -531,6 +535,9 @@ GpuFS::readAtOnce(OpenFID fid, size_type offset, MutableMemoryView dest) {
 		}
 	}
 
+	if (file->isDirectory()) {
+		return makeError(GenericError::ISDIR, "read");
+	}
 	if (file->ctl) {
 		return Ok(Optional<size_type>{file->ctl->takeReply(dest)});
 	}
