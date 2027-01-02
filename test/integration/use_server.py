@@ -29,7 +29,9 @@ os.environ.setdefault("NINEP_GPUD", "/usr/sbin/9p-gpud")  # Not used here, but t
 import test_9p_gpud as gpud
 import test_opencl as opencl
 
-SUMS = "kernel void sums(global const uint* a, global uint* b) { size_t i = get_global_id(0); b[i] = a[i] * 3 + i; }"
+# The mock has it too, in case that no driver works
+VEC_ADD = """kernel void vec_add(global const float* a, global const float* b, global float* c) {
+    c[get_global_id(0)] = a[get_global_id(0)] + b[get_global_id(0)]; }"""
 
 
 def connect(host, port, keys):
@@ -46,14 +48,14 @@ def main(host, keys, share="gpu0", port="5641"):
         print(client.read_text("info"), end="")
         context = opencl.Context(client)
         count = 1 << 20
-        numbers = array.array("I", random.Random(1).choices(range(1 << 30), k=count))
+        a, b = (array.array("f", random.Random(seed).choices(range(1 << 20), k=count)) for seed in (1, 2))
         begin = time.monotonic()
-        buffers = context.buffer(numbers.tobytes()), context.buffer(4 * count)
-        program = context.program(SUMS)
-        context.run(f"{program} sums {count} --args buf:{buffers[0]} buf:{buffers[1]}")
-        found = context.read(buffers[1], 4 * count)
+        buffers = context.buffer(a.tobytes()), context.buffer(b.tobytes()), context.buffer(4 * count)
+        program = context.program(VEC_ADD)
+        context.run(f"{program} vec_add {count} --args buf:{buffers[0]} buf:{buffers[1]} buf:{buffers[2]}")
+        found = context.read(buffers[2], 4 * count)
         took = time.monotonic() - begin
-        expected = array.array("I", ((3 * n + i) % 2**32 for i, n in enumerate(numbers)))
+        expected = array.array("f", (x + y for x, y in zip(a, b)))  # Whole numbers, so they are exact
         if found != expected.tobytes():
             sys.exit("The results are wrong")
         print(f"{count} results are right, after {1000 * took:.0f} ms")

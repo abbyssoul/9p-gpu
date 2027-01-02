@@ -39,7 +39,14 @@ quiet 9p-gpu-keys server localhost
 quiet 9p-gpu-keys client laptop
 quiet systemctl enable --now 9p-gpud
 use() { python3 /source/test/integration/use_server.py localhost "$1" > /tmp/used 2>&1 || { cat /tmp/used; return 1; }; }
-use 9p-gpu-laptop
+if ! use 9p-gpu-laptop > /tmp/first; then
+    # That of Ubuntu 22.04 does not know all processors. This is no fault of the package, and the rest can still be tried
+    grep -q "unknown target CPU" /tmp/first || { cat /tmp/first; exit 1; }
+    say "PoCL DOES NOT KNOW THIS PROCESSOR: no kernel is compiled here, and the mock takes its place"
+    sed -i 's/^share: gpu0 opencl:0/share: gpu0 mock:0/' /etc/9p-gpu/9p-gpud.conf
+    systemctl restart 9p-gpud
+    use 9p-gpu-laptop
+fi
 say "$(sed -n 's/^name: //p' /tmp/used): $(tail -n 1 /tmp/used)"
 runuser -u gpu9p -- 9p-gpud --check > /dev/null 2>&1
 say "the settings can be checked"
