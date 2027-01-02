@@ -22,6 +22,7 @@
 #define GPUD_WORKERPROTOCOL_HPP
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <type_traits>
 
@@ -43,11 +44,15 @@ constexpr int DescriptorsEnd	= 6;
 enum class MessageKind : std::uint16_t {
 	Ready = 1,  //!< From the worker, once and first. Values: bytes of the device's memory, bytes of the largest buffer
 	Done  = 2,  //!< From the worker, once for each request, with its status
+	/// From the worker, once for each command that it has accepted, in their order, with its status. The number is that
+	/// of its Run. Values: when it began and ended, in ns of any clock, or zeros.
+	Finished = 3,
 
 	Allocate = 16,  //!< Buffer, bytes, BufferAccess. It contains zeros
 	Free	 = 17,  //!< Buffer
 	Write	 = 18,  //!< Buffer, offset in it, bytes, offset in the shared memory
 	Read	 = 19,  //!< The same. The data is in the shared memory when it is done
+	Run = 20,  //!< Zeros, size of a KernelRun, and its offset in the shared memory. It is done when it was accepted
 };
 
 struct Message {
@@ -78,6 +83,45 @@ enum class BufferAccess : std::uint64_t {
 	ReadOnly  = 1,
 	WriteOnly = 2,
 };
+
+struct KernelArgument {
+	enum class Kind : std::uint32_t {
+		Buffer = 1,  //!< Its number, and where the kernel's view of it begins
+		Value  = 2,  //!< The first bytes of value, as many as size says
+		Local  = 3,  //!< As many bytes of memory as value says, for each group
+	};
+
+	Kind		  kind{Kind::Value};
+	std::uint32_t size{0};
+	std::uint64_t value{0};
+	std::uint64_t offset{0};
+};
+
+/// A kernel to run, with its arguments. It is too large for a message, so it goes through the shared memory.
+struct KernelRun {
+	static constexpr std::size_t MaxName	  = 256;
+	static constexpr std::size_t MaxArguments = 128;
+
+	std::uint64_t							 program{0};  //!< 0 is the one that the backend brings along
+	std::uint32_t							 nameSize{0};
+	std::uint32_t							 argumentCount{0};
+	std::uint32_t							 dimensions{1};
+	std::uint32_t							 hasLocal{0};
+	std::array<std::uint64_t, 3>			 offset{};
+	std::array<std::uint64_t, 3>			 global{};
+	std::array<std::uint64_t, 3>			 local{};
+	std::array<char, MaxName>				 name{};
+	std::array<KernelArgument, MaxArguments> arguments{};
+};
+
+static_assert(sizeof(KernelRun) <= 4096 && std::is_trivially_copyable_v<KernelRun>);
+
+/// Whether its counts are possible, so that it is safe to look at the rest.
+constexpr bool
+hasPossibleSizes(KernelRun const& run) noexcept {
+	return run.nameSize > 0 && run.nameSize <= KernelRun::MaxName && run.argumentCount <= KernelRun::MaxArguments &&
+		   run.dimensions >= 1 && run.dimensions <= 3 && run.hasLocal <= 1;
+}
 
 }  // End of namespace gpud::worker
 #endif  // GPUD_WORKERPROTOCOL_HPP

@@ -109,7 +109,8 @@ public:
 	byte*  place() const noexcept { return _context->_memory.data() + placeOffset(); }
 
 	/// Ask, and wait for the answer. @return An error of the worker, or why the context has ended.
-	gpud::Result<void> ask(worker::MessageKind kind, std::array<uint64, 5> const& values) {
+	gpud::Result<void> ask(worker::MessageKind kind, std::array<uint64, 5> const& values,
+						   Submission const* submission = nullptr) {
 		auto& request  = _context->_requests[_index];
 		auto  message  = worker::Message{};
 		message.kind   = kind;
@@ -119,11 +120,12 @@ public:
 			if (auto isAllowed = _context->checkActive(); !isAllowed) {
 				return isAllowed.moveError();
 			}
-			request.number	= ++_context->_requestCount * MaxRequests + _index;
-			request.status	= 0;
-			request.sentAt	= Clock::now();
-			request.state	= Request::State::Waiting;
-			message.request = request.number;
+			request.number	   = ++_context->_requestCount * MaxRequests + _index;
+			request.status	   = 0;
+			request.submission = submission;
+			request.sentAt	   = Clock::now();
+			request.state	   = Request::State::Waiting;
+			message.request	   = request.number;
 		}
 
 		_context->_supervisor.watchLimits();
@@ -241,17 +243,39 @@ GpuContext::chargedBytes() const noexcept {
 Optional<uint64>
 GpuContext::bufferSize(BufferId buffer) const noexcept {
 	auto const lock	 = std::lock_guard{_mutex};
-	auto const found = find(buffer);
+	auto const found = findUsable(buffer);
 
-	return found != _buffers.end() ? Optional<uint64>{found->bytes} : none;
+	return found ? Optional<uint64>{found->bytes} : none;
 }
 
 
-std::vector<GpuContext::Buffer>::const_iterator
-GpuContext::find(BufferId buffer) const noexcept {
+GpuContext::Buffer*
+GpuContext::find(BufferId buffer) noexcept {
 	auto const found = std::ranges::lower_bound(_buffers, buffer, {}, &Buffer::id);
 
-	return found != _buffers.end() && found->id == buffer ? found : _buffers.end();
+	return found != _buffers.end() && found->id == buffer ? &*found : nullptr;
+}
+
+
+GpuContext::Buffer const*
+GpuContext::findUsable(BufferId buffer) const noexcept {
+	auto const found = std::ranges::lower_bound(_buffers, buffer, {}, &Buffer::id);
+
+	return found != _buffers.end() && found->id == buffer && found->state == Buffer::State::Usable ? &*found : nullptr;
+}
+
+
+/// Forget the buffers that were freed, if no command uses them any more, and give their bytes back.
+void
+GpuContext::removeUnused() noexcept {
+	std::erase_if(_buffers, [this](Buffer const& buffer) noexcept {
+		auto const isUnused = buffer.state == Buffer::State::Freed && buffer.lastUse <= _finishedCommands;
+		if (isUnused) {
+			_charge.giveBackBytes(buffer.bytes);
+			--_bufferCount;
+		}
+		return isUnused;
+	});
 }
 
 
@@ -275,8 +299,8 @@ GpuContext::usableSize(BufferId buffer, StringLiteral tag) const noexcept {
 	if (auto isAllowed = checkActive(); !isAllowed) {
 		return isAllowed.moveError();
 	}
-	auto const found = find(buffer);
-	if (found == _buffers.end()) {
+	auto const* const found = findUsable(buffer);
+	if (!found) {
 		return makeError(GenericError::NOENT, tag);
 	}
 
@@ -326,18 +350,16 @@ GpuContext::allocate(uint64 bytes, BufferAccess access) {
 
 gpud::Result<void>
 GpuContext::free(BufferId buffer) {
-	auto bytes = uint64{0};
 	{
 		auto const lock = std::lock_guard{_mutex};
 		if (auto isAllowed = checkActive(); !isAllowed) {
 			return isAllowed.moveError();
 		}
-		auto const found = find(buffer);
-		if (found == _buffers.end()) {
+		auto* const found = find(buffer);
+		if (!found || found->state != Buffer::State::Usable) {
 			return makeError(GenericError::NOENT, "free");
 		}
-		bytes = found->bytes;
-		_buffers.erase(found);
+		found->state = Buffer::State::Freeing;
 	}
 
 	auto freed = Exchange::begin(*this, Exchange::Needs::Nothing).then([&](Exchange&& exchange) {
@@ -349,10 +371,10 @@ GpuContext::free(BufferId buffer) {
 	}
 
 	auto const lock = std::lock_guard{_mutex};
-	if (_reason == EndReason::None) {
-		_charge.giveBackBytes(bytes);
-		--_bufferCount;
+	if (auto* const found = find(buffer)) {
+		found->state = Buffer::State::Freed;
 	}
+	removeUnused();
 
 	return Ok();
 }
@@ -419,6 +441,110 @@ GpuContext::read(BufferId buffer, uint64 offset, MutableMemoryView dest) {
 }
 
 
+gpud::Result<void>
+GpuContext::run(KernelRun const& kernel, uint64 tag) {
+	if (!worker::hasPossibleSizes(kernel)) {
+		return makeError(GenericError::INVAL, "run:size");
+	}
+	{
+		auto const lock = std::lock_guard{_mutex};
+		if (auto isAllowed = checkActive(); !isAllowed) {
+			return isAllowed.moveError();
+		}
+		for (uint32 i = 0; i < kernel.argumentCount; ++i) {
+			auto const& argument = kernel.arguments[i];
+			if (argument.kind == KernelArgument::Kind::Buffer && !findUsable(argument.value)) {
+				return makeError(GenericError::NOENT, "run:buffer");
+			}
+		}
+		if (_commandCount >= MaxCommands) {
+			return makeError(GenericError::BUSY, "run:count");
+		}
+		++_commandCount;
+	}
+
+	auto const submission = Submission{kernel, tag};
+	auto	   accepted	  = Exchange::begin(*this, Exchange::Needs::Place).then([&](Exchange&& exchange) {
+		std::memcpy(exchange.place(), &kernel, sizeof(kernel));
+		return exchange.ask(worker::MessageKind::Run, {0, 0, sizeof(kernel), exchange.placeOffset()}, &submission);
+	});
+	if (!accepted) {
+		auto const lock = std::lock_guard{_mutex};
+		--_commandCount;
+	}
+
+	return accepted;
+}
+
+
+/// The worker has accepted a command. This comes before all that it says of its end.
+void
+GpuContext::accept(uint64 number, Submission const& submission) noexcept {
+	if (_acceptedCount == 0) {
+		_commandSince = Clock::now();
+	}
+	_commands[(_firstCommand + _acceptedCount) % MaxCommands] = Command{number, submission.tag};
+	++_acceptedCount;
+
+	for (uint32 i = 0; i < submission.kernel.argumentCount; ++i) {
+		auto const& argument = submission.kernel.arguments[i];
+		if (argument.kind != KernelArgument::Kind::Buffer) {
+			continue;
+		}
+		if (auto* const buffer = find(argument.value)) {
+			buffer->lastUse = _finishedCommands + _acceptedCount;
+		}
+	}
+}
+
+
+/// @return False if this is not the command that has to finish next.
+bool
+GpuContext::finishCommand(uint64 number, CommandResult result) noexcept {
+	{
+		auto const lock = std::lock_guard{_mutex};
+		if (_acceptedCount == 0 || _commands[_firstCommand].number != number) {
+			return false;
+		}
+		result.tag	  = _commands[_firstCommand].tag;
+		_firstCommand = (_firstCommand + 1) % MaxCommands;
+		--_acceptedCount;
+		--_commandCount;
+		++_finishedCommands;
+		_commandSince = Clock::now();  // The next one could begin now
+		removeUnused();
+	}
+	if (_settings.observer) {
+		_settings.observer->onFinished(*this, result);
+	}
+
+	return true;
+}
+
+
+/// The context has ended, and no command finishes any more.
+void
+GpuContext::failCommands() noexcept {
+	while (true) {
+		auto result = CommandResult{};
+		{
+			auto const lock = std::lock_guard{_mutex};
+			if (_acceptedCount == 0) {
+				return;
+			}
+			result.tag	  = _commands[_firstCommand].tag;
+			result.status = errorFor(_reason).value();
+			_firstCommand = (_firstCommand + 1) % MaxCommands;
+			--_acceptedCount;
+			--_commandCount;
+		}
+		if (_settings.observer) {
+			_settings.observer->onFinished(*this, result);
+		}
+	}
+}
+
+
 /// @return False if nobody waits for this answer.
 bool
 GpuContext::answer(uint64 number, int32 status) noexcept {
@@ -430,6 +556,9 @@ GpuContext::answer(uint64 number, int32 status) noexcept {
 		}
 		if (request.state != Request::State::Waiting || request.number != number) {
 			return false;
+		}
+		if (request.submission && status == 0) {
+			accept(number, *request.submission);
 		}
 		request.status = status;
 		request.state  = Request::State::Done;
@@ -460,13 +589,15 @@ GpuContext::Waiting
 GpuContext::waiting() const noexcept {
 	auto	   result = Waiting{};
 	auto const lock	  = std::lock_guard{_mutex};
+	if (_acceptedCount > 0) {
+		result.commandSince = _commandSince;
+	}
 	if (_freeRequests.size() == MaxRequests) {
 		return result;
 	}
 	for (auto const& request : _requests) {
 		if (request.state == Request::State::Waiting) {
-			result.count += 1;
-			result.since = std::min(result.since, request.sentAt);
+			result.requestSince = std::min(result.requestSince, request.sentAt);
 		}
 	}
 

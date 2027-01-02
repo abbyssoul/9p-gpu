@@ -293,6 +293,9 @@ public:
 };
 ```
 
+Phase 1 has one queue and no batches. There, `prepare` checks one kernel and returns a command, which another thread of the worker
+runs: see [`gpuBackend.hpp`](../src/worker/gpuBackend.hpp).
+
 A backend serves one context, so it needs no handles for contexts.
 
 1. **`MockBackend` (Phase 1, required for CI):** buffers in host memory, and built-in kernels: `vec_add`, `saxpy`, `copy`,

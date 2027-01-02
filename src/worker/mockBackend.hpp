@@ -23,14 +23,65 @@
 
 #include "gpuBackend.hpp"
 
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
 #include <cstdlib>
 #include <map>
 #include <memory>
+#include <mutex>
 
 
 namespace gpud::worker {
 
-/// Does everything in the memory of its process. It is for tests, so that they need no GPU.
+/// Stands for the GPU. Who comes first gets it first, or commands that follow each other would keep transfers out.
+class MockGpu final {
+public:
+	/// Has the GPU for itself, as long as it exists.
+	class Use final {
+	public:
+		explicit Use(MockGpu& gpu);
+		~Use();
+
+		Use(Use const&)				= delete;
+		Use& operator= (Use const&) = delete;
+
+	private:
+		MockGpu& _gpu;
+	};
+
+private:
+	std::mutex				_mutex;
+	std::condition_variable _isNext;
+	std::uint64_t			_lastTicket{0};
+	std::uint64_t			_served{0};
+};
+
+
+/// Memory of a buffer. It is there until the last command that uses it was destroyed.
+struct MockBuffer {
+	struct Releaser {
+		void operator() (Solace::byte* address) const noexcept { std::free(address); }
+	};
+
+	MockBuffer(Solace::byte* buffer, std::uint64_t size, std::atomic<std::uint64_t>& used) noexcept
+		: memory{buffer}
+		, bytes{size}
+		, usedBytes{used} {
+		usedBytes += size;
+	}
+	~MockBuffer() { usedBytes -= bytes; }
+
+	std::unique_ptr<Solace::byte[], Releaser> memory;
+	std::uint64_t							  bytes;
+	std::atomic<std::uint64_t>&				  usedBytes;
+};
+
+
+/**
+ * Does everything in the memory of its process. It is for tests, so that they need no GPU. One thread can run commands
+ * while another one does all the rest.
+ */
 class MockBackend final : public GpuBackend {
 public:
 	DeviceInfo info() override;
@@ -40,21 +91,15 @@ public:
 	Result write(BufferId buffer, std::uint64_t offset, Solace::MemoryView data) override;
 	Result read(BufferId buffer, std::uint64_t offset, Solace::MutableMemoryView dest) override;
 
+	Solace::Result<std::unique_ptr<GpuCommand>, Solace::Error> prepare(KernelRun const& kernel) override;
+
 private:
-	struct Releaser {
-		void operator() (Solace::byte* memory) const noexcept { std::free(memory); }
-	};
-
-	struct Buffer {
-		std::unique_ptr<Solace::byte[], Releaser> memory;
-		std::uint64_t							  bytes{0};
-	};
-
 	/// @return Beginning of a part of a buffer, or an error if it has no such part.
 	Solace::Result<Solace::byte*, Solace::Error> find(BufferId buffer, std::uint64_t offset, std::uint64_t count);
 
-	std::map<BufferId, Buffer> _buffers;
-	std::uint64_t			   _usedBytes{0};
+	MockGpu											_gpu;
+	std::atomic<std::uint64_t>						_usedBytes{0};
+	std::map<BufferId, std::shared_ptr<MockBuffer>> _buffers;
 };
 
 }  // End of namespace gpud::worker

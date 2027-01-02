@@ -14,17 +14,19 @@
  *  limitations under the License.
  */
 /*******************************************************************************
- * 9p-gpud unit tests: to transfer data, and to end a context, takes no memory
+ * 9p-gpud unit tests: to transfer data, run commands, and end a context takes no memory
  *	@file		test/test_workersAllocation.cpp
  ******************************************************************************/
 #include "supervisor.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
 #include <new>
 #include <semaphore>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -38,6 +40,11 @@ namespace {
 
 std::atomic<bool> failsAllocations{false};
 std::atomic<int>  failures{0};
+std::atomic<int>  finished{0};
+
+struct Observer final : public CommandObserver {
+	void onFinished(GpuContext&, CommandResult const&) noexcept override { ++finished; }
+};
 
 /// Compilers leave out an allocation that nobody uses. Clang even did so with a call through a local volatile pointer.
 void* volatile kept{nullptr};
@@ -82,13 +89,16 @@ main() {
 		return 1;
 	}
 
+	auto observer	= Observer{};
 	auto processes	= WorkerProcesses{};
 	auto supervisor = Supervisor::make(program.moveResult(), {}, processes, nullptr);
 	auto quota		= std::make_shared<ShareQuota>(Count, uint64{1} << 30);
 	auto contexts	= std::vector<std::shared_ptr<GpuContext>>{};
 	auto buffers	= std::vector<BufferId>{};
 	for (uint32 i = 0; i < Count; ++i) {
-		auto context = (*supervisor)->makeContext({.id = i, .backend = "mock"}, ShareQuota::takePlace(quota).move());
+		auto context =
+			(*supervisor)
+				->makeContext({.id = i, .backend = "mock", .observer = &observer}, ShareQuota::takePlace(quota).move());
 		if (!context || !(*supervisor)->start(**context)) {
 			std::cerr << "A worker did not start\n";
 			return 1;
@@ -122,6 +132,19 @@ main() {
 
 	auto const wasCopied = contexts[0]->write(buffers[0], 0, wrapMemory(data.data(), Size)).isOk() &&
 						   contexts[0]->read(buffers[0], 0, wrapMemory(found.data(), Size)).isOk() && found == data;
+	// One command that finishes, and one for each context that is left when it ends
+	auto hang = KernelRun{.nameSize = 4, .global = {1}, .name = {'h', 'a', 'n', 'g'}};
+	auto nap  = KernelRun{.nameSize = 8, .argumentCount = 1, .global = {1}};
+	std::ranges::copy(std::string_view{"sleep_ms"}, nap.name.begin());
+	nap.arguments[0]  = {.size = 4, .value = 1};
+	auto const wasRun = contexts[0]->run(nap, 1).isOk();
+	while (wasRun && finished == 0) {
+		std::this_thread::sleep_for(std::chrono::milliseconds{1});
+	}
+	auto accepted = 0;
+	for (auto const& context : contexts) {
+		accepted += context->run(hang, 1).isOk();
+	}
 	areToWait.release(Count);
 	std::this_thread::sleep_for(std::chrono::milliseconds{100});
 
@@ -138,9 +161,11 @@ main() {
 	contexts.clear();
 
 	std::cout << "To end a context took " << std::chrono::duration<double, std::micro>{took}.count() / Count << " us\n";
-	if (!canNot || !wasCopied || canceled != Count || failures != 0 || quota->contexts() != 0) {
+	if (!canNot || !wasCopied || canceled != Count || accepted != Count || finished != Count + 1 || failures != 0 ||
+		quota->contexts() != 0) {
 		std::cerr << "Fails allocations: " << canNot << ", tried: " << failures << ", copied: " << wasCopied
-				  << ", canceled: " << canceled << ", contexts left: " << quota->contexts() << '\n';
+				  << ", canceled: " << canceled << ", finished: " << finished
+				  << ", contexts left: " << quota->contexts() << '\n';
 		return 1;
 	}
 

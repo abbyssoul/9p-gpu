@@ -22,10 +22,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <functional>
-#include <random>
 #include <vector>
-
-#include <signal.h>
 
 using namespace Solace;
 using namespace gpud;
@@ -35,63 +32,7 @@ using namespace std::chrono_literals;
 
 namespace {
 
-constexpr auto MiB = uint64{1024 * 1024};
-constexpr auto GiB = 1024 * MiB;
-
-using Bytes = std::vector<byte>;
-
-Bytes
-makeRandom(size_t size, uint32 seed) {
-	auto random = std::minstd_rand{seed + 1};
-	auto result = Bytes(size);
-	std::ranges::generate(result, [&]() { return static_cast<byte>(random() >> 8); });
-
-	return result;
-}
-
-MemoryView
-viewOf(Bytes const& bytes) {
-	return wrapMemory(bytes.data(), bytes.size());
-}
-
-/// Number of the error, or 0.
-template <typename T>
-int
-errorOf(gpud::Result<T> const& result) {
-	return result ? 0 : result.getError().value();
-}
-
-
-class TestWorkerRequests : public TestWorkers {
-protected:
-	using Settings = GpuContext::Settings;
-
-	/// Read, and compare. What is to be read starts with something else.
-	static ::testing::AssertionResult contains(Context const& context, BufferId buffer, uint64 offset,
-											   Bytes const& expected) {
-		auto	   found = Bytes(expected.size(), 0xA5);
-		auto const count = context->read(buffer, offset, wrapMemory(found.data(), found.size()));
-		if (!count || *count != expected.size()) {
-			return ::testing::AssertionFailure() << "error " << errorOf(count);
-		}
-		auto const difference = std::ranges::mismatch(found, expected).in1 - found.begin();
-		return found == expected ? ::testing::AssertionSuccess()
-								 : ::testing::AssertionFailure() << "another byte at " << difference;
-	}
-
-	/// The worker does not answer any more, until it goes on or is killed.
-	static void hold(Context const& context) { ASSERT_EQ(0, ::kill(context->processId(), SIGSTOP)); }
-	static void release(Context const& context) { ASSERT_EQ(0, ::kill(context->processId(), SIGCONT)); }
-
-	/// Run it in many threads. They start before this returns.
-	static std::vector<std::jthread> runMany(int count, std::function<void(int)> const& work) {
-		auto threads = std::vector<std::jthread>{};
-		for (auto i = 0; i < count; ++i) {
-			threads.emplace_back(work, i);
-		}
-		return threads;
-	}
-};
+using TestWorkerRequests = TestWorkers;
 
 }  // anonymous namespace
 

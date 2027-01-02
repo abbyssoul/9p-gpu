@@ -95,6 +95,69 @@ answerWith(std::string_view fault) noexcept {
 	return 0;
 }
 
+/// Accept commands, and finish them with the fault.
+int
+finishWith(std::string_view fault) noexcept {
+	auto request = Message{};
+	auto waiting = std::uint64_t{0};
+	while (::recv(SocketDescriptor, &request, sizeof(request), 0) > 0) {
+		auto answer		  = Message{};
+		answer.kind		  = MessageKind::Done;
+		answer.request	  = request.request;
+		auto finished	  = answer;
+		finished.kind	  = MessageKind::Finished;
+		finished.values	  = {5, 6, 0, 0, 0};
+		auto const isLate = fault != "early";
+		if (isLate) {
+			send(answer);
+		}
+		if (request.kind != MessageKind::Run || fault == "never") {
+			continue;
+		}
+
+		if (fault == "twice") {
+			send(finished);
+		} else if (fault == "second-first") {
+			if (waiting == 0) {
+				waiting = request.request;
+				continue;
+			}
+		} else if (fault == "and-leaves-unread") {
+			if (waiting == 0) {
+				waiting = request.request;
+				continue;
+			}
+			::recv(SocketDescriptor, &request, sizeof(request), MSG_PEEK);  // There is another one now
+			auto first	  = finished;
+			first.request = waiting;
+			send(first);
+			::usleep(50'000);
+			send(finished);
+			return 7;
+		} else if (fault == "other-number") {
+			finished.request += 1;
+		} else if (fault == "odd-status") {
+			finished.status = EPERM;
+		} else if (fault == "value") {
+			finished.values[2] = 1;
+		} else if (fault == "backwards") {
+			finished.values = {6, 5, 0, 0, 0};
+		} else if (fault == "failure") {
+			finished.status = EIO;
+		} else if (fault == "then-exits") {
+			send(finished);
+			return 7;
+		} else if (isLate) {
+			return 9;
+		}
+		send(finished);
+		if (!isLate) {
+			send(answer);
+		}
+	}
+	return 0;
+}
+
 /// Whether this process has got what it should, and nothing else.
 bool
 isClean() noexcept {
@@ -191,6 +254,9 @@ main(int argc, char const* argv[]) {
 	} else if (fault.starts_with("answers-")) {
 		send(ready);
 		return answerWith(fault.substr(8));
+	} else if (fault.starts_with("finishes-")) {
+		send(ready);
+		return finishWith(fault.substr(9));
 	} else if (fault == "ready-twice") {
 		send(ready);
 		send(ready);

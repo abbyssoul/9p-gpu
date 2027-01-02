@@ -19,11 +19,14 @@
 
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <condition_variable>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <string_view>
 #include <thread>
+#include <utility>
 
 #include <sys/prctl.h>
 #include <sys/socket.h>
@@ -60,39 +63,48 @@ makeBackend(std::string_view name) {
 	return name == "mock" ? std::make_unique<MockBackend>() : nullptr;
 }
 
-/// Requests that wait for the backend. The daemon never sends more than it has room for.
-class Requests final {
+/// What waits for a thread, in its order. The daemon never sends more than there is room for.
+template <typename T, size_t Size>
+class WaitingLine final {
 public:
 	/// @return False if there are too many.
-	bool push(Message const& message) noexcept {
+	bool push(T&& item) noexcept {
 		{
 			auto const lock = std::lock_guard{_mutex};
-			if (_count == _messages.size()) {
+			if (_count == Size) {
 				return false;
 			}
-			_messages[(_first + _count) % _messages.size()] = message;
+			_items[(_first + _count) % Size] = std::move(item);
 			++_count;
 		}
 		_hasSome.notify_one();
 		return true;
 	}
 
-	Message pop() noexcept {
+	T pop() noexcept {
 		auto lock = std::unique_lock{_mutex};
 		_hasSome.wait(lock, [this]() noexcept { return _count > 0; });
-		auto const message = _messages[_first];
-		_first			   = (_first + 1) % _messages.size();
+		auto item = std::move(_items[_first]);
+		_first	  = (_first + 1) % Size;
 		--_count;
-		return message;
+		return item;
 	}
 
 private:
-	std::mutex						 _mutex;
-	std::condition_variable			 _hasSome;
-	std::array<Message, MaxRequests> _messages{};
-	size_t							 _first{0};
-	size_t							 _count{0};
+	std::mutex				_mutex;
+	std::condition_variable _hasSome;
+	std::array<T, Size>		_items{};
+	size_t					_first{0};
+	size_t					_count{0};
 };
+
+struct Command {
+	std::uint64_t				number{0};
+	std::unique_ptr<GpuCommand> command;
+};
+
+using Requests = WaitingLine<Message, MaxRequests>;
+using Commands = WaitingLine<Command, MaxCommands>;
 
 /// The part of the shared memory that a request names.
 Solace::MutableMemoryView
@@ -115,15 +127,55 @@ perform(GpuBackend& backend, Message const& request, gpud::SharedMemory const& s
 	case MessageKind::Write: return backend.write(values[0], values[1], placeOf(request, shared));
 	case MessageKind::Read: return backend.read(values[0], values[1], placeOf(request, shared));
 	case MessageKind::Ready:
-	case MessageKind::Done: break;
+	case MessageKind::Done:
+	case MessageKind::Finished:
+	case MessageKind::Run: break;  // That has an answer and a command
 	}
 
 	leave(BadMessage);
 }
 
+Solace::Result<std::unique_ptr<GpuCommand>, Solace::Error>
+prepare(GpuBackend& backend, Message const& request, gpud::SharedMemory const& shared) {
+	auto const place = placeOf(request, shared);
+	auto	   run	 = KernelRun{};
+	if (place.size() != sizeof(run)) {
+		leave(BadMessage);
+	}
+	std::memcpy(&run, place.dataAddress(), sizeof(run));
+	if (!hasPossibleSizes(run)) {
+		leave(BadMessage);
+	}
+
+	return backend.prepare(run);
+}
+
+std::uint64_t
+nowNs() noexcept {
+	auto const now = std::chrono::steady_clock::now().time_since_epoch();
+	return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
+}
+
+/// Run commands, one after the other.
+[[noreturn]] void
+runCommands(Commands& commands) {
+	while (true) {
+		auto next		  = commands.pop();
+		auto message	  = Message{};
+		message.kind	  = MessageKind::Finished;
+		message.request	  = next.number;
+		message.values[0] = nowNs();
+		auto const result = next.command->run();
+		message.values[1] = nowNs();
+		message.status	  = result ? 0 : result.getError().value();
+		next.command.reset();  // First, as the daemon then counts its buffers as free
+		send(message);
+	}
+}
+
 /// Do what the daemon asks for, one after the other. This thread calls the backend, which can take for ever.
 void
-serve(std::string_view backendName, Requests& requests) {
+serve(std::string_view backendName, Requests& requests, Commands& commands) {
 	auto const shared  = gpud::SharedMemory::open(gpud::Descriptor{MemoryDescriptor});
 	auto const backend = makeBackend(backendName);
 	if (!backend || !shared) {
@@ -139,11 +191,21 @@ serve(std::string_view backendName, Requests& requests) {
 
 	while (true) {
 		auto const request = requests.pop();
-		auto const result  = perform(*backend, request, *shared);
 		auto	   answer  = Message{};
 		answer.kind		   = MessageKind::Done;
 		answer.request	   = request.request;
-		answer.status	   = result ? 0 : result.getError().value();
+		if (request.kind == MessageKind::Run) {
+			auto prepared = prepare(*backend, request, *shared);
+			answer.status = prepared ? 0 : prepared.getError().value();
+			send(answer);  // Before it can finish
+			if (prepared && !commands.push({request.request, prepared.moveResult()})) {
+				leave(BadMessage);
+			}
+			continue;
+		}
+
+		auto const result = perform(*backend, request, *shared);
+		answer.status	  = result ? 0 : result.getError().value();
 		send(answer);
 	}
 }
@@ -160,7 +222,7 @@ control(Requests& requests) noexcept {
 		if (size <= 0) {
 			leave(DaemonGone);
 		}
-		if (size != sizeof(message) || !requests.push(message)) {
+		if (size != sizeof(message) || !requests.push(std::move(message))) {
 			leave(BadMessage);
 		}
 	}
@@ -180,6 +242,8 @@ main(int argc, char const* argv[]) {
 	}
 
 	auto	   requests = Requests{};
-	auto const server	= std::jthread{[&]() { serve(argv[1], requests); }};
+	auto	   commands = Commands{};
+	auto const server	= std::jthread{[&]() { serve(argv[1], requests, commands); }};
+	auto const runner	= std::jthread{[&]() { runCommands(commands); }};
 	control(requests);
 }

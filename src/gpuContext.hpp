@@ -72,6 +72,28 @@ using BufferId	   = Solace::uint64;
 using BufferAccess = worker::BufferAccess;
 
 
+using KernelRun		 = worker::KernelRun;
+using KernelArgument = worker::KernelArgument;
+
+/// What became of a command.
+struct CommandResult {
+	Solace::uint64 tag{0};  //!< That it was given to run with
+	Solace::int32  status{0};  //!< 0, or an errno. If the context has ended, that of errorFor its reason
+	Solace::uint64 startNs{0};  //!< By a clock of the device: only differences mean something. Zeros if nobody knows
+	Solace::uint64 endNs{0};
+};
+
+/// Learns what became of commands.
+class CommandObserver {
+public:
+	virtual ~CommandObserver() = default;
+
+	/// Called once for each command that was accepted, in their order, on the thread of the supervisor. That can be
+	/// before run has returned. It must not wait, as all contexts would.
+	virtual void onFinished(class GpuContext& context, CommandResult const& result) noexcept = 0;
+};
+
+
 /// Sizes of a device, as the worker tells them.
 struct DeviceMemory {
 	Solace::uint64 total{0};
@@ -97,6 +119,7 @@ public:
 		Solace::uint16 device{0};
 		Solace::uint32 maxBuffers{256};
 		Solace::uint64 sharedBytes{worker::PlaceSize};  //!< Size of the shared memory: a multiple of worker::PlaceSize
+		CommandObserver* observer{nullptr};  //!< It has to outlive the supervisor. Nullptr if nobody wants to know
 	};
 
 	GpuContext(PassKey, class Supervisor& supervisor, Settings const& settings, ShareQuota::Charge&& charge,
@@ -122,7 +145,10 @@ public:
 	/// Make a buffer that contains zeros. Its bytes are charged before the worker is asked.
 	auto allocate(Solace::uint64 bytes, BufferAccess access = BufferAccess::ReadWrite) -> Result<BufferId>;
 
-	/// Nobody can find the buffer from now on. Its bytes are given back once the worker has freed it.
+	/**
+	 * Nobody can find the buffer from now on. Commands that were accepted before can still use it, and it is charged
+	 * until the last of them has finished.
+	 */
 	auto free(BufferId buffer) -> Result<void>;
 
 	/// Write all of the data, or fail. If it fails, a part can have been written.
@@ -130,6 +156,12 @@ public:
 
 	/// @return Number of bytes read: less than wanted only at the end of the buffer, and 0 past it.
 	auto read(BufferId buffer, Solace::uint64 offset, Solace::MutableMemoryView dest) -> Result<Solace::uint64>;
+
+	/**
+	 * Run a kernel, after all others that were accepted before. This only waits until it is accepted.
+	 * @param tag For the observer, which learns of the end. It learns nothing if this fails.
+	 */
+	auto run(KernelRun const& kernel, Solace::uint64 tag) -> Result<void>;
 	///@}
 
 	/// @return Size of a buffer, or none if there is no such one.
@@ -156,8 +188,29 @@ private:
 	};
 
 	struct Buffer {
+		enum class State : Solace::byte {
+			Usable,
+			Freeing,  //!< Nobody can find it any more
+			Freed,  //!< The worker has no name for it, but commands can still use it
+		};
+
 		BufferId	   id{0};
 		Solace::uint64 bytes{0};
+		State		   state{State::Usable};
+		Solace::uint64 lastUse{0};  //!< How many commands have to finish until none uses it
+	};
+
+	/// A command that the worker has accepted. They finish in this order.
+	struct Command {
+		Solace::uint64 number{0};  //!< Of its request
+		Solace::uint64 tag{0};
+	};
+
+	/// What the supervisor needs to know of a command when the worker accepts it. Nobody else may note it: the command
+	/// can have finished before the thread that has asked for it goes on.
+	struct Submission {
+		KernelRun const& kernel;
+		Solace::uint64	 tag;
 	};
 
 	/// A request to the worker. The thread that has taken it waits until the supervisor has answered or abandoned it.
@@ -174,10 +227,12 @@ private:
 		Solace::int32		  status{0};
 		Solace::uint64		  number{0};
 		Clock::time_point	  sentAt{};
+		Submission const*	  submission{nullptr};  //!< If it is to run a command
 		std::binary_semaphore isOver{0};
 	};
 
 	static constexpr size_t MaxRequests = worker::MaxRequests;
+	static constexpr size_t MaxCommands = worker::MaxCommands;
 	static constexpr size_t NoPlace		= ~size_t{0};
 
 	class Exchange;
@@ -185,15 +240,23 @@ private:
 	// For the supervisor
 	bool answer(Solace::uint64 number, Solace::int32 status) noexcept;
 	void abandonRequests() noexcept;
+	bool finishCommand(Solace::uint64 number, CommandResult result) noexcept;
+	void failCommands() noexcept;
 
-	/// How many requests wait, and since when the first of them does.
+	/// Since when the first one waits that has a limit, if there is any.
 	struct Waiting {
-		size_t			  count{0};
-		Clock::time_point since{Clock::time_point::max()};
+		static constexpr Clock::time_point Never = Clock::time_point::max();
+
+		Clock::time_point requestSince{Never};
+		Clock::time_point commandSince{Never};
 	};
 	Waiting waiting() const noexcept;
 
-	auto find(BufferId buffer) const noexcept -> std::vector<Buffer>::const_iterator;
+	// With the mutex
+	auto find(BufferId buffer) noexcept -> Buffer*;  //!< In any state. Nullptr if there is none
+	auto findUsable(BufferId buffer) const noexcept -> Buffer const*;
+	void accept(Solace::uint64 number, Submission const& submission) noexcept;
+	void removeUnused() noexcept;
 
 	/// Errors that an operation has before it asks the worker. With the mutex.
 	auto checkActive() const noexcept -> Result<void>;
@@ -218,6 +281,13 @@ private:
 	std::vector<Buffer> _buffers{};  //!< By number. It has room for all from the start
 	Solace::uint32		_bufferCount{0};  //!< Also those that are being made or freed
 	BufferId			_lastBuffer{0};
+
+	std::array<Command, MaxCommands> _commands{};  //!< A ring, of those that were accepted
+	size_t							 _firstCommand{0};
+	size_t							 _acceptedCount{0};  //!< Those in the ring
+	size_t							 _commandCount{0};  //!< Also those that the worker was only asked for
+	Solace::uint64					 _finishedCommands{0};  //!< So far
+	Clock::time_point				 _commandSince{};  //!< When the first one could begin
 
 	std::array<Request, MaxRequests> _requests{};
 	Solace::uint64					 _requestCount{0};  //!< So far, for their numbers

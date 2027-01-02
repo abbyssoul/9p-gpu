@@ -40,8 +40,8 @@ namespace {
 /// How often to look at limits while there are any. They are seconds, so this is exact enough.
 constexpr std::chrono::milliseconds LimitsPace{50};
 
-/// Most messages to read at once from one worker. An honest one never has more under way.
-constexpr int MaxMessages = worker::MaxRequests + worker::MaxCommands;
+/// How often to read at once from one worker. An honest one never has more messages under way, and one error can come.
+constexpr int MaxMessages = worker::MaxRequests + worker::MaxCommands + 1;
 
 /// Marks the address of a context in an event that is about its process, and not its socket.
 constexpr uint64 OfProcess = 1;
@@ -405,7 +405,8 @@ Supervisor::receive(GpuContext& context) noexcept {
 	for (auto i = 0; i < MaxMessages; ++i) {
 		auto	   message = worker::Message{};
 		auto const size	   = ::recv(context._socket.get(), &message, sizeof(message), MSG_DONTWAIT | MSG_TRUNC);
-		if (size < 0 && errno == EINTR) {
+		// ECONNRESET: the worker has ended without reading all. Linux says so once, before what the worker has sent
+		if (size < 0 && (errno == EINTR || errno == ECONNRESET)) {
 			continue;
 		}
 		if (size < 0 && errno == EAGAIN) {
@@ -434,6 +435,17 @@ Supervisor::accept(GpuContext& context, worker::Message const& message) noexcept
 	if (message.kind == worker::MessageKind::Done) {
 		return std::ranges::all_of(message.values, isUnused) && isPossibleStatus(message.status) &&
 			   context.answer(message.request, message.status);
+	}
+	if (message.kind == worker::MessageKind::Finished) {
+		auto const result = CommandResult{
+			.tag	 = 0,
+			.status	 = message.status,
+			.startNs = message.values[0],
+			.endNs	 = message.values[1],
+		};
+		return std::all_of(message.values.begin() + 2, message.values.end(), isUnused) &&
+			   isPossibleStatus(message.status) && result.startNs <= result.endNs &&
+			   context.finishCommand(message.request, result);
 	}
 	if (message.kind != worker::MessageKind::Ready || context._supervised.isStartAnswered) {
 		return false;
@@ -479,6 +491,7 @@ Supervisor::finish(GpuContext& context, Clock::time_point now) noexcept {
 	}
 	answerStart(context);
 	context.abandonRequests();
+	context.failCommands();
 }
 
 
@@ -531,9 +544,17 @@ Supervisor::lookAtAll(Clock::time_point now) noexcept {
 		if (!context->_supervised.isStartAnswered && now - context->_madeAt >= _limits.start) {
 			context->end(EndReason::WorkerTimeout);
 		}
-		if (auto const waiting = context->waiting(); waiting.count > 0) {
+		using Waiting	   = GpuContext::Waiting;
+		auto const waiting = context->waiting();
+		if (waiting.commandSince != Waiting::Never) {  // First: a kernel that hangs also holds up requests
 			_hasLimits = true;
-			if (now - waiting.since >= _limits.request) {
+			if (now - waiting.commandSince >= _limits.command) {
+				context->end(EndReason::KernelTimeout);
+			}
+		}
+		if (waiting.requestSince != Waiting::Never) {
+			_hasLimits = true;
+			if (now - waiting.requestSince >= _limits.request) {
 				context->end(EndReason::WorkerTimeout);
 			}
 		}

@@ -28,14 +28,19 @@
 #include <solace/output_utils.hpp>
 #include <solace/posixErrorDomain.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <string>
 #include <thread>
+#include <vector>
 
+#include <signal.h>
 #include <sys/wait.h>
 
 
@@ -102,6 +107,33 @@ countDescriptors() {
 }
 
 
+constexpr auto MiB = Solace::uint64{1024 * 1024};
+constexpr auto GiB = 1024 * MiB;
+
+using Bytes = std::vector<Solace::byte>;
+
+inline Bytes
+makeRandom(size_t size, Solace::uint32 seed) {
+	auto random = std::minstd_rand{seed + 1};
+	auto result = Bytes(size);
+	std::ranges::generate(result, [&]() { return static_cast<Solace::byte>(random() >> 8); });
+
+	return result;
+}
+
+inline Solace::MemoryView
+viewOf(Bytes const& bytes) {
+	return Solace::wrapMemory(bytes.data(), bytes.size());
+}
+
+/// Number of the error, or 0.
+template <typename T>
+int
+errorOf(Result<T> const& result) {
+	return result ? 0 : result.getError().value();
+}
+
+
 class TestWorkers : public ::testing::Test {
 protected:
 	static constexpr Solace::uint64 MaxBytes = 16ULL * 1024 * 1024 * 1024;
@@ -147,6 +179,32 @@ protected:
 
 	bool isGone(Context const& context, std::chrono::milliseconds limit = std::chrono::seconds{2}) {
 		return becomesTrue([&]() { return context->state() == ContextState::Gone; }, limit);
+	}
+
+	/// Read, and compare. What is to be read starts with something else.
+	static ::testing::AssertionResult contains(Context const& context, BufferId buffer, Solace::uint64 offset,
+											   Bytes const& expected) {
+		auto	   found = Bytes(expected.size(), 0xA5);
+		auto const count = context->read(buffer, offset, Solace::wrapMemory(found.data(), found.size()));
+		if (!count || *count != expected.size()) {
+			return ::testing::AssertionFailure() << "error " << errorOf(count);
+		}
+		auto const difference = std::ranges::mismatch(found, expected).in1 - found.begin();
+		return found == expected ? ::testing::AssertionSuccess()
+								 : ::testing::AssertionFailure() << "another Solace::byte at " << difference;
+	}
+
+	/// The worker does not answer any more, until it goes on or is killed.
+	static void hold(Context const& context) { ASSERT_EQ(0, ::kill(context->processId(), SIGSTOP)); }
+	static void release(Context const& context) { ASSERT_EQ(0, ::kill(context->processId(), SIGCONT)); }
+
+	/// Run it in many threads. They start before this returns.
+	static std::vector<std::jthread> runMany(int count, std::function<void(int)> const& work) {
+		auto threads = std::vector<std::jthread>{};
+		for (auto i = 0; i < count; ++i) {
+			threads.emplace_back(work, i);
+		}
+		return threads;
 	}
 
 	RecordedLog					log;

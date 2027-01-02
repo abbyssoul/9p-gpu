@@ -29,6 +29,7 @@
 #include <solace/result.hpp>
 
 #include <cstdint>
+#include <memory>
 
 
 namespace gpud::worker {
@@ -38,6 +39,14 @@ struct DeviceInfo {
 	std::uint64_t largestBuffer{0};
 };
 
+/// A command that was accepted: a kernel with its arguments.
+class GpuCommand {
+public:
+	virtual ~GpuCommand() = default;
+
+	/// Run it, and return when it is done. That can take for ever.
+	virtual Solace::Result<void, Solace::Error> run() = 0;
+};
 
 /// A GPU, for one context. It can block, and need not be able to cancel anything: the process is killed instead.
 class GpuBackend {
@@ -56,6 +65,9 @@ public:
 	virtual Result free(BufferId buffer)													   = 0;
 	virtual Result write(BufferId buffer, std::uint64_t offset, Solace::MemoryView data)	   = 0;
 	virtual Result read(BufferId buffer, std::uint64_t offset, Solace::MutableMemoryView dest) = 0;
+
+	/// Check a command, and keep what it needs: buffers of it stay until it is destroyed, even if they are freed.
+	virtual Solace::Result<std::unique_ptr<GpuCommand>, Solace::Error> prepare(KernelRun const& kernel) = 0;
 };
 
 }  // End of namespace gpud::worker

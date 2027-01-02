@@ -237,7 +237,18 @@ last-error: none
 ### 3.7 `ctx/<cid>/prog/<pid>/` — Compute Kernels
 
 **Program `0`** stands for the kernels that a backend brings along. It has no directory and can not be freed. Only `mock` has one,
-with `vec_add`, `saxpy`, `copy`, `fill`, `sleep_ms`, `hang` and `crash`. With other backends, it is unknown: `ENOENT`.
+with these kernels. With other backends, it is unknown: `ENOENT`.
+
+| Kernel | Arguments | For each `i` of its work |
+| --- | --- | --- |
+| `vec_add` | `buf` a, `buf` b, `buf` out | `out[i] = a[i] + b[i]`, with `float` |
+| `saxpy` | `f32` a, `buf` x, `buf` y | `y[i] = a * x[i] + y[i]`, with `float` |
+| `copy` | `buf` from, `buf` to | `to[i] = from[i]`, 4 bytes each |
+| `fill` | `buf` to, `u32` value | `to[i] = value` |
+| `sleep_ms` | `u32` time | Sleeps once, and keeps the GPU meanwhile |
+| `hang`, `crash` | | Never ends, or ends the worker |
+
+Their work has one dimension. If it goes past the end of a buffer, they are refused with `EINVAL`: a real GPU need not notice that.
 
 1. **`source` (0660):**
    - Write the complete kernel source (UTF-8 OpenCL C) or binary (SPIR-V module) via one or more `Twrite` calls.

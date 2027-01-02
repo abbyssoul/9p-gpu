@@ -71,6 +71,8 @@ test code. Require C++23 or newer.
   thread.
 - **Only the supervisor reads the sockets of workers,** and it keeps the last reference to a context. On `SIGTERM`, it
   first stops starting workers and kills those that start, or they delay the end. It still reaps until the daemon ends.
+- **Read a worker's socket to its end.** If it had not read all itself, Linux reports `ECONNRESET` once, before what it has sent.
+- **`CommandObserver::onFinished` runs on the supervisor's thread:** it must not wait, or all contexts do. Each accepted command gets it once.
 - **A wait that ends never changes a queue.** Only the supervisor enforces `kernel-timeout-ms`, for each command.
 - **Order:** libapsio can overlap `Twrite`s. Batches run in the order of `batch_seq`, never in that of their arrival.
 - **A `fileId` is never 0**, which means "none" to libapsio, and has 56 bits.

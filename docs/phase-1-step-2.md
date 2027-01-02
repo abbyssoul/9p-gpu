@@ -1,6 +1,6 @@
 # Step 2 of Phase 1: Worker, Protocol, and Supervisor
 
-**Status:** accepted, January 2027, with all [decisions](#decisions). **Parts 1 and 2 of 5 are built.** It has the details for [step 2 of the plan](phase-1-plan.md#2-worker-protocol-and-supervisor).
+**Status:** accepted, January 2027, with all [decisions](#decisions). **Parts 1 to 3 of 5 are built.** It has the details for [step 2 of the plan](phase-1-plan.md#2-worker-protocol-and-supervisor).
 
 ## In short
 
@@ -115,7 +115,7 @@ Offset  Size  Field
 | `Free` | Buffer | `Done` |
 | `Write` | Buffer, offset, bytes, place in the shared memory | `Done`, when the data is in the buffer |
 | `Read` | The same | `Done`, when the data is in the shared memory |
-| `Run` | Place and size of the description | `Done` when it was copied and accepted, and `Finished` when it ran |
+| `Run` | 0, 0, size of the description, place in the shared memory | `Done` when it was copied and accepted, and `Finished` when it ran |
 
 | From the worker | Values | When |
 | --- | --- | --- |
@@ -127,7 +127,9 @@ Offset  Size  Field
 - **The daemon chooses the numbers.** A request has its place in the table in the low bits, and a counter above them. So an answer that
   comes twice has an old number, and is noticed.
 - **There is no message to stop.** `SIGKILL` is the only way.
-- The description of a command is its kernel's name and arguments. It has 4 KiB at most.
+- The description of a command is its kernel's name and arguments. It has 4 KiB at most: 256 bytes for the name, and 128 arguments.
+- **`Finished` has the number of its `Run`.** It can arrive before the thread that sent the `Run` has woken. So the supervisor puts the
+  command into the queue when it reads the `Done`, and not that thread.
 
 ### What the daemon checks
 
@@ -136,7 +138,7 @@ Each of these ends the context with `Protocol`:
 - Size, magic, version, kind, and that `reserved` and unused values are 0
 - `Ready` comes first, and once. Its numbers are possible
 - `Done` is for a request that waits
-- `Finished` is for the oldest command that was accepted
+- `Finished` is for the oldest command that was accepted, and its end is not before its start
 - `status` is 0, `ENOMEM`, `EINVAL`, `ENOENT`, or `EIO`. Another number would reach the client
 
 A worker can send only as many good messages as were asked for, and the first bad one ends it. So it can not keep the supervisor busy.
@@ -168,6 +170,20 @@ A worker can send only as many good messages as were asked for, and the first ba
 | A write that begins at the end of the buffer or behind it, or goes past it | `EINVAL`, `EFBIG` |
 | A read there | The bytes up to the end, or none |
 | The context was not started yet | `EAGAIN` |
+
+## Commands
+
+- **Whoever submits learns of the end through an observer,** which the supervisor calls once for each command that was accepted, in
+  their order, also when the context ends. If `run` fails, it is not called. It must not wait. Step 5 finishes `fsync` and
+  `events` from there, without a thread for each.
+- **The daemon checks that the buffers exist, and the worker the rest:** kernel, arguments and sizes, before it accepts. So `run` fails
+  with `ENOENT` or `EINVAL`, and nothing was submitted. The 65th command that is not done gets `EBUSY`.
+- **A buffer that is freed while a command uses it stays charged until the last such command is done.** The worker has it until then,
+  so a client could have more than its quota otherwise. As commands finish in order, each buffer only needs the number of its last one.
+- **The mock's GPU is given to who came first.** With a plain mutex, commands that follow each other kept transfers out until those
+  were over their limit. Phase 3 has to see what real drivers do.
+- **Open until Phase 2:** if a command fails while it runs, those after it must not run, as the queue is
+  [broken](filesystem-spec.md#batches-and-their-numbers). No kernel of the mock can fail then: it either ran, or the process is gone.
 
 ## Start
 
@@ -201,7 +217,9 @@ goes on: systemd ends it with the service.
 The supervisor looks at them every 50 ms while anything waits, and sleeps otherwise. That is exact enough for limits of seconds, and
 needs no sorted list of times.
 
-If a process ends, the supervisor first reads what is left in its socket. So what was done before a crash counts.
+If a process ends, the supervisor first reads what is left in its socket. So what was done before a crash counts. If the worker had
+not read all itself, Linux reports `ECONNRESET` once before that, which must not end the reading: a command that had finished was
+reported as failed once in some dozen runs.
 
 ## Files
 
@@ -227,9 +245,9 @@ Each is a commit with its tests:
    start, the daemon's process is killed, a process that does not end, and no allocation in `end`.
 2. **Requests, done:** places, `Allocate`, `Free`, `Write`, `Read`, and the quota. Tests: parallel transfers, more threads than requests
    and places, the end of a context during each, and no allocation in transfers.
-3. **Commands:** `Run`, `Finished`, limits, and the kernels of the mock. Tests: a hang that is killed in time, one that the client
+3. **Commands, done:** `Run`, `Finished`, limits, and the kernels of the mock. Tests: a hang that is killed in time, one that the client
    ends before, a crash with commands waiting, and transfers during both.
-4. **The lying worker:** those for starts and requests are done. Each rule in [what the daemon checks](#what-the-daemon-checks) has a case. Another context goes on
+4. **The lying worker:** those for starts, requests and commands are done. Each rule in [what the daemon checks](#what-the-daemon-checks) has a case. Another context goes on
    meanwhile, and its data stays right.
 5. **Together:** 30 s with many threads that start, use and end contexts at random, then no process, descriptor, or charge is left.
 
