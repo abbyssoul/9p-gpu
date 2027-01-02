@@ -466,6 +466,7 @@ What may be sent without waiting for answers, with `9P2000.L+ordered`:
 | `Twrite(mem)` | `Twrite(mem)`, at other offsets | Yes, in any order of effect |
 | `Twrite(submit)` | `Twrite(submit)` | Yes: `batch_seq` decides the order |
 | `Twrite(submit)` | `Tfsync(submit)` | Yes: the `Tfsync` covers it |
+| `Tfsync(submit)` | `Twrite(submit)` of more than one batch | **No:** they can overtake each other, and then the `Tfsync` gives `EINVAL`, as one is missing. To keep on sending, learn from `events` |
 | `Twrite(mem)` | `Twrite(submit)` of a batch that uses the data | **No:** wait for all `Rwrite`s, or use `OP_WRITE_BUF` |
 | `Twrite(submit)` | `Twrite(mem)` or `Tread(mem)` of a buffer that the batch uses | **No:** wait until the batch is done |
 | `Tfsync(submit)` | `Tread(mem)` of its results | **No:** wait for `Rfsync`, as reads can overtake it |

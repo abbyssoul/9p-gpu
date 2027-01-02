@@ -32,7 +32,7 @@ class NinepGpuConan(ConanFile):
     options = {"with_client": [True, False]}
     default_options = {"with_client": False}
     exports_sources = (
-        "CMakeLists.txt", "LICENSE", "client/*", "cmake/*", "docs/*.conf", "examples/*", "man/*", "packaging/*", "scripts/*",
+        "CMakeLists.txt", "LICENSE", "client/*", "cmake/*", "docs/*.conf", "examples/*", "lib/*", "man/*", "packaging/*", "scripts/*",
         "src/*", "systemd/*", "test/*",
     )
 
@@ -73,8 +73,7 @@ class NinepGpuConan(ConanFile):
         self.requires("libclime/[>=0.6 <1, include_prerelease]")
         self.requires("libkvic/[>=0.1 <1, include_prerelease]")
         self.requires("liblogq/[>=0.1 <1, include_prerelease]")
-        if self.options.with_client:
-            self.requires("openssl/[>=3.5.10 <3.6]")
+        self.requires("openssl/[>=3.5.10 <3.6]")  # Of libapsio too. Here it is for clients
 
     def validate(self):
         if self.settings.os != "Linux":

@@ -47,6 +47,7 @@ include(CheckPIESupported)
 check_pie_supported()
 
 add_subdirectory(src)
+add_subdirectory(lib/client)
 if(GPUD_BUILD_CLIENT)
   add_subdirectory(client)
 endif()

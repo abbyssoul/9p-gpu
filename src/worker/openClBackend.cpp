@@ -567,10 +567,10 @@ OpenClBackend::describeKernels(cl_program program) const {
 	auto text = std::string{};
 	for (auto* const handle : kernels) {
 		auto const kernel  = ClKernel{handle, ClReleaser{&_cl}};
-		auto const ofGroup = [&]<typename T>(cl_kernel_work_group_info what, T value) {
+		auto const ofGroup = [&](cl_kernel_work_group_info what, auto value) {
 			return _cl.clGetKernelWorkGroupInfo(handle, _device, what, sizeof(value), &value, nullptr) == CL_SUCCESS
 					   ? value
-					   : T{};
+					   : decltype(value){};
 		};
 		auto const ofArgument = [&](cl_uint index, cl_kernel_arg_info what) {
 			auto size = size_t{0};

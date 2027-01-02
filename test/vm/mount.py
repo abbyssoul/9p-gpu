@@ -464,7 +464,7 @@ fails(lambda: os.pread(g, 10, 0), errno.ECANCELED)
     def test_programs(self):
         """Shells see that a build has failed, and can read why. An editor can change a source."""
         self.assertEqual("error: the mock has no kernel 'vec_sub'\nstate: failed\n" + VEC_ADD.replace("add", "sub") +
-                         "source build log\nstate: ready\nformat: opencl-c\nkernels: vec_add\n", self.shell(f"""
+                         "source build log kernels\nstate: ready\nformat: opencl-c\nkernels: vec_add\n", self.shell(f"""
             exec 3<clone; read c <&3; exec 4<>ctx/$c/ctl; echo prog >&4; read ok p <&4; cd ctx/$c/prog/$p
             echo '{VEC_ADD.replace("add", "sub").strip()}' > source
             {{ echo 'format=opencl-c' > build; }} 2>/dev/null && echo 'This had to fail'

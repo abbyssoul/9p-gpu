@@ -3,6 +3,7 @@ BUILD_TYPE = $(if $(dbg),Debug,Release)
 BUILD_DIR = build/$(BUILD_TYPE)
 ANALYZE_DIR = build-analyze
 SRC_DIR = src
+LIB_DIR = lib
 TEST_DIR = test
 TESTNAME = test_$(PROJECT)
 TEST_TARGET = $(BUILD_DIR)/bin/$(TESTNAME)
@@ -60,6 +61,8 @@ test-stress: tests
 test-integration: daemon
 	NINEP_GPUD=$(BUILD_DIR)/bin/$(PROJECT) python3 test/integration/test_9p_gpud.py
 	NINEP_GPUD=$(BUILD_DIR)/bin/$(PROJECT) python3 test/integration/test_package.py
+	cmake --build $(BUILD_DIR) --target test_client --parallel
+	NINEP_GPUD=$(BUILD_DIR)/bin/$(PROJECT) python3 test/integration/test_client.py
 
 # Any bytes for what reads batches and commands. It needs Clang: CC=clang CXX=clang++ ./configure
 fuzz: build-config
@@ -93,7 +96,7 @@ cppcheck: build-config
 
 .PHONY: cpplint
 cpplint:
-	cpplint --recursive --exclude=${TEST_DIR}/ci/* ${SRC_DIR} ${TEST_DIR}
+	cpplint --recursive --exclude=${TEST_DIR}/ci/* ${SRC_DIR} ${LIB_DIR} ${TEST_DIR}
 
 scan-build: ANALYZE_MAKE
 	cd $(ANALYZE_DIR) && scan-build $(MAKE)
