@@ -39,6 +39,9 @@ namespace {
 constexpr char WorkerName[]	  = "9p-gpu-worker";
 constexpr char WorkerFolder[] = "/../libexec/9p-gpu/";
 
+/// P_PIDFD, which the C library of Ubuntu 22.04 does not have yet. Linux has it since 5.4.
+constexpr auto ByDescriptor = static_cast<idtype_t>(3);
+
 /// For functions that return an errno.
 Error
 makeCode(int code, StringLiteral tag) noexcept {
@@ -193,7 +196,7 @@ WorkerProcesses::reap(WorkerProcess const& process) noexcept {
 	auto info	= siginfo_t{};
 	auto result = 0;
 	do {
-		result = ::waitid(P_PIDFD, static_cast<id_t>(process.handle.get()), &info, WEXITED | WNOHANG);
+		result = ::waitid(ByDescriptor, static_cast<id_t>(process.handle.get()), &info, WEXITED | WNOHANG);
 	} while (result != 0 && errno == EINTR);
 
 	if (result != 0) {  // Somebody else has reaped it

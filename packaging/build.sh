@@ -61,7 +61,7 @@ cmake -S . -B "$build" -G Ninja -DCMAKE_TOOLCHAIN_FILE=generators/conan_toolchai
     -DGPUD_BUILD_CLIENT=ON -DGPUD_MOUNT_HELPER_DIR="$helper" \
     -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc" > "$work/configure.log" ||
     { cat "$work/configure.log"; exit 1; }
-cmake --build "$build" --target all test_9p-gpud
+cmake --build "$build" --target all test_9p-gpud -- -k 0
 # The daemon refuses root, and so do tests of it
 useradd -m tester
 chown -R tester "$work"
