@@ -18,11 +18,13 @@
  *	@file		program.cpp
  ******************************************************************************/
 #include "api.hpp"
+#include "includes.hpp"
 
 #include <algorithm>
 #include <cerrno>
 #include <format>
 #include <span>
+#include <sstream>
 
 using namespace ninepgpu;
 using namespace ninepgpu::ocl;
@@ -39,10 +41,19 @@ constexpr auto SpirV   = std::string_view{"spirv"};
 
 constexpr auto LongestOptions = size_t{2048};
 
+constexpr bool
+isLineEnd(char c) noexcept {
+	return c == '\n' || c == '\r' || c == '\t';
+}
+
+/// Numbers of bytes before what has them.
 std::string
 binaryOf(_cl_program const& program) {
-	return std::format("{}{}\n{}\n{}{}", BinaryHead, program.format, program.options.size(), program.options,
-					   program.source);
+	using Is			 = _cl_program::Is;
+	auto const	isObject = program.is != Is::Source;
+	auto const& options	 = isObject ? program.objectOptions : program.options;
+	return std::format("{}{} {} {}\n{}{}", BinaryHead, program.format, static_cast<int>(program.is), options.size(),
+					   options, isObject ? program.object : program.source);
 }
 
 /// @return Nullptr if it is none.
@@ -52,26 +63,27 @@ readBinary(cl_context context, std::string_view bytes) {
 		return nullptr;
 	}
 	bytes.remove_prefix(BinaryHead.size());
-	auto const line = [&bytes]() noexcept {
-		auto const end	  = std::min(bytes.find('\n'), bytes.size());
-		auto const result = bytes.substr(0, end);
-		bytes.remove_prefix(std::min(end + 1, bytes.size()));
-		return result;
-	};
-	auto const format = line();
-	auto const number = line();
+	auto const end	  = std::min(bytes.find('\n'), bytes.size());
+	auto	   line	  = std::istringstream{std::string{bytes.substr(0, end)}};
+	auto	   format = std::string{};
+	auto	   kind	  = 0;
 	auto	   size	  = size_t{0};
-	for (auto const c : number) {
-		if (c < '0' || c > '9' || size > LongestOptions) {
-			return nullptr;
-		}
-		size = size * 10 + static_cast<size_t>(c - '0');
-	}
-	if ((format != OpenClC && format != SpirV) || size > bytes.size() || size > LongestOptions) {
+	line >> format >> kind >> size;
+	bytes.remove_prefix(std::min(end + 1, bytes.size()));
+	using Is		= _cl_program::Is;
+	auto const last = static_cast<int>(Is::Linked);
+	if (!line || (format != OpenClC && format != SpirV) || size > bytes.size() || size > LongestOptions || kind < 0 ||
+		kind > last) {
 		return nullptr;
 	}
-	auto program	 = std::make_unique<_cl_program>(context, std::string{format}, std::string{bytes.substr(size)});
-	program->options = bytes.substr(0, size);
+	auto const options = std::string{bytes.substr(0, size)};
+	auto const text	   = std::string{bytes.substr(size)};
+	auto const is	   = static_cast<Is>(kind);
+	// What was linked can be built as a source
+	auto program		   = std::make_unique<_cl_program>(context, format, text, is == Is::Linked ? Is::Source : is);
+	program->options	   = options;
+	program->object		   = is == Is::Object || is == Is::Library ? text : std::string{};
+	program->objectOptions = options;
 
 	return program;
 }
@@ -191,63 +203,196 @@ ninepgpu::ocl::clReleaseProgram(cl_program program) {
 }
 
 
+namespace {
+
+/// Let the server compile and link a source. The caller has the mutex.
+cl_int
+buildThere(_cl_program& program, std::string const& source, std::string const& options) {
+	program.status = CL_BUILD_ERROR;
+	program.log.clear();
+	program.built.reset();
+	if (options.size() > LongestOptions) {
+		return CL_INVALID_BUILD_OPTIONS;
+	}
+	auto& context = *program.context;
+	auto  number  = context.remote->makeProgram();
+	if (!number && number.getError().value() == ENOSPC) {
+		context.service->drain();  // The one before is still to be freed
+		number = context.remote->makeProgram();
+	}
+	if (!number) {
+		program.log = "9p-gpu: no more programs: " + std::string{std::strerror(number.getError().value())} +
+					  ". See max-programs-per-context of the server\n";
+		return CL_OUT_OF_RESOURCES;
+	}
+	auto built	   = std::make_shared<Built>();
+	built->context = program.context;
+	built->program = *number;
+	auto made	   = context.remote->build(*number, program.format, source, options);
+	program.log	   = mv(made.log);
+	if (made.error != 0) {
+		if (program.log.empty()) {
+			program.log = std::string{"9p-gpu: "} + std::strerror(made.error) + '\n';
+		}
+		explain("a program was not built: " + program.log);
+		return made.error == EINVAL ? CL_BUILD_PROGRAM_FAILURE : CL_OUT_OF_RESOURCES;
+	}
+	built->kernels = mv(made.kernels);
+	program.built  = mv(built);
+	program.status = CL_BUILD_SUCCESS;
+
+	return CL_SUCCESS;
+}
+
+/// In one line, as "build" takes one.
+std::string
+lineOf(char const* options) {
+	auto line = std::string{options ? options : ""};
+	std::ranges::replace_if(line, [](char c) noexcept { return isLineEnd(c); }, ' ');
+	return line;
+}
+
+cl_int
+checkBuild(cl_program program, cl_uint count, cl_device_id const* devices, bool hasUselessData) {
+	if (!isValid(program)) {
+		return CL_INVALID_PROGRAM;
+	}
+	if ((count == 0) != (devices == nullptr) || hasUselessData) {
+		return CL_INVALID_VALUE;
+	}
+	return count > 1 || (devices && devices[0] != program->context->device) ? CL_INVALID_DEVICE : CL_SUCCESS;
+}
+
+}  // namespace
+
+
 /// It waits, also if there is a callback.
 cl_int CL_API_CALL
 ninepgpu::ocl::clBuildProgram(cl_program program, cl_uint count, cl_device_id const* devices, char const* options,
 							  void(CL_CALLBACK* callback)(cl_program, void*), void* data) {
 	auto const result = guarded([&]() -> cl_int {
-		if (!isValid(program)) {
-			return CL_INVALID_PROGRAM;
-		}
-		if ((count == 0) != (devices == nullptr) || (!callback && data)) {
-			return CL_INVALID_VALUE;
-		}
-		if (count > 1 || (devices && devices[0] != program->context->device)) {
-			return CL_INVALID_DEVICE;
+		if (auto const wrong = checkBuild(program, count, devices, !callback && data); wrong != CL_SUCCESS) {
+			return wrong;
 		}
 		auto const lock = std::lock_guard{program->mutex};
 		if (program->kernels > 0) {
 			return CL_INVALID_OPERATION;
 		}
-		auto line = options ? std::string{options} : program->options;
-		std::ranges::replace_if(line, [](char c) noexcept { return c == '\n' || c == '\r' || c == '\t'; }, ' ');
-		if (line.size() > LongestOptions) {
-			return CL_INVALID_BUILD_OPTIONS;
+		using Is = _cl_program::Is;
+		if (program->is == Is::Object || program->is == Is::Library) {  // From a "binary". It can only be linked
+			program->status = CL_BUILD_SUCCESS;
+			return CL_SUCCESS;
 		}
+		program->options = options ? lineOf(options) : program->options;
+		if (program->format != OpenClC) {
+			return buildThere(*program, program->source, program->options);
+		}
+		auto const known = readOptions(program->options);
+		return buildThere(*program, withIncludes(program->source, known), known.rest);
+	});
+	if (callback && isValid(program)) {
+		callback(program, data);
+	}
+	return result;
+}
 
-		auto& remote	 = *program->context->remote;
-		program->options = mv(line);
-		program->status	 = CL_BUILD_ERROR;
+
+/// Nothing is compiled yet, so mistakes are only found when it is linked: the server has one step for both.
+cl_int CL_API_CALL
+ninepgpu::ocl::clCompileProgram(cl_program program, cl_uint count, cl_device_id const* devices, char const* options,
+								cl_uint headerCount, cl_program const* headers, char const** headerNames,
+								void(CL_CALLBACK* callback)(cl_program, void*), void* data) {
+	auto const result = guarded([&]() -> cl_int {
+		if (auto const wrong = checkBuild(program, count, devices, !callback && data); wrong != CL_SUCCESS) {
+			return wrong;
+		}
+		if ((headerCount == 0) != (headers == nullptr) || (headerCount == 0) != (headerNames == nullptr)) {
+			return CL_INVALID_VALUE;
+		}
+		auto given = Headers{};
+		for (auto i = cl_uint{0}; i < headerCount; ++i) {
+			if (!isValid(headers[i]) || !headerNames[i]) {
+				return CL_INVALID_VALUE;
+			}
+			given.insert_or_assign(headerNames[i], headers[i]->source);
+		}
+		auto const lock = std::lock_guard{program->mutex};
+		if (program->kernels > 0 || program->format != OpenClC) {
+			return CL_INVALID_OPERATION;
+		}
+		program->options	   = lineOf(options);
+		auto const known	   = readOptions(program->options);
+		program->object		   = withIncludes(program->source, known, given);
+		program->objectOptions = known.rest;
+		program->is			   = _cl_program::Is::Object;
+		program->status		   = CL_BUILD_SUCCESS;
 		program->log.clear();
 		program->built.reset();
-		auto number = remote.makeProgram();
-		if (!number && number.getError().value() == ENOSPC) {
-			program->context->service->drain();  // The one before is still to be freed
-			number = remote.makeProgram();
-		}
-		if (!number) {
-			program->log = "9p-gpu: the server takes no more programs, see max-programs-per-context\n";
-			return CL_OUT_OF_RESOURCES;
-		}
-		auto built	   = std::make_shared<Built>();
-		built->context = program->context;
-		built->program = *number;
-		auto made	   = remote.build(*number, program->format, program->source, program->options);
-		program->log   = mv(made.log);
-		if (made.error != 0) {
-			if (program->log.empty()) {
-				program->log = std::string{"9p-gpu: "} + std::strerror(made.error) + '\n';
-			}
-			explain("a program was not built: " + program->log);
-			return made.error == EINVAL ? CL_BUILD_PROGRAM_FAILURE : CL_OUT_OF_RESOURCES;
-		}
-		built->kernels	= mv(made.kernels);
-		program->built	= mv(built);
-		program->status = CL_BUILD_SUCCESS;
 		return CL_SUCCESS;
 	});
 	if (callback && isValid(program)) {
 		callback(program, data);
+	}
+	return result;
+}
+
+
+/// As if all were in one file. So headers that two of them include need guards, as most have.
+cl_program CL_API_CALL
+ninepgpu::ocl::clLinkProgram(cl_context context, cl_uint count, cl_device_id const* devices, char const* options,
+							 cl_uint programCount, cl_program const*			   programs,
+							 void(CL_CALLBACK* callback)(cl_program, void*), void* data, cl_int* error) {
+	auto* const result = make<_cl_program>(error, [&]() -> Made<_cl_program> {
+		if (!isValid(context)) {
+			return CL_INVALID_CONTEXT;
+		}
+		if (programCount == 0 || !programs || (count == 0) != (devices == nullptr) || (!callback && data)) {
+			return CL_INVALID_VALUE;
+		}
+		if (count > 1 || (devices && devices[0] != context->device)) {
+			return CL_INVALID_DEVICE;
+		}
+		auto source = std::string{};
+		auto all	= std::vector<std::string>{};
+		for (auto* const each : std::span{programs, programCount}) {
+			if (!isValid(each)) {
+				return CL_INVALID_PROGRAM;
+			}
+			auto const lock = std::lock_guard{each->mutex};
+			if (each->object.empty()) {
+				return CL_INVALID_OPERATION;
+			}
+			source += each->object + '\n';
+			if (std::ranges::find(all, each->objectOptions) == all.end()) {
+				all.push_back(each->objectOptions);
+			}
+		}
+		auto compileOptions = std::string{};
+		for (auto const& each : all) {
+			compileOptions += (compileOptions.empty() || each.empty() ? "" : " ") + each;
+		}
+
+		// Those of the linker are nothing for a compiler
+		auto const asked	 = lineOf(options);
+		auto const isLibrary = asked.find("-create-library") != std::string::npos;
+		using Is			 = _cl_program::Is;
+		auto made			 = std::make_unique<_cl_program>(context, std::string{OpenClC}, std::string{},
+															 isLibrary ? Is::Library : Is::Linked);
+		made->options		 = asked;
+		made->object		 = source;
+		made->objectOptions	 = compileOptions;
+		if (isLibrary) {
+			made->status = CL_BUILD_SUCCESS;
+			return made.release();
+		}
+		auto const failed = buildThere(*made, source, compileOptions);
+		// Whoever calls gets it in any case, as it has the log
+		auto answer	 = Made<_cl_program>{made.release()};
+		answer.error = failed == CL_BUILD_PROGRAM_FAILURE ? CL_LINK_PROGRAM_FAILURE : failed;
+		return answer;
+	});
+	if (callback && result) {
+		callback(result, data);
 	}
 	return result;
 }
@@ -270,9 +415,10 @@ ninepgpu::ocl::clGetProgramInfo(cl_program program, cl_program_info what, size_t
 		case CL_PROGRAM_IL:
 			return program->format == SpirV ? answer.bytes(program->source.data(), program->source.size())
 											: answer.bytes(nullptr, 0);
-		case CL_PROGRAM_BINARY_SIZES: return answer.value<size_t>(program->built ? binaryOf(*program).size() : 0);
+		case CL_PROGRAM_BINARY_SIZES:
+			return answer.value<size_t>(program->status == CL_BUILD_SUCCESS ? binaryOf(*program).size() : 0);
 		case CL_PROGRAM_BINARIES: {  // The program gives a list of places
-			if (value && size >= sizeof(void*) && program->built) {
+			if (value && size >= sizeof(void*) && program->status == CL_BUILD_SUCCESS) {
 				auto const binary = binaryOf(*program);
 				if (auto* const dest = *static_cast<void**>(value)) {
 					std::memcpy(dest, binary.data(), binary.size());
@@ -321,8 +467,11 @@ ninepgpu::ocl::clGetProgramBuildInfo(cl_program program, cl_device_id device, cl
 		case CL_PROGRAM_BUILD_OPTIONS: return answer.text(program->options);
 		case CL_PROGRAM_BUILD_LOG: return answer.text(program->log);
 		case CL_PROGRAM_BINARY_TYPE:
-			return answer.value<cl_program_binary_type>(program->built ? CL_PROGRAM_BINARY_TYPE_EXECUTABLE
-																	   : CL_PROGRAM_BINARY_TYPE_NONE);
+			return answer.value<cl_program_binary_type>(
+				program->status != CL_BUILD_SUCCESS		  ? CL_PROGRAM_BINARY_TYPE_NONE
+				: program->is == _cl_program::Is::Object  ? CL_PROGRAM_BINARY_TYPE_COMPILED_OBJECT
+				: program->is == _cl_program::Is::Library ? CL_PROGRAM_BINARY_TYPE_LIBRARY
+														  : CL_PROGRAM_BINARY_TYPE_EXECUTABLE);
 		case CL_PROGRAM_BUILD_GLOBAL_VARIABLE_TOTAL_SIZE: return answer.value<size_t>(0);
 		default: return CL_INVALID_VALUE;
 		}

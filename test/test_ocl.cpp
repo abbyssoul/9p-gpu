@@ -30,6 +30,8 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <future>
 #include <memory>
 #include <numeric>
@@ -37,6 +39,8 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#include <unistd.h>
 
 
 namespace {
@@ -194,7 +198,7 @@ public:
 };
 
 
-// cppcheck-suppress syntaxError ; it does not know this macro here, and nobody knows why
+// cppcheck-suppress syntaxError ; it does not know this macro behind a class
 TEST_F(TestOcl, describesDevice) {
 	EXPECT_NE("", textOf<clGetDeviceInfo>(CL_DEVICE_NAME, device));
 	EXPECT_EQ(0U, textOf<clGetDeviceInfo>(CL_DEVICE_VERSION, device).find("OpenCL 1.2 "));
@@ -573,6 +577,68 @@ TEST_F(TestOcl, buildsPrograms) {
 }
 
 
+/// The server has neither the files of this computer nor a step for each of both.
+TEST_F(TestOcl, compilesAndLinks) {
+	auto	   error = cl_int{0};
+	auto const make	 = [&](char const* source) {
+		auto made = Program{clCreateProgramWithSource(context.get(), 1, &source, nullptr, &error)};
+		EXPECT_EQ(CL_SUCCESS, error);
+		return made;
+	};
+	auto const directory = std::filesystem::temp_directory_path() / ("9p-gpu-test-" + std::to_string(::getpid()));
+	std::filesystem::create_directory(directory);
+	std::ofstream{directory / "value.h"} << "#pragma once\nuint chosen(uint value);\n";
+	auto const header  = make("#define TYPE uint\n");
+	auto const library = make("#include \"value.h\"\nuint chosen(uint value) { return value + ADDED; }\n");
+	auto const kernels =
+		make("#include \"value.h\"\n#include \"type.h\"\n"
+			 "kernel void fill(global TYPE* to, TYPE value) { to[get_global_id(0)] = chosen(value); }\n");
+	auto const options	= "-I " + directory.string();
+	auto const defining = options + " -D ADDED=0";
+	EXPECT_EQ(CL_SUCCESS,
+			  clCompileProgram(library.get(), 0, nullptr, defining.c_str(), 0, nullptr, nullptr, nullptr, nullptr));
+	auto*	   given = header.get();
+	auto const name	 = "type.h";
+	EXPECT_EQ(nullptr, clLinkProgram(context.get(), 0, nullptr, "", 1, std::array{kernels.get()}.data(), nullptr,
+									 nullptr, &error));
+	EXPECT_EQ(CL_INVALID_OPERATION, error) << "It was not compiled";
+	EXPECT_EQ(CL_SUCCESS, clCompileProgram(kernels.get(), 1, &device, options.c_str(), 1, &given,
+										   std::array<char const*, 1>{name}.data(), nullptr, nullptr));
+	std::filesystem::remove_all(directory);
+
+	auto const both	  = std::array{library.get(), kernels.get()};
+	auto const linked = Program{clLinkProgram(context.get(), 1, &device, "", 2, both.data(), nullptr, nullptr, &error)};
+	EXPECT_EQ(CL_SUCCESS, error);
+	auto const buffer = makeBuffer(400);
+	auto const kernel = makeKernel(linked, "fill");
+	setArguments(kernel, buffer, 6U);
+	EXPECT_EQ(CL_SUCCESS, run(kernel, 100));
+	EXPECT_EQ(std::vector<std::uint32_t>(100, 6), read<std::uint32_t>(buffer, 100));
+
+	// What was compiled can be kept as a "binary" too
+	auto size = size_t{0};
+	EXPECT_EQ(CL_SUCCESS, clGetProgramInfo(kernels.get(), CL_PROGRAM_BINARY_SIZES, sizeof(size), &size, nullptr));
+	auto  binary = std::vector<unsigned char>(size);
+	auto* place	 = binary.data();
+	EXPECT_EQ(CL_SUCCESS, clGetProgramInfo(kernels.get(), CL_PROGRAM_BINARIES, sizeof(place), &place, nullptr));
+	auto const* bytes = binary.data();
+	auto const	again = Program{clCreateProgramWithBinary(context.get(), 1, &device, &size, &bytes, nullptr, &error)};
+	EXPECT_EQ(CL_SUCCESS, error);
+	EXPECT_EQ(CL_SUCCESS, clBuildProgram(again.get(), 0, nullptr, "", nullptr, nullptr));
+	auto const relinked = std::array{library.get(), again.get()};
+	EXPECT_NE(nullptr,
+			  Program{clLinkProgram(context.get(), 0, nullptr, "", 2, relinked.data(), nullptr, nullptr, &error)});
+	EXPECT_EQ(CL_SUCCESS, error);
+
+	auto const wrong = make("#error \"no\"\n");
+	EXPECT_EQ(CL_SUCCESS, clCompileProgram(wrong.get(), 0, nullptr, "", 0, nullptr, nullptr, nullptr, nullptr));
+	auto const one	  = std::array{wrong.get()};
+	auto const failed = Program{clLinkProgram(context.get(), 0, nullptr, "", 1, one.data(), nullptr, nullptr, &error)};
+	EXPECT_EQ(CL_LINK_PROGRAM_FAILURE, error);
+	EXPECT_NE("", textOf<clGetProgramBuildInfo>(CL_PROGRAM_BUILD_LOG, failed.get(), device));
+}
+
+
 TEST_F(TestOcl, refusesMistakes) {
 	auto const program = build(Source);
 	auto const kernel  = makeKernel(program, "fill");
@@ -725,7 +791,7 @@ TEST_F(TestOcl, needsOneRoundTrip) {
 		EXPECT_EQ(CL_SUCCESS, clFinish(queue.get()));
 	});
 	EXPECT_LE(roundTrip, all);
-	EXPECT_GT(roundTrip * 2, all);
+	EXPECT_GT(roundTrip * 3, all) << "As a computer can be busy. It would be 100 of them";
 	EXPECT_EQ(std::vector<float>(1000, 2 * 50 * 51 / 2), read<float>(ofY, 1000));
 }
 

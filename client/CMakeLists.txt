@@ -28,3 +28,4 @@ install(FILES ${MOUNT_HELPER_DIR}/mount.9ps.8 DESTINATION ${CMAKE_INSTALL_MANDIR
 install(PROGRAMS ${PROJECT_SOURCE_DIR}/examples/vec_add.sh ${PROJECT_SOURCE_DIR}/examples/sgemm.py
   ${PROJECT_SOURCE_DIR}/examples/batch.py
   DESTINATION ${CMAKE_INSTALL_DATADIR}/9p-gpu-client/examples COMPONENT client)
+install(FILES ${PROJECT_SOURCE_DIR}/examples/sgemm.cpp DESTINATION ${CMAKE_INSTALL_DATADIR}/9p-gpu-client/examples COMPONENT client)

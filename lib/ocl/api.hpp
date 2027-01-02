@@ -153,6 +153,8 @@ cl_int takeBuffer(cl_command_queue queue, cl_mem handle, size_t offset, size_t s
 	X(clRetainProgram)                          \
 	X(clReleaseProgram)                         \
 	X(clBuildProgram)                           \
+	X(clCompileProgram)                         \
+	X(clLinkProgram)                            \
 	X(clUnloadCompiler)                         \
 	X(clGetProgramInfo)                         \
 	X(clGetProgramBuildInfo)                    \

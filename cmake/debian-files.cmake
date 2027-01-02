@@ -1,6 +1,10 @@
 # CPack runs this before it makes the packages: Debian wants manual pages compressed, and a list of changes.
 string(TIMESTAMP date "%a, %d %b %Y %H:%M:%S +0000" UTC)  # That of SOURCE_DATE_EPOCH, if it is set
-set(names "daemon=9p-gpu" "client=9p-gpu-client")
+set(names "daemon=9p-gpu" "client=9p-gpu-client" "opencl=9p-gpu-opencl")
+set(loader "${CPACK_TEMPORARY_INSTALL_DIRECTORY}/opencl")
+if(EXISTS "${loader}/usr/etc")
+  file(RENAME "${loader}/usr/etc" "${loader}/etc")
+endif()
 foreach(name IN LISTS names)
   string(REGEX REPLACE "=.*" "" component "${name}")
   string(REGEX REPLACE ".*=" "" package "${name}")

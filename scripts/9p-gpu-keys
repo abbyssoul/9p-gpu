@@ -145,7 +145,12 @@ make_client() {
 	tell_daemon
 	cat <<- END
 		'$name' is let in. Move the directory '$target' to it, and delete it here: whoever has client.key can use the GPUs.
-		There, with the package 9p-gpu-client, and in that directory:
+		There, with the package 9p-gpu-opencl, programs for OpenCL use it if ~/.config/9p-gpu/client.conf has this line,
+		and the directory is beside that file:
+
+		  gpu: tls:$server gpu0 $(basename "$target")
+
+		Or, to use files, with the package 9p-gpu-client, and in the directory:
 
 		  sudo mkdir -p /mnt/gpu0
 		  sudo mount -t 9ps $server:/gpu0 /mnt/gpu0 -o port=5641,cert=\$PWD/client.crt,key=\$PWD/client.key,ca=\$PWD/server-ca.crt,access=\$(id -u)

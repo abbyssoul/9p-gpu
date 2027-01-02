@@ -375,11 +375,12 @@ _cl_mem::_cl_mem(cl_context ofContext, cl_mem ofParent, cl_mem_flags withFlags, 
 }
 
 
-_cl_program::_cl_program(cl_context ofContext, std::string ofFormat, std::string text)
+_cl_program::_cl_program(cl_context ofContext, std::string ofFormat, std::string text, Is made)
 	: Object{Type}
 	, context{ofContext}
 	, format{mv(ofFormat)}
-	, source{mv(text)} {}
+	, source{mv(text)}
+	, is{made} {}
 
 
 _cl_kernel::_cl_kernel(cl_program ofProgram, std::shared_ptr<Built> from, KernelInfo const& about)

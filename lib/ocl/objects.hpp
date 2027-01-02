@@ -335,13 +335,24 @@ struct _cl_mem : ninepgpu::ocl::Object {
 struct _cl_program : ninepgpu::ocl::Object {
 	static constexpr auto Type = ninepgpu::ocl::Kind::Program;
 
-	_cl_program(cl_context ofContext, std::string ofFormat, std::string text);
+	/// What it was made by, or for.
+	enum class Is : std::uint8_t {
+		Source,
+		Object,  //!< By clCompileProgram: only to be linked
+		Library,  //!< The same, from several
+		Linked,  //!< By clLinkProgram
+	};
+
+	_cl_program(cl_context ofContext, std::string ofFormat, std::string text, Is made = Is::Source);
 
 	ninepgpu::ocl::Ref<_cl_context> context;
 	std::string const				format;
 	std::string const				source;
 
 	std::mutex							  mutex{};
+	Is									  is;
+	std::string							  object{};  //!< The source with what it includes, and its options
+	std::string							  objectOptions{};
 	cl_build_status						  status{CL_BUILD_NONE};
 	std::string							  options{};
 	std::string							  log{};

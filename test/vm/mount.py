@@ -455,6 +455,7 @@ fails(lambda: os.pread(g, 10, 0), errno.ECANCELED)
         examples = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../examples")
         for command, last in ((["sh", f"{examples}/vec_add.sh"], "65536 sums are right"),
                               ([sys.executable, f"{examples}/sgemm.py"], "The result is right"),
+                              ([os.path.join(os.path.dirname(gpud.DAEMON), "example_sgemm")], "The result is right"),
                               ([sys.executable, f"{examples}/batch.py"], "The result is right")):
             done = self.run_as_user([*command, self.mount_point])
             self.assertEqual((0, "", last), (done.returncode, done.stderr, done.stdout.splitlines()[-1]), done)

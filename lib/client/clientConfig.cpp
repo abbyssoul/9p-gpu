@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <optional>
@@ -76,6 +77,10 @@ parseAddress(std::string_view text) {
 
 std::optional<std::string>
 readFile(std::string const& path) {
+	auto error = std::error_code{};
+	if (!std::filesystem::is_regular_file(path, error)) {  // To read a directory throws
+		return std::nullopt;
+	}
 	auto file = std::ifstream{path};
 	if (!file) {
 		return std::nullopt;
@@ -87,7 +92,7 @@ readFile(std::string const& path) {
 
 
 ClientConfig
-ninepgpu::parseClientConfig(std::string_view text) {
+ninepgpu::parseClientConfig(std::string_view text, std::string const& directory) {
 	auto result = ClientConfig{};
 	auto lines	= std::istringstream{std::string{text}};
 	auto line	= std::string{};
@@ -122,8 +127,7 @@ ninepgpu::parseClientConfig(std::string_view text) {
 		if (found.size() == 4) {
 			address->keys = found[3];
 			if (!address->keys.starts_with('/')) {
-				fail("'" + found[3] + "' is no absolute path");
-				return result;
+				address->keys = directory + '/' + address->keys;
 			}
 		}
 		result.gpus.push_back({*address, found[2]});
@@ -148,7 +152,7 @@ ninepgpu::readClientConfig() {
 	}
 	for (auto const& path : paths) {
 		if (auto const text = readFile(path)) {
-			auto result = parseClientConfig(*text);
+			auto result = parseClientConfig(*text, path.substr(0, path.rfind('/')));
 			if (!result.error.empty()) {
 				result.error = path + ", " + result.error;
 			}

@@ -14,7 +14,7 @@ debian_version=$(bash "$source/packaging/version.sh" "$version")
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -q
 apt-get install -qy --no-install-recommends software-properties-common gpg gpg-agent ca-certificates curl git python3-pip cmake \
-    pkg-config patch perl make dpkg-dev file binutils openssl opencl-c-headers > /dev/null
+    pkg-config patch perl make dpkg-dev file binutils openssl ocl-icd-opencl-dev > /dev/null
 add-apt-repository -y ppa:ubuntu-toolchain-r/test > /dev/null
 apt-get update -q
 apt-get install -qy --no-install-recommends gcc-13 g++-13 > /dev/null
@@ -59,7 +59,8 @@ build=build/Release
 cmake -S . -B "$build" -G Ninja -DCMAKE_TOOLCHAIN_FILE=generators/conan_toolchain.cmake -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX=/usr -DGPUD_VERSION="$version" -DGPUD_PACKAGE_VERSION="$debian_version" \
     -DGPUD_BUILD_CLIENT=ON -DGPUD_MOUNT_HELPER_DIR="$helper" \
-    -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc" > "$work/configure.log" ||
+    -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc" \
+    -DCMAKE_MODULE_LINKER_FLAGS="-static-libstdc++ -static-libgcc" > "$work/configure.log" ||
     { cat "$work/configure.log"; exit 1; }
 cmake --build "$build" --target all test_9p-gpud -- -k 0
 # The daemon refuses root, and so do tests of it
@@ -80,11 +81,16 @@ done
 grep -q '^openssl ' "$work"/look/usr/share/doc/*/THIRD-PARTY-LICENSES
 
 # Nothing but the C library, and no version of it that is newer than promised
-for program in "$work"/look/usr/sbin/{9p-gpud,mount.9ps} "$work/look/usr/libexec/9p-gpu/9p-gpu-worker"; do
+for program in "$work"/look/usr/sbin/{9p-gpud,mount.9ps} "$work/look/usr/libexec/9p-gpu/9p-gpu-worker" \
+        "$work"/look/usr/lib/*/9p-gpu/lib9pgpu-ocl.so; do
     needed=$(readelf -d "$program" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | grep -vE '^(libc|libm|ld-linux.*)\.so' || true)
     [[ -z $needed ]] || { echo "$program needs $needed" >&2; exit 1; }
     readelf -h "$program" | grep -q 'DYN (' || { echo "$program is not position independent" >&2; exit 1; }
 done
+# It is loaded into programs that can have another OpenSSL, or another C++ library
+driver=$(echo "$work"/look/usr/lib/*/9p-gpu/lib9pgpu-ocl.so)
+[[ $(nm -D --defined-only "$driver" | awk '{print $3}' | sort | xargs) = "clGetExtensionFunctionAddress clGetPlatformInfo clIcdGetPlatformIDsKHR" ]]
+[[ $(cat "$work/look/etc/OpenCL/vendors/9pgpu.icd") = "${driver#"$work/look"}" ]]
 says=$("$work/look/usr/sbin/9p-gpud" --version)
 [[ $says = *" $version" ]] || { echo "9p-gpud says '$says' and not $version" >&2; exit 1; }
 ls -l "$results"

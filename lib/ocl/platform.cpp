@@ -109,10 +109,10 @@ cl_int
 answerOfClient(cl_device_id device, cl_device_info what, Answer const& answer) {
 	switch (what) {
 	case CL_DEVICE_IMAGE_SUPPORT:
-	case CL_DEVICE_HOST_UNIFIED_MEMORY:
-	case CL_DEVICE_LINKER_AVAILABLE: return answer.value<cl_bool>(CL_FALSE);
+	case CL_DEVICE_HOST_UNIFIED_MEMORY: return answer.value<cl_bool>(CL_FALSE);
 	case CL_DEVICE_AVAILABLE:
 	case CL_DEVICE_COMPILER_AVAILABLE:
+	case CL_DEVICE_LINKER_AVAILABLE:
 	case CL_DEVICE_PREFERRED_INTEROP_USER_SYNC: return answer.value<cl_bool>(CL_TRUE);
 	case CL_DEVICE_MAX_READ_IMAGE_ARGS:
 	case CL_DEVICE_MAX_WRITE_IMAGE_ARGS:
@@ -205,8 +205,6 @@ makeDispatch() noexcept {
 	miss(table.clCreateSubDevices);
 	miss(table.clCreateImage);
 	miss(table.clCreateProgramWithBuiltInKernels);
-	miss(table.clCompileProgram);
-	miss(table.clLinkProgram);
 	miss(table.clEnqueueFillImage);
 	miss(table.clCreateFromGLTexture);
 	miss(table.clCreateFromEGLImageKHR);

@@ -7,14 +7,17 @@ export DEBIAN_FRONTEND=noninteractive
 
 say() { echo "  $*"; }
 quiet() { "$@" > /tmp/log 2>&1 || { cat /tmp/log; return 1; }; }
-packages=("/packages/9p-gpu_"*"_$(dpkg --print-architecture).deb" "/packages/9p-gpu-client_"*"_$(dpkg --print-architecture).deb")
+packages=()
+for name in 9p-gpu 9p-gpu-client 9p-gpu-opencl; do
+    packages+=("/packages/${name}_"*"_$(dpkg --print-architecture).deb")
+done
 
 if [[ $1 = install ]]; then
     quiet apt-get update
     # What an ordinary system has, and minimal images do not
     quiet apt-get install -y --no-install-recommends systemd-sysv procps python3
     quiet apt-get install -y "${packages[@]}"  # Without --no-install-recommends, as people do it
-    quiet apt-get install -y --no-install-recommends pocl-opencl-icd
+    quiet apt-get install -y --no-install-recommends pocl-opencl-icd clinfo
     # They use up what one user may have of inotify, in containers of a desktop
     systemctl mask -q systemd-resolved systemd-homed systemd-oomd systemd-networkd
     say "installed"
@@ -57,6 +60,16 @@ quiet mount.9ps localhost:/gpu0 /mnt -f \
     -o "port=5641,cert=$keys/client.crt,key=$keys/client.key,ca=$keys/server-ca.crt,access=any"
 say "mount.9ps is let in"
 
+# An ordinary program for OpenCL, used by an ordinary user
+home=/home/somebody/.config/9p-gpu
+mkdir -p "$home"
+cp -r 9p-gpu-laptop "$home"
+echo "gpu: tls:localhost gpu0 9p-gpu-laptop" > "$home/client.conf"
+chown -R somebody: /home/somebody/.config
+runuser -u somebody -- env HOME=/home/somebody NINEPGPU_DEBUG=1 clinfo -l > /tmp/clinfo 2>&1 || { cat /tmp/clinfo; exit 1; }
+grep -q "Platform #[0-9]*: 9p-gpu" /tmp/clinfo || { cat /tmp/clinfo; exit 1; }
+say "OpenCL: $(grep -A 1 "9p-gpu" /tmp/clinfo | tail -n 1)"
+
 # The service keeps what it should from the daemon and its workers
 pid=$(systemctl show -P MainPID 9p-gpud)
 grep -q '^NoNewPrivs:.*1$' "/proc/$pid/status"
@@ -83,10 +96,11 @@ quiet apt-get install -y --reinstall "${packages[0]}"
 say "an update leaves the service alone"
 
 # The manual, and documents. Images for containers leave them out, so look into the package
-[[ $(dpkg -L 9p-gpu 9p-gpu-client | grep -c 'man[58]/') = 4 ]]
-quiet apt-get remove -y 9p-gpu 9p-gpu-client
+[[ $(dpkg -L 9p-gpu 9p-gpu-client 9p-gpu-opencl | grep -c 'man[58]/') = 5 ]]
+quiet apt-get remove -y 9p-gpu 9p-gpu-client 9p-gpu-opencl
 systemctl is-active -q 9p-gpud && exit 1
-quiet apt-get purge -y 9p-gpu 9p-gpu-client
+quiet apt-get purge -y 9p-gpu 9p-gpu-client 9p-gpu-opencl
+[[ ! -e /etc/OpenCL/vendors/9pgpu.icd ]]
 [[ ! -L /etc/systemd/system/multi-user.target.wants/9p-gpud.service ]]
 [[ -f /etc/9p-gpu/server.key ]]
 pgrep -f 9p-gpu-worker > /dev/null && exit 1

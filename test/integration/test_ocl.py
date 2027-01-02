@@ -135,6 +135,9 @@ class OclTest(gpud.WorkerTest):
 
     @unittest.skipUnless(shutil.which("clinfo"), "there is no clinfo")
     def test_clinfo(self):
+        with open(DRIVER, "rb") as file:
+            if b"__asan_init" in file.read():
+                self.skipTest("only programs with AddressSanitizer can load a driver with it")
         daemon = self.start()
         result = self.run_program("clinfo")
         self.assertEqual(0, result.returncode, result.stderr)

@@ -3,11 +3,13 @@ set(GPUD_PACKAGE_VERSION "${PROJECT_VERSION}" CACHE STRING "Version of the packa
 
 set(PACKAGING_DIR "${CMAKE_CURRENT_SOURCE_DIR}/packaging")
 set(DOCUMENTS_DIR "${CMAKE_INSTALL_DATAROOTDIR}/doc")
-set(CPACK_COMPONENTS_ALL daemon)
+set(CPACK_COMPONENTS_ALL daemon opencl)
 # conanfile.py collects the licenses of the libraries that the programs contain. packaging/build.sh fails without them
 set(LICENSES_DIR "${CMAKE_BINARY_DIR}/generators/licenses")
 install(FILES packaging/debian/daemon/copyright DESTINATION ${DOCUMENTS_DIR}/9p-gpu COMPONENT daemon)
 install(FILES "${LICENSES_DIR}/daemon/THIRD-PARTY-LICENSES" DESTINATION ${DOCUMENTS_DIR}/9p-gpu COMPONENT daemon OPTIONAL)
+install(FILES packaging/debian/opencl/copyright DESTINATION ${DOCUMENTS_DIR}/9p-gpu-opencl COMPONENT opencl)
+install(FILES "${LICENSES_DIR}/opencl/THIRD-PARTY-LICENSES" DESTINATION ${DOCUMENTS_DIR}/9p-gpu-opencl COMPONENT opencl OPTIONAL)
 if(GPUD_BUILD_CLIENT)
   list(APPEND CPACK_COMPONENTS_ALL client)
   install(FILES packaging/debian/client/copyright DESTINATION ${DOCUMENTS_DIR}/9p-gpu-client COMPONENT client)
@@ -52,6 +54,17 @@ set(CPACK_COMPONENT_CLIENT_DESCRIPTION "mount GPUs of other computers
 mount.9ps connects the 9P client of the Linux kernel to a server over TLS, which
 that can not do by itself. With it, GPUs that 9p-gpud exports are files of this
 computer, which needs neither a GPU nor a driver. There are examples.")
+
+set(CPACK_DEBIAN_OPENCL_PACKAGE_NAME 9p-gpu-opencl)
+set(CPACK_DEBIAN_OPENCL_PACKAGE_SECTION libs)
+set(CPACK_DEBIAN_OPENCL_PACKAGE_DEPENDS "ocl-icd-libopencl1 | libopencl1")
+set(CPACK_DEBIAN_OPENCL_PACKAGE_PROVIDES opencl-icd)
+set(CPACK_DEBIAN_OPENCL_PACKAGE_SUGGESTS clinfo)
+set(CPACK_DEBIAN_OPENCL_PACKAGE_CONTROL_EXTRA "${PACKAGING_DIR}/debian/opencl/conffiles")
+set(CPACK_COMPONENT_OPENCL_DESCRIPTION "OpenCL with GPUs of other computers
+A driver for OpenCL, with which programs use GPUs that 9p-gpud exports on another
+computer, as if they were in this one. The programs need no changes, and this
+computer neither a GPU nor a mount.")
 
 set(CPACK_PRE_BUILD_SCRIPTS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/debian-files.cmake")
 include(CPack)

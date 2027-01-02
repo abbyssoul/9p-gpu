@@ -7,9 +7,9 @@ whom you trust with that computer. See [what confines a worker](architecture.md#
 
 | | The computer with the GPU | Those that use it |
 | --- | --- | --- |
-| Package | `9p-gpu` | `9p-gpu-client` |
+| Package | `9p-gpu` | `9p-gpu-opencl` for programs, `9p-gpu-client` for files |
 | System | Debian 12, Ubuntu 22.04, or newer, on x86_64 or arm64 | The same |
-| Linux | 5.13 or newer, better 6.12, for [confinement](architecture.md#36-confinement) | **6.17 or 7.0** were tested. With 6.8, the original one of Ubuntu 24.04, files seem to be empty. `linux-generic-hwe-24.04` has a newer one |
+| Linux | 5.13 or newer, better 6.12, for [confinement](architecture.md#36-confinement) | Any for `9p-gpu-opencl`. For files **6.17 or 7.0** were tested. With 6.8, the original one of Ubuntu 24.04, files seem to be empty. `linux-generic-hwe-24.04` has a newer one |
 | Driver | One for OpenCL: ROCm for AMD, or that of NVIDIA. `clinfo -l` has to list the GPU | None |
 
 ## On the computer with the GPU
@@ -46,7 +46,29 @@ sudo systemctl enable --now 9p-gpud
 
 If there is a firewall, allow port 5641 for TCP. The log is in `journalctl -u 9p-gpud`.
 
-## On the other computer
+## On the other computer: programs for OpenCL
+
+They need no changes. Install the driver:
+
+```shell
+sudo apt install ./9p-gpu-opencl_*.deb
+```
+
+Put the directory from above to `~/.config/9p-gpu`, and name the GPU in `client.conf` beside it. This needs no root, and no mount:
+
+```shell
+mkdir -p ~/.config/9p-gpu && mv 9p-gpu-laptop ~/.config/9p-gpu/ && echo "gpu: tls:gpuhost.local gpu0 9p-gpu-laptop" > ~/.config/9p-gpu/client.conf
+```
+
+`clinfo -l` then lists the GPU under the platform `9p-gpu`, beside those of this computer:
+
+```shell
+clinfo -l
+```
+
+It is OpenCL 1.2 without images. [client.conf(5)](../man/9p-gpu-client.conf.5) has the limits. If the GPU is missing, `NINEPGPU_DEBUG=1 clinfo -l` says why.
+
+## On the other computer: files
 
 ```shell
 sudo apt install ./9p-gpu-client_*.deb
@@ -78,7 +100,7 @@ Many kernels at once, which the GPU runs without a round trip for each:
 /usr/share/9p-gpu-client/examples/batch.py /mnt/gpu0 1000
 ```
 
-They are short, and show how to use the files. The [walkthrough](filesystem-spec.md#5-end-to-end-shell-walkthrough) does it step by step, and the
+`sgemm.cpp` beside them does the same in C++. They are short, and show how to use the files. The [walkthrough](filesystem-spec.md#5-end-to-end-shell-walkthrough) does it step by step, and the
 [specification](filesystem-spec.md) has all files and commands.
 
 ## When something is wrong
@@ -100,4 +122,4 @@ They are short, and show how to use the files. The [walkthrough](filesystem-spec
 - **`/etc/fstab`,** on one line: `gpuhost.local:/gpu0 /mnt/gpu0 9ps _netdev,nofail,port=5641,cert=…,key=…,ca=…,access=1000 0 0`.
 - **To remove it:** `sudo apt purge 9p-gpu`. Settings and keys stay in `/etc/9p-gpu`.
 
-Manual pages: `9p-gpud(8)`, `9p-gpud.conf(5)`, `9p-gpu-keys(8)`, and `mount.9ps(8)`.
+Manual pages: `9p-gpud(8)`, `9p-gpud.conf(5)`, `9p-gpu-keys(8)`, `9p-gpu-client.conf(5)`, and `mount.9ps(8)`.

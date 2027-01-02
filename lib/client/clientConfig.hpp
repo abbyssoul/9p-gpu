@@ -45,8 +45,9 @@ struct ClientConfig {
 /**
  * Lines of "gpu: <address> <share> [<directory of keys>]". An address is "unix:<path>", or "tls:<host>[:<port>]", which
  * needs the directory that 9p-gpu-keys has made. '#' begins a comment. Everything else is an error.
+ * @param directory Where the file is. That of keys can be relative to it.
  */
-ClientConfig parseClientConfig(std::string_view text);
+ClientConfig parseClientConfig(std::string_view text, std::string const& directory = ".");
 
 /// Read the file that NINEPGPU_CONFIG names, or ~/.config/9p-gpu/client.conf, or /etc/9p-gpu/client.conf. Without any,
 /// there are no GPUs and no error.

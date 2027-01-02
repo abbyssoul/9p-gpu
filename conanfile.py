@@ -103,6 +103,7 @@ class NinepGpuConan(ConanFile):
 
         CMakeDeps(self).generate()
         self._collect_licenses("daemon", "9p-gpu", lambda name: True)
+        self._collect_licenses("opencl", "9p-gpu-opencl", lambda name: name in ("libsolace", "openssl", "zlib"))
         if self.options.with_client:
             self._collect_licenses("client", "9p-gpu-client", lambda name: name in ("openssl", "zlib"))
 

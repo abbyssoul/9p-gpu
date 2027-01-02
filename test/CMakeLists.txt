@@ -89,7 +89,8 @@ add_executable(bench_client EXCLUDE_FROM_ALL bench/client.cpp)
 target_link_libraries(bench_client 9pgpu-client)
 
 # Without a server, it only tests the settings. test/integration/test_client.py starts one
-add_executable(test_client EXCLUDE_FROM_ALL main_gtest.cpp ci/teamcity_messages.cpp ci/teamcity_gtest.cpp test_client.cpp)
+add_executable(test_client EXCLUDE_FROM_ALL main_gtest.cpp ci/teamcity_messages.cpp ci/teamcity_gtest.cpp test_client.cpp
+    test_includes.cpp ../lib/ocl/includes.cpp)
 target_link_libraries(test_client 9pgpu-client GTest::gtest)
 add_test(NAME test_client COMMAND test_client)
 

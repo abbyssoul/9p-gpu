@@ -1,0 +1,86 @@
+.TH 9P-GPU-CLIENT.CONF 5 "2027-01-03" "9p-gpu 0.1.0" "File Formats"
+.SH NAME
+client.conf \- GPUs of other computers for OpenCL
+.SH DESCRIPTION
+With this file, programs for OpenCL find GPUs that
+.BR 9p-gpud (8)
+exports on other computers.
+They are devices of the platform
+.BR 9p-gpu ,
+in the order of the lines.
+Without the file, or without a GPU that can be reached, there is no such
+platform.
+.PP
+Each line has a GPU:
+.PP
+.RS
+.BI gpu: " address share " [ keys ]
+.RE
+.PP
+A
+.B #
+begins a comment.
+Anything else is a mistake, and then there are no GPUs at all.
+.TP
+.I address
+.BI tls: host
+or
+.BI tls: host : port
+for another computer.
+The port is 5641 if there is none.
+An address of IPv6 with a port has to be in brackets.
+.BI unix: path
+is a server on this computer.
+.TP
+.I share
+The name of the GPU in the settings of the server, such as
+.BR gpu0 .
+.TP
+.I keys
+The directory that
+.BR 9p-gpu-keys (8)
+has made for this client, with
+.IR client.crt ", " client.key " and " server-ca.crt .
+Required for
+.BR tls: .
+It can be relative to the directory of this file.
+.SH LIMITS
+The driver is one for OpenCL 1.2, with buffers, and with queues that keep the
+order.
+There are no images, and no shared virtual memory.
+A context has one device.
+What the limits of the server allow, such as the number of contexts and buffers,
+is in
+.BR 9p-gpud.conf (5).
+.PP
+When the connection is lost, or a kernel takes longer than the server allows, all
+commands of the context fail with
+.BR CL_OUT_OF_RESOURCES ,
+and the program needs a new one.
+.SH ENVIRONMENT
+.TP
+.B NINEPGPU_CONFIG
+Another file to read instead of those below.
+.TP
+.B NINEPGPU_DEBUG
+With
+.BR 1 ,
+the reasons of errors are written to the standard error output.
+Begin here if
+.BR clinfo (1)
+does not show a GPU.
+.SH FILES
+The first one that there is:
+.TP
+.I ~/.config/9p-gpu/client.conf
+.TQ
+.I /etc/9p-gpu/client.conf
+.SH EXAMPLES
+.EX
+# The directory 9p-gpu-laptop is beside this file
+gpu: tls:gpuhost.local gpu0 9p-gpu-laptop
+.EE
+.SH SEE ALSO
+.BR clinfo (1),
+.BR 9p-gpu-keys (8),
+.BR mount.9ps (8)

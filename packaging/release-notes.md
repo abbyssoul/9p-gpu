@@ -5,7 +5,8 @@ in private.
 Packages for Debian 12, Ubuntu 22.04, and newer ones, on x86_64 (`amd64`) and arm64:
 
 - **`9p-gpu`**, for the computer with the GPU. It needs an OpenCL driver, such as that of ROCm or NVIDIA.
-- **`9p-gpu-client`**, for those that use it. They need neither a GPU nor a driver, but Linux 6.17 or newer: that of Ubuntu 24.04, 6.8, can not
+- **`9p-gpu-opencl`**, for those that use it: a driver, with which programs for OpenCL see that GPU as if it was theirs.
+- **`9p-gpu-client`**, for those that want it as files. It needs Linux 6.17 or newer: that of Ubuntu 24.04, 6.8, can not
   read these files. Versions between them were not tested.
 
 [How to install and use them](https://github.com/abbyssoul/9p-gpu/blob/main/docs/install.md). `SHA256SUMS` has the checksums, and
