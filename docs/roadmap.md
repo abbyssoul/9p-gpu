@@ -31,9 +31,9 @@ reconsidered before Phase 1.
 
 ## Phase 1 — Thin Slice with `MockBackend`
 
-**Goal:** one complete path through all layers, over a Unix socket.
+**Done,** January 2027. The [plan](phase-1-plan.md) has the steps and the decisions.
 
-The [plan](phase-1-plan.md) has the steps and the decisions.
+**Goal:** one complete path through all layers, over a Unix socket.
 
 ### Deliverables
 - Build as in `apsiod`: `CMakeLists.txt`, `conanfile.py`, `Makefile.in`, `configure`, `.clang-format`, `CPPLINT.cfg`,
@@ -52,13 +52,15 @@ The [plan](phase-1-plan.md) has the steps and the decisions.
   - Shell behaviour: one descriptor for writing and reading `ctl`, and `>` on control files
 
 **Exit criteria:** the steps of the [walkthrough](filesystem-spec.md#5-end-to-end-shell-walkthrough) that need no compiler
-run from a shell on `mount.9ps -o cache=none`, with a built-in kernel of `MockBackend`.
+run from a shell on a mount with the Linux kernel's client and `cache=none`, with a built-in kernel of `MockBackend`. `mount.9ps` needs TLS, and so Phase 2.
 
 ---
 
 ## Phase 2 — The Complete Daemon
 
 **Goal:** the whole v1 schema, for clients on the network.
+
+The [plan](phase-2-plan.md) is one with that of Phase 3, as what a first release needs comes first.
 
 ### Deliverables
 - Programs (`source`, `build`, `log`), more queues, `fence`, `events`, `stats`, and change notifications.
@@ -79,7 +81,7 @@ run from a shell on `mount.9ps -o cache=none`, with a built-in kernel of `MockBa
 
 ### Deliverables
 - `OpenCLBackend`: selection of devices, `info`, buffers that are cleared, transfers, builds with logs, batches, and times.
-- Confinement of the worker with Landlock.
+- Confinement of the worker: `no_new_privs`, limits, Landlock, and a daemon that it can not attach to.
 - Examples: `vec_add` and `sgemm`, as shell scripts and as a small C++ program.
 - The tests of Phase 0 again, now with the daemon: hang, fault, and kill, with a second client at work.
 
@@ -127,7 +129,7 @@ Under load, the server's thread answers small requests within a millisecond.
 
 ## Phase 6 — Hardening and Packages
 
-- systemd units, man pages, and Debian packages, as in `apsiod`. The unit must end workers together with the daemon.
+- systemd units, man pages, and Debian packages, as in `apsiod`: a first version comes [earlier](phase-2-plan.md). The unit must end workers together with the daemon.
 - Metrics through `libmetriq`: VRAM, transferred bytes, commands, waiting time, lost contexts, and time limits.
 - `seccomp` for the worker.
 - `VulkanBackend` with SPIR-V, for hosts without OpenCL.

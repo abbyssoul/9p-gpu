@@ -7,7 +7,7 @@ the architecture and operational discipline of [apsiod](https://github.com/abbys
 When in doubt about daemon structure, configuration, logging, metrics, threading, TLS, or build/packaging conventions,
 **follow `apsiod`**.
 
-**Where things stand:** the [roadmap](docs/roadmap.md) has the phases, and the [plan for Phase 1](docs/phase-1-plan.md) the next steps
+**Where things stand:** the [roadmap](docs/roadmap.md) has the phases, and the [plan for Phases 2 and 3](docs/phase-2-plan.md) the next steps
 and the decisions. Do not open those again without a new reason.
 
 ## How to Work Here

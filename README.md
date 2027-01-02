@@ -7,9 +7,9 @@ A Plan 9-style synthetic 9P filesystem server for remote GPU compute, built on
 [libapsio](https://github.com/abbyssoul/libapsio) and [libkasofs](https://github.com/abbyssoul/libkasofs), modeled
 after [apsiod](https://github.com/abbyssoul/apsiod).
 
-> **Not usable yet.** The design was tried on [real GPUs](docs/gpu-process-spike.md), and [Phase 1](docs/phase-1-plan.md) has begun:
-> `9p-gpud` starts, lets its user in on a Unix socket, and has a directory for each GPU, so far only a mock one. Clients can make
-> contexts, and allocate buffers in them, and read and write those as files. There are no kernels yet, and no client.
+> **Not usable yet.** The design was tried on [real GPUs](docs/gpu-process-spike.md), and [Phase 1](docs/phase-1-plan.md) is done: shells and programs
+> on the same computer can use a *mock* GPU through a mount, with buffers and built-in kernels. Real GPUs and the network [come next](docs/phase-2-plan.md).
+> [CONTRIBUTING.md](CONTRIBUTING.md) says how to try it.
 
 ## Idea
 
@@ -77,7 +77,8 @@ Clients can interact with a remote homelab GPU using plain file I/O (via `mount.
 - [Server & Client Architecture](docs/architecture.md) — the worker processes, how `GpuFS` plugs into `libkasofs` and
   `libapsio`, threading, quotas and security, backends, and the OpenCL ICD mapping.
 - [Roadmap](docs/roadmap.md) — phases ordered by risk, from a spike on real GPUs over a mock backend to the OpenCL ICD.
-- [Plan for Phase 1](docs/phase-1-plan.md) — its steps, its decisions, and what is done.
+- [Plan for Phase 1](docs/phase-1-plan.md) — its steps, its decisions, and what was done.
+- [Plan for Phases 2 and 3](docs/phase-2-plan.md) — what comes next, up to a release.
 - [Results of the spike](docs/gpu-process-spike.md) — what GPU drivers do when their process is killed.
 - [Example Configuration](docs/example.conf) — sample `9p-gpud.conf` (`libkvic` format).
 

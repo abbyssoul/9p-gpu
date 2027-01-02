@@ -3,6 +3,16 @@
 This document defines the synthetic directory tree, file formats, binary command stream, and 9P2000.L wire semantics
 exposed by `9p-gpud` via `libapsio` and `libkasofs`.
 
+**It is the goal for version 1, and some of it is missing.** What is not listed here exists and is tested:
+
+| Missing | Comes with |
+| --- | --- |
+| `prog/`, and the commands `prog` and `free-prog` | [Phase 2](phase-2-plan.md), step 1 |
+| `tls:` endpoints | Step 2 |
+| Lines of `info` about the device, but for its memory. The backend `opencl` | Step 3 |
+| Other queues than `0`, `submit` with binary batches, `fence`, `events`, and `cancel` | Step 7 |
+| `stats`, the lines `programs:` of `status`, and anything about `+changes` | Step 8, `programs:` with step 1 |
+
 ## 1. Protocol Dialect & Mount Model
 
 - **Wire protocol:** `9P2000.L` (via `libstyxe` and `libapsio`).

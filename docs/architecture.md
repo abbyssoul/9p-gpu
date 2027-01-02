@@ -8,6 +8,10 @@ GPUs as synthetic trees.
 It differs from `apsiod` in one important way: **the daemon never loads a GPU driver.** Each context has a worker process
 that does, and that can be killed.
 
+**It is the goal for version 1.** Missing so far, with the steps of the [plan](phase-2-plan.md): TLS, `send-threads`, and the memory guard (2), `OpenCLBackend` (3),
+[confinement](#36-confinement), but for core dumps (4), binary batches and more than one queue (7), changes for `+changes` (8), metrics (Phase 6), and all
+[clients](#7-clients) but the mount.
+
 ---
 
 ## 1. Overview
@@ -45,11 +49,14 @@ Workstation (no GPU required)                 GPU host (AMD / NVIDIA)
 | `memoryGuard.{hpp,cpp}` | Watches the host's memory (`reserve-mib`), and refuses or closes the newest clients |
 | `signals.{hpp,cpp}` | Control thread: `SIGTERM`/`SIGINT` stop the server, `SIGHUP` reloads credentials |
 | `threadPool.{hpp,cpp}` | `apsio::Executor` pools for `Workers::files` and `Workers::sends` |
-| `gpuFs.{hpp,cpp}` | `GpuFS`, its contexts and its quotas |
+| `gpuFs.{hpp,cpp}` | `GpuFS`: the tree, and who has which file open |
+| `context.{hpp,cpp}`, `contextWaits.{hpp,cpp}` | A context with its leases, and the requests that wait for it |
+| `command.{hpp,cpp}`, `ctlFile`, `queueFile`, `replyFile`, `memFile` | Commands as text, and the content of files that use a worker |
+| `gpuContext.{hpp,cpp}`, `workerProcess.{hpp,cpp}`, `sharedMemory.{hpp,cpp}` | One worker: what it was asked, its buffers and commands, its process, and the memory shared with it |
 | `supervisor.{hpp,cpp}` | Starts, watches, kills and reaps workers |
 | `worker/` | The separate program `9p-gpu-worker`, with the backends |
 
-All but the last three are ported from `apsiod`.
+All but those from `gpuFs` on are ported from `apsiod`.
 
 ### Lifetime
 

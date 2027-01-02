@@ -1,6 +1,6 @@
 # Contributing
 
-The project has just begun to be built, see the [plan](docs/phase-1-plan.md). Two things help most now:
+The first phase is done, and the [next ones](docs/phase-2-plan.md) are being built. Two things help most now:
 
 - **Results of the [spike](spike/README.md) on more GPUs**, see [those we have](docs/gpu-process-spike.md). It needs a C++ compiler and OpenCL. Open an issue with
   its whole output. It makes the GPU hang for half a second, so save your work first.
@@ -31,7 +31,7 @@ share: gpu0 mock:0
 auth: local
 ```
 
-`test/vm/run.sh` mounts the daemon with the Linux kernel's client, in a virtual machine and without root. CI does not run it. It needs qemu,
+`test/vm/run.sh` mounts the daemon with the Linux kernel's client, in a virtual machine and without root. CI runs it too. It needs qemu,
 [9p-serial](https://github.com/abbyssoul/9p-serial) beside this repository, and a kernel that you can read: `KERNEL=<copy of /boot/vmlinuz-*>`. Run it after changes to
 `GpuFS` or `ctl`.
 
