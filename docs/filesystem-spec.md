@@ -127,12 +127,14 @@ buffer-offset-alignment: 128
 kernel-timeout-ms: 10000
 cl-device-version: OpenCL 3.0
 cl-device-opencl-c-version: OpenCL C 3.0
+cl-device-extensions: cl_khr_fp16 cl_khr_fp64 …
 cl-device-max-clock-frequency: 2500
+…
 ```
 
 Lines whose values are not known are missing. Lines that begin with `cl-` are there if the backend is `opencl`. Each is
 a property of `clGetDeviceInfo` under its own name, in lower case and with `-`, so that the OpenCL ICD can answer
-programs such as `clinfo`. `buffer-offset-alignment` is in bytes.
+programs such as `clinfo`. Numbers and flags are decimal, and [deviceFacts.hpp](../src/deviceFacts.hpp) has the whole list. `buffer-offset-alignment` is in bytes.
 
 ### 3.3 `stats` (0444)
 Snapshot-on-open key-value telemetry for the GPU share:

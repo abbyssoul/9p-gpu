@@ -311,8 +311,10 @@ connectUnix(std::string const& path) {
 
 ninepgpu::Result<std::unique_ptr<Stream>>
 connectTls(Address const& address) {
-	auto const end	   = Clock::now() + ConnectTime;
-	auto	   context = std::unique_ptr<SSL_CTX, FreeSsl>{SSL_CTX_new(TLS_client_method())};
+	auto const end = Clock::now() + ConnectTime;
+	// Threads can still be at work when a program ends, and it may be in a library that nobody asks
+	OPENSSL_init_ssl(OPENSSL_INIT_NO_ATEXIT, nullptr);
+	auto context = std::unique_ptr<SSL_CTX, FreeSsl>{SSL_CTX_new(TLS_client_method())};
 	if (!context) {
 		return errorOf(ENOMEM, "tls");
 	}

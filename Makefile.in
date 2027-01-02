@@ -61,8 +61,9 @@ test-stress: tests
 test-integration: daemon
 	NINEP_GPUD=$(BUILD_DIR)/bin/$(PROJECT) python3 test/integration/test_9p_gpud.py
 	NINEP_GPUD=$(BUILD_DIR)/bin/$(PROJECT) python3 test/integration/test_package.py
-	cmake --build $(BUILD_DIR) --target test_client --parallel
+	cmake --build $(BUILD_DIR) --target test_client test_ocl --parallel
 	NINEP_GPUD=$(BUILD_DIR)/bin/$(PROJECT) python3 test/integration/test_client.py
+	NINEP_GPUD=$(BUILD_DIR)/bin/$(PROJECT) python3 test/integration/test_ocl.py
 
 # Any bytes for what reads batches and commands. It needs Clang: CC=clang CXX=clang++ ./configure
 fuzz: build-config

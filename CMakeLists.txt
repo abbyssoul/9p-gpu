@@ -48,6 +48,7 @@ check_pie_supported()
 
 add_subdirectory(src)
 add_subdirectory(lib/client)
+add_subdirectory(lib/ocl)
 if(GPUD_BUILD_CLIENT)
   add_subdirectory(client)
 endif()

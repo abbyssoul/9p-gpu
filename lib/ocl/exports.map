@@ -1,0 +1,8 @@
+{
+	global:
+		clIcdGetPlatformIDsKHR;
+		clGetPlatformInfo;
+		clGetExtensionFunctionAddress;
+	local:
+		*;
+};

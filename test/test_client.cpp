@@ -216,7 +216,7 @@ TEST_F(TestClient, runsBatches) {
 	auto& first = **queue;
 	EXPECT_EQ("0", first.id());
 	auto done  = std::atomic<uint32>{0};
-	auto times = std::vector<Event>{};
+	auto times = std::vector<Event>(1);
 	for (auto i = uint32{1}; i <= 200; ++i) {  // None waits for the one before
 		auto batch = BatchBuilder{0, i == 200 ? gpud::BatchHeader::Profile : Solace::uint16{0}};
 		batch.add(command::BindProgram{*program, "fill"})

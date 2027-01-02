@@ -93,5 +93,15 @@ add_executable(test_client EXCLUDE_FROM_ALL main_gtest.cpp ci/teamcity_messages.
 target_link_libraries(test_client 9pgpu-client GTest::gtest)
 add_test(NAME test_client COMMAND test_client)
 
+# A program as any other, so it only knows the loader of OpenCL. test/integration/test_ocl.py starts a server for it
+find_library(OPENCL_LOADER NAMES OpenCL libOpenCL.so.1)
+if(OPENCL_LOADER)
+  add_executable(test_ocl EXCLUDE_FROM_ALL main_gtest.cpp ci/teamcity_messages.cpp ci/teamcity_gtest.cpp test_ocl.cpp)
+  target_compile_features(test_ocl PRIVATE cxx_std_23)
+  target_link_libraries(test_ocl ${OPENCL_LOADER} GTest::gtest)
+  add_dependencies(test_ocl 9pgpu-ocl)
+  add_dependencies(test_${PROJECT_NAME} test_ocl)
+endif()
+
 add_dependencies(test_${PROJECT_NAME} test_client bench_client bench_transfers test_workers test_workersAllocation test_gpuFsAllocation
     test_workersStress)

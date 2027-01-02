@@ -14,6 +14,7 @@
  *  limitations under the License.
  */
 #include "openClBackend.hpp"
+#include "../deviceFacts.hpp"
 
 #include <solace/posixErrorDomain.hpp>
 
@@ -348,7 +349,13 @@ OpenClBackend::info() {
 	number("buffer-offset-alignment", deviceValue<cl_uint>(CL_DEVICE_MEM_BASE_ADDR_ALIGN) / 8);  // It is in bits
 	add("cl-device-version", deviceText(CL_DEVICE_VERSION));
 	add("cl-device-opencl-c-version", deviceText(CL_DEVICE_OPENCL_C_VERSION));
-	number("cl-device-max-clock-frequency", deviceValue<cl_uint>(CL_DEVICE_MAX_CLOCK_FREQUENCY));
+	add("cl-device-extensions", all);
+	for (auto const& fact : DeviceFacts) {
+		auto value = uint64{0};  // All are little-endian here, so smaller ones fit too
+		if (_cl.clGetDeviceInfo(_device, fact.id, fact.size, &value, nullptr) == CL_SUCCESS) {
+			result.text += std::string{fact.name} + ": " + std::to_string(value) + '\n';  // 0 says something too
+		}
+	}
 
 	return result;
 }

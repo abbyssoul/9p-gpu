@@ -75,7 +75,7 @@ describeExit(int code) noexcept {
 }
 
 /// Longest text about a device.
-constexpr std::uint64_t MaxDeviceText = 4096;
+constexpr std::uint64_t MaxDeviceText = 16384;
 
 enum class MessageKind : std::uint16_t {
 	/// From the worker, once and first. Values: bytes of the device's memory, bytes of the largest buffer, and size of
