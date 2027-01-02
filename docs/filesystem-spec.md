@@ -318,16 +318,30 @@ If a batch is refused or fails, **the queue is broken**: batches after it, inclu
 `ECANCELED`, as they may need its results. `reset` makes the queue usable again. A time limit or a GPU fault is worse: it
 ends the whole [context](#lost-contexts).
 
+A `dispatch` that is refused only breaks the queue if nobody could read the reply, because `ctl` was opened for writing alone, as by
+`>`. Otherwise the program knows it, and nothing has changed: after `EBUSY`, it can try again.
+
 #### `queue/<qid>/ctl` (0660)
-Text commands for shells and tests. Replies work as for [`ctl`](#35-ctxcidctl-0660--ctxcidstatus-0444) of the context.
+Text commands for shells and tests. Replies and syntax are as for [`ctl`](#35-ctxcidctl-0660--ctxcidstatus-0444) of the context. But `dispatch` can have 4,096
+bytes, and **must end with `\n`:** `bash` and `dd` divide longer text, and the first part could otherwise run with its last number cut off.
 
 | Command | Effect |
 | --- | --- |
-| `dispatch <pid> <kernel> <gx> [gy gz] [--offset <ox> <oy> <oz>] [--local <lx> <ly> <lz>] --args <spec...>` | Submits a batch with one kernel (arguments: `buf:<bid>`, `u32:<v>`, `u64:<v>`, `f32:<v>`, `f64:<v>`, `local:<bytes>`). Replies `ok <batch_seq>\n`. `EBUSY` if 64 commands of the context are not done yet. |
-| `cancel` | Ends all requests that wait for this queue with `ECANCELED`. The work goes on. |
+| `dispatch <pid> <kernel> <gx> [<gy> [<gz>]] [--offset <ox> …] [--local <lx> …] [--args <spec> …]` | Submits a batch with one kernel (arguments: `buf:<bid>`, `u32:<v>`, `u64:<v>`, `f32:<v>`, `f64:<v>`, `local:<bytes>`). `--offset` and `--local` need as many numbers as there are sizes, and come in this order. Program 0 has the kernels of the backend, if there are any. Replies `ok <batch_seq>\n`. `EBUSY` if 64 commands of the context are not done yet. |
+| `cancel` | Ends all requests that wait for this queue with `ECANCELED`. The work goes on. From Phase 2, and `EOPNOTSUPP` until then. |
 | `reset` | Makes a broken queue usable again. Replies `ok <batch_seq>\n` with the number that the next batch must have. |
 
-To wait, use `fsync` on `submit`, as `sync FILE` does in a shell.
+To wait, use `fsync` on `submit`. That of this `ctl` does the same, so one line can start a kernel, and tell whether it went well:
+
+```shell
+dd if=/dev/null of="$ctx/queue/0/submit" conv=notrunc,fsync status=none
+printf 'dispatch …\n' | dd of="$ctx/queue/0/ctl" bs=4k conv=notrunc,fsync status=none
+```
+
+- **Do not use `sync FILE`.** That of uutils 0.2.2, which Ubuntu 25.10 has, ignores the file, and **succeeds without waiting**. The server can not
+  notice it.
+- **Linux sends one `fsync` of a file after the other,** and no `write` to this file meanwhile. So who waits with `ctl` keeps others
+  of the same mount from it. A program that waits for its turn can not be killed until then.
 
 #### `queue/<qid>/submit` (0220) — Binary Command Batches
 A `Twrite` is one whole batch, and its offset is ignored. `info` has the largest size, `max-batch-bytes`. It must also fit
@@ -377,8 +391,8 @@ Offset  Size  Field
   arguments give `EINVAL`, unknown objects `ENOENT`. If `batch_seq` was valid, a refused batch uses up its number and breaks
   the queue.
 - **`Rwrite` means accepted**, not done. Objects that the batch names stay until it is done, even if they are freed.
-- **`Tfsync`** waits until all batches that were accepted before it are done. It fails with the first error if the queue is
-  broken, and with `EINVAL` if a number before an accepted batch is missing. With `+ordered`, it comes after all earlier
+- **`Tfsync`** waits until all batches that were accepted before it are done. Then it fails with the first error if the queue was
+  broken when it began or one of these batches failed, with `EIO` or `ECANCELED` if the context has ended, and with `EINVAL` if a number before an accepted batch is missing. With `+ordered`, it comes after all earlier
   `Twrite`s, so a client can send batch and `Tfsync` together. It has to check both answers.
 
 #### `queue/<qid>/fence` (0444)
@@ -499,10 +513,10 @@ ask 'prog'; pid=$value
 cat vec_add.cl > "$ctx/prog/$pid/source"
 printf 'format=opencl-c\n' > "$ctx/prog/$pid/build" || cat "$ctx/prog/$pid/log"
 
-# Dispatch 1,048,576 work-items, and wait for completion with fsync(2)
+# Dispatch 1,048,576 work-items, and wait for completion with fsync(2). "sync FILE" does not do that everywhere
 printf 'dispatch %s vec_add 1048576 --args buf:%s buf:%s buf:%s\n' \
     "$pid" "$buf_a" "$buf_b" "$buf_c" > "$ctx/queue/0/ctl"
-sync "$ctx/queue/0/submit" || cat "$ctx/status"
+dd if=/dev/null of="$ctx/queue/0/submit" conv=notrunc,fsync status=none || cat "$ctx/status"
 
 # Read results back from VRAM
 cp "$ctx/mem/$buf_c" c.bin

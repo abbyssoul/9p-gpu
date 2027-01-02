@@ -38,6 +38,7 @@ and the decisions. Do not open those again without a new reason.
 - **GPU tests on a computer that others use:** ask first, and say what has to stop. Read the [results](docs/gpu-process-spike.md) for its
   driver. Go from harmless to harmful: `self`, `cost`, `kill`, then `alloc` and `fault`, and hangs of 15 s last. Look at the
   kernel's log and all services before and after.
+- **`sync FILE` of uutils, which Ubuntu 25.10 has, never calls `fsync`,** and ends with 0. In scripts and documents, wait with `dd … conv=notrunc,fsync`.
 - **`chmod` of GNU hides `EOPNOTSUPP`,** and ends with 0. Look at what programs say to an error, not only at what the server answers.
 - **A benchmark measures its client too.** One in Python that joined and copied messages showed a third of the real speed. Before you write a
   number down, compare it with another client, one after the other.

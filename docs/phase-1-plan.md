@@ -129,6 +129,8 @@ the plain copy of the spike.
 
 ### 5. `queue/0`
 
+Its details are in [a document of their own](phase-1-step-5.md).
+
 `dispatch` in `ctl`, and `fsync` of `submit` as a parked request. `kernel-timeout-ms` for each command. Tests: `fsync` before, during
 and after the end of a command, `Tflush`, more waits than threads, and a context that is lost while others wait for it.
 
