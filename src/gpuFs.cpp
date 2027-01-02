@@ -100,12 +100,8 @@ constexpr NamedKind ProgramEntries[] = {
 	{"source", gpud::NodeKind::ProgSource},
 	{"build", gpud::NodeKind::ProgBuild},
 	{"log", gpud::NodeKind::ProgLog},
+	{"kernels", gpud::NodeKind::ProgKernels},
 };
-
-constexpr bool
-isOfProgram(gpud::NodeKind kind) noexcept {
-	return kind >= gpud::NodeKind::ProgRoot && kind <= gpud::NodeKind::ProgLog;
-}
 
 constexpr NamedKind QueueEntries[] = {
 	{"ctl", gpud::NodeKind::QueueCtl},
@@ -113,11 +109,6 @@ constexpr NamedKind QueueEntries[] = {
 	{"fence", gpud::NodeKind::QueueFence},
 	{"events", gpud::NodeKind::QueueEvents},
 };
-
-constexpr bool
-isOfQueue(gpud::NodeKind kind) noexcept {
-	return kind >= gpud::NodeKind::QueueRoot && kind <= gpud::NodeKind::QueueEvents;
-}
 
 
 /// A number as it is listed. With zeros before it, it would be another name for the same file.
@@ -674,6 +665,8 @@ GpuFS::open(INode& node, Permissions op) {
 				file.text = context->gpu().describeBuild(id.item);
 			} else if (id.kind == gpud::NodeKind::ProgLog) {
 				file.text = context->gpu().buildLog(id.item);
+			} else if (id.kind == gpud::NodeKind::ProgKernels) {
+				file.text = context->gpu().describeKernels(id.item);
 			}
 		} else if (isOfQueue(id.kind)) {
 			if (!context->gpu().queueInfo(id.item)) {

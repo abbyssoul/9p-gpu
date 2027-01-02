@@ -283,11 +283,15 @@ writeReport(Solace::MutableMemoryView dest, BuildResult const& result) noexcept 
 	report.isBuilt	   = result.isBuilt ? 1 : 0;
 	report.logSize	   = static_cast<std::uint32_t>(std::min(result.log.size(), BuildReport::MaxLog));
 	report.kernelsSize = static_cast<std::uint32_t>(std::min(result.kernels.size(), BuildReport::MaxKernels));
-	auto* to		   = static_cast<Solace::byte*>(dest.dataAddress());
+	auto const details = std::string_view{result.details}.substr(0, BuildReport::MaxDetails);
+	report.detailsSize = static_cast<std::uint32_t>(
+		details.size() == result.details.size() ? details.size() : details.rfind('\n') + 1);  // Only whole lines
+	auto* to = static_cast<Solace::byte*>(dest.dataAddress());
 	std::memcpy(to, &report, sizeof(report));
 	to += sizeof(report);
 	std::memcpy(to, result.log.data(), report.logSize);
 	std::memcpy(to + report.logSize, result.kernels.data(), report.kernelsSize);
+	std::memcpy(to + report.logSize + report.kernelsSize, details.data(), report.detailsSize);
 }
 
 /// Build programs, one after the other. That can take a minute, and so has a thread of its own.

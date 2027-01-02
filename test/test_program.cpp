@@ -96,8 +96,8 @@ TEST_F(TestProgram, isMadeAndFreed) {
 	ASSERT_TRUE(opened);
 	auto const& path = opened->path;
 	EXPECT_EQ((Names{"1"}), list("ctx/1/prog"));
-	EXPECT_EQ((Names{"source", "build", "log"}), list(path));
-	EXPECT_EQ((Names{"source", "build", "log"}), listOneByOne(path));
+	EXPECT_EQ((Names{"source", "build", "log", "kernels"}), list(path));
+	EXPECT_EQ((Names{"source", "build", "log", "kernels"}), listOneByOne(path));
 	for (auto const& [name, kind, mode] :
 		 {std::tuple{"", kasofs::NodeKind::Directory, 0555U}, std::tuple{"/source", kasofs::NodeKind::File, 0666U},
 		  std::tuple{"/build", kasofs::NodeKind::File, 0666U}, std::tuple{"/log", kasofs::NodeKind::File, 0444U}}) {
@@ -220,6 +220,12 @@ TEST_F(TestProgram, isBuiltAndRuns) {
 	EXPECT_EQ("state: unbuilt\n", textOf(path + "/build")) << "The source is another one now";
 	EXPECT_EQ(0, write(path + "/build", "format=opencl-c options=-cl-fast-relaxed-math -DX=1\n"));
 	EXPECT_EQ("state: ready\nformat: opencl-c\nkernels: sleep_ms fill\n", textOf(path + "/build"));
+	EXPECT_EQ("kernel: sleep_ms 1024 1 0 0 0 0 0\n"
+			  "argument: private none none x0 uint\n"
+			  "kernel: fill 1024 1 0 0 0 0 0\n"
+			  "argument: global none none x0 uint*\n"
+			  "argument: private none none x1 uint\n",
+			  textOf(path + "/kernels"));
 	EXPECT_EQ("ok 2\n", ask(*opened->queue, "dispatch 1 sleep_ms 1 --args u32:100\n"));
 	EXPECT_EQ("ok 3\n", ask(*opened->queue, "dispatch 1 fill 2 --args buf:3 u32:0\n"));
 	EXPECT_EQ("ok\n", ask(gpu, "free-prog 1\n"));
@@ -367,8 +373,8 @@ TEST_F(TestProgram, endsWithItsContext) {
 
 /// The worker runs a compiler on what clients send. Nothing that it says may harm the daemon.
 TEST_F(TestProgram, doesNotTrustTheWorker) {
-	for (auto const* const fault : {"builds-other-flag", "builds-long-log", "builds-long-kernels", "builds-reserved",
-									"builds-odd-names", "builds-refuses"}) {
+	for (auto const* const fault : {"builds-other-flag", "builds-long-log", "builds-long-kernels",
+									"builds-long-details", "builds-odd-names", "builds-refuses"}) {
 		SCOPED_TRACE(fault);
 		begin(LYING_WORKER);
 		mount({.backend = fault});
@@ -380,6 +386,7 @@ TEST_F(TestProgram, doesNotTrustTheWorker) {
 			EXPECT_EQ(0, error);
 			EXPECT_EQ("state: ready\nformat: opencl-c\nkernels: a?b??c\n", textOf(opened->path + "/build"));
 			EXPECT_EQ(std::string("a\0b", 3), textOf(opened->path + "/log"));
+			EXPECT_EQ("d", textOf(opened->path + "/kernels"));
 		} else if (name == "builds-refuses") {
 			EXPECT_EQ(ENOMEM, error);
 			EXPECT_EQ("state: failed\n", textOf(opened->path + "/build"));

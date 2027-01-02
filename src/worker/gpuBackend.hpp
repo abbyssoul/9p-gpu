@@ -76,6 +76,7 @@ struct BuildResult {
 	bool		isBuilt{false};
 	std::string log{};  //!< For people, also if it went well
 	std::string kernels{};  //!< Their names, with spaces between them
+	std::string details{};  //!< Lines as in the file "kernels", see docs/filesystem-spec.md, 3.7
 };
 
 /// A GPU, for one context. It can block, and need not be able to cancel anything: the process is killed instead.

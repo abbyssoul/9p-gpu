@@ -177,19 +177,20 @@ buildWith(std::string_view fault) noexcept {
 		if (request.kind == MessageKind::Build) {
 			auto	   report = BuildReport{.isBuilt = 1};
 			auto const text	  = std::string_view{"a\0ba\0b\n\x7F"
-												 "c",
-												 9};
+												 "cd",
+												 10};
 			if (fault == "other-flag") {
 				report.isBuilt = 2;
 			} else if (fault == "long-log") {
 				report.logSize = BuildReport::MaxLog + 1;
 			} else if (fault == "long-kernels") {
 				report.kernelsSize = ~0U;
-			} else if (fault == "reserved") {
-				report.reserved = 1;
+			} else if (fault == "long-details") {
+				report.detailsSize = BuildReport::MaxDetails + 1;
 			} else if (fault == "odd-names") {
 				report.logSize	   = 3;
 				report.kernelsSize = 6;
+				report.detailsSize = 1;
 			} else if (fault == "refuses") {
 				answer.status = ENOMEM;
 			} else {

@@ -1224,7 +1224,7 @@ class QueueTest(WorkerTest):
             self.assertEqual("ok 1\n", client.command(2, "prog"))
             self.assertEqual("ok 2\n", client.command(2, "prog"))
             self.assertEqual("error ENOSPC max-programs-per-context\n", client.command(2, "prog"))
-            self.assertEqual(["build", "log", "source"], self.list_of(client, "ctx", number, "prog", "1"))
+            self.assertEqual(["build", "kernels", "log", "source"], self.list_of(client, "ctx", number, "prog", "1"))
             client.open(6, "ctx", number, "prog", "1", "source", flags=os.O_WRONLY | os.O_TRUNC)
             client.write(6, b"kernel void fill(global uint* to, uint value) { to[get_global_id(0)] = value; }")
             client.open(7, "ctx", number, "prog", "1", "build", flags=os.O_RDWR)

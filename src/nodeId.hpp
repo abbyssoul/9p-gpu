@@ -53,7 +53,18 @@ enum class NodeKind : Solace::byte {
 	QueueSubmit,
 	QueueFence,
 	QueueEvents,
+	ProgKernels,  //!< Of a program too
 };
+
+constexpr bool
+isOfProgram(NodeKind kind) noexcept {
+	return (kind >= NodeKind::ProgRoot && kind <= NodeKind::ProgLog) || kind == NodeKind::ProgKernels;
+}
+
+constexpr bool
+isOfQueue(NodeKind kind) noexcept {
+	return kind >= NodeKind::QueueRoot && kind <= NodeKind::QueueEvents;
+}
 
 
 /**
@@ -74,7 +85,7 @@ struct NodeId {
 
 	/// Whether there can be such a file.
 	constexpr bool isValid() const noexcept {
-		if (kind < NodeKind::ShareRoot || kind > NodeKind::QueueEvents) {
+		if (kind < NodeKind::ShareRoot || kind > NodeKind::ProgKernels) {
 			return false;
 		}
 		if (kind < NodeKind::CtxRoot) {
@@ -83,10 +94,10 @@ struct NodeId {
 		if (context == 0 || context > MaxContext) {
 			return false;
 		}
-		if (kind >= NodeKind::QueueRoot) {  // The queue 0 is there from the start
+		if (isOfQueue(kind)) {  // The queue 0 is there from the start
 			return item <= MaxItem;
 		}
-		if (kind == NodeKind::MemBuf || (kind >= NodeKind::ProgRoot && kind <= NodeKind::ProgLog)) {
+		if (kind == NodeKind::MemBuf || isOfProgram(kind)) {
 			return item > 0 && item <= MaxItem;
 		}
 		return item == 0;

@@ -544,8 +544,9 @@ TEST_F(TestQueue, endsAtAnyMoment) {
 			}
 		});
 		// Longer if too little was accepted, as on a slow computer
-		auto const end = Clock::now() + std::chrono::microseconds{random() / 7 % (1500 + 20 * std::max(i - 150, 0))};
-		auto	   waiting = std::vector<Waiting>{};
+		auto const end =
+			Clock::now() + std::chrono::microseconds{random() / 7 % (1500 + 3000 * (static_cast<unsigned>(i) / 150))};
+		auto waiting = std::vector<Waiting>{};
 		while (Clock::now() < end) {
 			waiting.push_back(beginSync(context->submit));
 			takeReady(context->submit, 0ms);

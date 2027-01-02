@@ -433,6 +433,12 @@ MockBackend::build(ProgramId program, BuildFormat format, std::string_view sourc
 				result.log +=
 					"kernel " + std::string{name} + ": " + std::to_string(found->arguments.size()) + " arguments\n";
 				result.kernels += (result.kernels.empty() ? "" : " ") + std::string{name};
+				result.details += "kernel: " + std::string{name} + " 1024 1 0 0 0 0 0\n";
+				for (size_t i = 0; i < found->arguments.size(); ++i) {
+					auto const isValue = found->arguments[i] == 'v';
+					result.details += std::string{isValue ? "argument: private" : "argument: global"} + " none none x" +
+									  std::to_string(i) + (isValue ? " uint\n" : " uint*\n");
+				}
 			}
 		}
 		if (result.isBuilt && kernels.empty()) {
@@ -445,6 +451,7 @@ MockBackend::build(ProgramId program, BuildFormat format, std::string_view sourc
 		_programs.insert_or_assign(program, mv(kernels));
 	} else {
 		result.kernels.clear();
+		result.details.clear();
 		_programs.erase(program);
 	}
 

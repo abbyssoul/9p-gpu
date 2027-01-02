@@ -36,6 +36,7 @@ namespace gpud::worker {
 	X(clCreateCommandQueue)         \
 	X(clCreateContext)              \
 	X(clCreateKernel)               \
+	X(clCreateKernelsInProgram)     \
 	X(clCreateProgramWithSource)    \
 	X(clCreateSubBuffer)            \
 	X(clEnqueueBarrierWithWaitList) \

@@ -97,6 +97,8 @@ private:
 	template <typename T>
 	T deviceValue(cl_device_info what) const noexcept;
 
+	std::string describeKernels(cl_program program) const;
+
 	/// What an error comes to. It does not return if the device is lost.
 	Solace::Error fail(cl_int error) noexcept;
 

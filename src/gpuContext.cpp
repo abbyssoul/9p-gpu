@@ -1121,7 +1121,8 @@ GpuContext::parseReport(byte const* place) {
 	auto report = worker::BuildReport{};
 	std::memcpy(&report, place, sizeof(report));
 	auto const isPossible = report.isBuilt <= 1 && report.logSize <= worker::BuildReport::MaxLog &&
-							report.kernelsSize <= worker::BuildReport::MaxKernels && report.reserved == 0;
+							report.kernelsSize <= worker::BuildReport::MaxKernels &&
+							report.detailsSize <= worker::BuildReport::MaxDetails;
 
 	return isPossible ? Optional<worker::BuildReport>{report} : none;
 }
@@ -1154,6 +1155,7 @@ GpuContext::build(ProgramId program, BuildFormat format, StringView options) {
 	std::memcpy((*exchange).place(), &request, sizeof(request));
 	auto log	 = std::string{};
 	auto kernels = std::string{};
+	auto details = std::string{};
 	auto state	 = BuildState::Failed;
 	auto done =
 		(*exchange).ask(worker::MessageKind::Build, {program, 0, sizeof(request), (*exchange).placeOffset(), emptied});
@@ -1168,6 +1170,7 @@ GpuContext::build(ProgramId program, BuildFormat format, StringView options) {
 		try {
 			log.assign(text, (*report).logSize);
 			kernels.assign(text + (*report).logSize, (*report).kernelsSize);
+			details.assign(text + (*report).logSize + (*report).kernelsSize, (*report).detailsSize);
 			std::ranges::replace_if(
 				kernels, [](char c) noexcept { return c < ' ' || c == '\x7F'; }, '?');  // It is in a line of a file
 			state = (*report).isBuilt ? BuildState::Ready : BuildState::Failed;
@@ -1179,6 +1182,7 @@ GpuContext::build(ProgramId program, BuildFormat format, StringView options) {
 		found->state   = state;
 		found->log	   = mv(log);
 		found->kernels = mv(kernels);
+		found->details = mv(details);
 	}
 	if (!done) {
 		return done.moveError();
@@ -1242,6 +1246,15 @@ GpuContext::buildLog(ProgramId program) const {
 	auto const* const found = findProgram(program);
 
 	return found ? found->log : std::string{};
+}
+
+
+std::string
+GpuContext::describeKernels(ProgramId program) const {
+	auto const		  lock	= std::lock_guard{_mutex};
+	auto const* const found = findProgram(program);
+
+	return found && found->state == BuildState::Ready ? found->details : std::string{};
 }
 
 

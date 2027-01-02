@@ -117,7 +117,7 @@ enum class MessageKind : std::uint16_t {
 
 struct Message {
 	static constexpr std::uint32_t Magic   = 0x57475039;  //!< "9PGW"
-	static constexpr std::uint16_t Version = 4;
+	static constexpr std::uint16_t Version = 5;
 
 	std::uint32_t				 magic{Magic};
 	std::uint16_t				 version{Version};
@@ -191,18 +191,21 @@ struct BuildRequest {
 
 static_assert(std::is_trivially_copyable_v<BuildRequest>);
 
-/// What came of a build. Its log and then the names of its kernels, with spaces between them, come after it.
+/// What came of a build. After it come its log, the names of its kernels with spaces between them, and a description of
+/// them in lines.
 struct BuildReport {
 	static constexpr std::size_t MaxLog		= 64 * 1024;
 	static constexpr std::size_t MaxKernels = 16 * 1024;
+	static constexpr std::size_t MaxDetails = 64 * 1024;
 
 	std::uint32_t isBuilt{0};  //!< 1, or 0 if the compiler has refused the source
 	std::uint32_t logSize{0};
 	std::uint32_t kernelsSize{0};
-	std::uint32_t reserved{0};
+	std::uint32_t detailsSize{0};
 };
 
-static_assert(sizeof(BuildReport) + BuildReport::MaxLog + BuildReport::MaxKernels <= PlaceSize);
+static_assert(sizeof(BuildReport) + BuildReport::MaxLog + BuildReport::MaxKernels + BuildReport::MaxDetails <=
+			  PlaceSize);
 
 /// Whether its counts are possible, so that it is safe to look at the rest.
 constexpr bool

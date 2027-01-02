@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <format>
 #include <limits>
 #include <vector>
 
@@ -543,12 +544,93 @@ OpenClBackend::build(ProgramId program, BuildFormat format, std::string_view sou
 	_cl.clGetProgramInfo(made.get(), CL_PROGRAM_KERNEL_NAMES, namesSize, result.kernels.data(), nullptr);
 	result.kernels = toLine(mv(result.kernels));
 	std::ranges::replace(result.kernels, ';', ' ');
+	result.details = describeKernels(made.get());
 	result.isBuilt = true;
 
 	auto const lock = std::lock_guard{_programsMutex};
 	_programs.insert_or_assign(program, mv(made));
 
 	return Ok(mv(result));
+}
+
+
+/// What clients can not know without the compiler. Drivers need not know all of it, and then it is "none" or 0.
+std::string
+OpenClBackend::describeKernels(cl_program program) const {
+	auto count = cl_uint{0};
+	_cl.clCreateKernelsInProgram(program, 0, nullptr, &count);
+	auto kernels = std::vector<cl_kernel>(count, nullptr);
+	if (count == 0 || _cl.clCreateKernelsInProgram(program, count, kernels.data(), nullptr) != CL_SUCCESS) {
+		return {};
+	}
+
+	auto text = std::string{};
+	for (auto* const handle : kernels) {
+		auto const kernel  = ClKernel{handle, ClReleaser{&_cl}};
+		auto const ofGroup = [&]<typename T>(cl_kernel_work_group_info what, T value) {
+			return _cl.clGetKernelWorkGroupInfo(handle, _device, what, sizeof(value), &value, nullptr) == CL_SUCCESS
+					   ? value
+					   : T{};
+		};
+		auto const ofArgument = [&](cl_uint index, cl_kernel_arg_info what) {
+			auto size = size_t{0};
+			if (_cl.clGetKernelArgInfo(handle, index, what, 0, nullptr, &size) != CL_SUCCESS) {
+				return std::string{};
+			}
+			auto value = std::string(size, '\0');
+			_cl.clGetKernelArgInfo(handle, index, what, size, value.data(), nullptr);
+			return toLine(mv(value));
+		};
+
+		auto nameSize = size_t{0};
+		_cl.clGetKernelInfo(handle, CL_KERNEL_FUNCTION_NAME, 0, nullptr, &nameSize);
+		auto name = std::string(nameSize, '\0');
+		_cl.clGetKernelInfo(handle, CL_KERNEL_FUNCTION_NAME, nameSize, name.data(), nullptr);
+		auto argumentCount = cl_uint{0};
+		_cl.clGetKernelInfo(handle, CL_KERNEL_NUM_ARGS, sizeof(argumentCount), &argumentCount, nullptr);
+		auto const required = ofGroup(CL_KERNEL_COMPILE_WORK_GROUP_SIZE, std::array<size_t, 3>{});
+		text += std::format("kernel: {} {} {} {} {} {} {} {}\n", toLine(mv(name)),
+							ofGroup(CL_KERNEL_WORK_GROUP_SIZE, size_t{0}),
+							ofGroup(CL_KERNEL_PREFERRED_WORK_GROUP_SIZE_MULTIPLE, size_t{0}),
+							ofGroup(CL_KERNEL_LOCAL_MEM_SIZE, cl_ulong{0}),
+							ofGroup(CL_KERNEL_PRIVATE_MEM_SIZE, cl_ulong{0}), required[0], required[1], required[2]);
+
+		for (auto i = cl_uint{0}; i < argumentCount; ++i) {
+			auto	   space   = cl_kernel_arg_address_qualifier{0};
+			auto const isKnown = _cl.clGetKernelArgInfo(handle, i, CL_KERNEL_ARG_ADDRESS_QUALIFIER, sizeof(space),
+														&space, nullptr) == CL_SUCCESS;
+			auto	   access  = cl_kernel_arg_access_qualifier{CL_KERNEL_ARG_ACCESS_NONE};
+			_cl.clGetKernelArgInfo(handle, i, CL_KERNEL_ARG_ACCESS_QUALIFIER, sizeof(access), &access, nullptr);
+			auto qualifiers = cl_kernel_arg_type_qualifier{CL_KERNEL_ARG_TYPE_NONE};
+			_cl.clGetKernelArgInfo(handle, i, CL_KERNEL_ARG_TYPE_QUALIFIER, sizeof(qualifiers), &qualifiers, nullptr);
+			auto words = std::string{};
+			for (auto const& [bit, word] : std::initializer_list<std::pair<cl_kernel_arg_type_qualifier, char const*>>{
+					 {CL_KERNEL_ARG_TYPE_CONST, "const"},
+					 {CL_KERNEL_ARG_TYPE_RESTRICT, "restrict"},
+					 {CL_KERNEL_ARG_TYPE_VOLATILE, "volatile"},
+				 }) {
+				if ((qualifiers & bit) != 0) {
+					words += (words.empty() ? "" : ",") + std::string{word};
+				}
+			}
+			auto const argument = ofArgument(i, CL_KERNEL_ARG_NAME);
+			auto const type		= ofArgument(i, CL_KERNEL_ARG_TYPE_NAME);
+			text += std::format("argument: {} {} {} {} {}\n",
+								!isKnown								  ? "none"
+								: space == CL_KERNEL_ARG_ADDRESS_GLOBAL	  ? "global"
+								: space == CL_KERNEL_ARG_ADDRESS_CONSTANT ? "constant"
+								: space == CL_KERNEL_ARG_ADDRESS_LOCAL	  ? "local"
+																		  : "private",
+								access == CL_KERNEL_ARG_ACCESS_READ_ONLY	? "read_only"
+								: access == CL_KERNEL_ARG_ACCESS_WRITE_ONLY ? "write_only"
+								: access == CL_KERNEL_ARG_ACCESS_READ_WRITE ? "read_write"
+																			: "none",
+								words.empty() ? "none" : words, argument.empty() ? "none" : argument,
+								type.empty() ? "none" : type);
+		}
+	}
+
+	return text;
 }
 
 

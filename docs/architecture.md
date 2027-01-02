@@ -224,7 +224,8 @@ so that value must never be used:
                      7 CtxRoot      8 CtxCtl      9 CtxStatus   10 MemDir       11 MemBuf      12 ProgDir
                     13 ProgRoot    14 ProgSource 15 ProgBuild   16 ProgLog      17 QueueDir    18 QueueRoot
                     19 QueueCtl    20 QueueSubmit 21 QueueFence 22 QueueEvents
-                     0 is never used, 23 to 31 are reserved
+                    23 ProgKernels
+                     0 is never used, 24 to 31 are reserved
 [50..25]  26 bits  Context id, from 1, or 0 for nodes of the share
 [24.. 0]  25 bits  Buffer, program or queue id, or 0 if the kind has none
 ```

@@ -352,6 +352,18 @@ class OpenClTest(gpud.WorkerTest):
                               "-DN=41 -cl-fast-relaxed-math")
         state = context.client.read_text(*context.path, "prog", two, "build")
         self.assertRegex(state, "^state: ready\nformat: opencl-c\nkernels: (one two|two one)\n$")
+        kernels = context.client.read_text(*context.path, "prog", two, "kernels").splitlines()
+        self.assertRegex(kernels[0], r"^kernel: (one|two) [1-9]\d* [1-9]\d* \d+ \d+ 0 0 0$")
+        self.assertEqual("argument: global none none a uint*", kernels[1])
+        self.assertEqual(4, len(kernels))
+        many = context.program("""kernel __attribute__((reqd_work_group_size(4, 2, 1)))
+            void many(constant float* c, local int4* l, const global short* restrict g, float4 v, ulong u) { l[0] = g[0]; }""")
+        lines = context.client.read_text(*context.path, "prog", many, "kernels").splitlines()
+        self.assertRegex(lines[0], r"^kernel: many \d+ \d+ \d+ \d+ 4 2 1$")
+        self.assertEqual(["constant none const c float*", "local none none l int4*", "global none const,restrict g short*",
+                          "private none none v float4", "private none none u ulong"],
+                         [line.removeprefix("argument: ").replace("constant none none", "constant none const")
+                          for line in lines[1:]])
         buffer = context.buffer(8)
         context.run(f"{two} one 1 --args buf:{buffer}")
         context.run(f"{two} two 1 --args buf:{buffer}")

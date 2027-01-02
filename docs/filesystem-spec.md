@@ -49,7 +49,8 @@ exposed by `9p-gpud` via `libapsio` and `libkasofs`.
         │   └── <pid>/              (0555 dir)  Program directory
         │       ├── source          (0666 file) Program bytes (OpenCL C text or SPIR-V binary)
         │       ├── build           (0666 file) Write build spec to compile; read build status
-        │       └── log             (0444 file) Compiler diagnostics and kernel/argument reflection
+        │       ├── log             (0444 file) Compiler diagnostics
+        │       └── kernels         (0444 file) Its kernels with their arguments, for programs
         └── queue/                  (0555 dir)  Execution command queues (queue `0` created with context)
             └── <qid>/              (0555 dir)  Queue directory
                 ├── ctl             (0666 file) Text queue control & simple debug dispatch
@@ -308,6 +309,16 @@ Their work has one dimension. If it goes past the end of a buffer, they are refu
      kernels: vec_add saxpy
      ```
 3. **`log` (0444):** what the compiler said at the last build, 64 KiB at most. What is longer loses its end.
+4. **`kernels` (0444):** what only the compiler knows, for programs. It is empty unless the program is ready, and has 64 KiB at most. Each kernel has a line, and after it one for
+   each argument:
+   ```text
+   kernel: vec_add 256 32 0 0 0 0 0
+   argument: global none const a float*
+   argument: private none none n uint
+   ```
+   - After the name: the largest work-group, the multiple of it that is best, bytes of local and of private memory, and the three sizes of `reqd_work_group_size`, or zeros.
+   - Of an argument: its address space (`global`, `constant`, `local`, `private`), its access if it is an image, `const`, `restrict` and `volatile` with commas between them, its
+     name, and its type, which can have spaces. What the driver does not tell is `none`.
 
 ### 3.8 `ctx/<cid>/queue/<qid>/` — Command Submission & Synchronization
 

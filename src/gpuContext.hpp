@@ -278,6 +278,9 @@ public:
 	std::string describeBuild(ProgramId program) const;
 	std::string buildLog(ProgramId program) const;
 
+	/// Text of the file "kernels", see docs/filesystem-spec.md, 3.7. Empty if it is not built.
+	std::string describeKernels(ProgramId program) const;
+
 	/// Nothing can be run in this queue from now on, until it is reset. Only the first error counts.
 	void breakQueue(QueueId queue, Solace::int32 error) noexcept;
 
@@ -357,6 +360,7 @@ private:
 		Solace::uint64 emptied{0};  //!< How often its source was
 		std::string	   log{};
 		std::string	   kernels{};
+		std::string	   details{};  //!< More of them, in lines
 	};
 
 	/// A batch that the worker has accepted.

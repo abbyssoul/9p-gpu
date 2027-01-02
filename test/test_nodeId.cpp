@@ -41,17 +41,18 @@ struct Row {
 };
 
 constexpr auto Table = std::to_array<Row>({
-	{NodeKind::ShareRoot, 1, false, false},	   {NodeKind::Version, 2, false, false},
-	{NodeKind::Info, 3, false, false},		   {NodeKind::Stats, 4, false, false},
-	{NodeKind::Clone, 5, false, false},		   {NodeKind::CtxDir, 6, false, false},
-	{NodeKind::CtxRoot, 7, true, false},	   {NodeKind::CtxCtl, 8, true, false},
-	{NodeKind::CtxStatus, 9, true, false},	   {NodeKind::MemDir, 10, true, false},
-	{NodeKind::MemBuf, 11, true, true, 1},	   {NodeKind::ProgDir, 12, true, false},
-	{NodeKind::ProgRoot, 13, true, true, 1},   {NodeKind::ProgSource, 14, true, true, 1},
-	{NodeKind::ProgBuild, 15, true, true, 1},  {NodeKind::ProgLog, 16, true, true, 1},
-	{NodeKind::QueueDir, 17, true, false},	   {NodeKind::QueueRoot, 18, true, true, 0},
-	{NodeKind::QueueCtl, 19, true, true, 0},   {NodeKind::QueueSubmit, 20, true, true, 0},
-	{NodeKind::QueueFence, 21, true, true, 0}, {NodeKind::QueueEvents, 22, true, true, 0},
+	{NodeKind::ShareRoot, 1, false, false},		{NodeKind::Version, 2, false, false},
+	{NodeKind::Info, 3, false, false},			{NodeKind::Stats, 4, false, false},
+	{NodeKind::Clone, 5, false, false},			{NodeKind::CtxDir, 6, false, false},
+	{NodeKind::CtxRoot, 7, true, false},		{NodeKind::CtxCtl, 8, true, false},
+	{NodeKind::CtxStatus, 9, true, false},		{NodeKind::MemDir, 10, true, false},
+	{NodeKind::MemBuf, 11, true, true, 1},		{NodeKind::ProgDir, 12, true, false},
+	{NodeKind::ProgRoot, 13, true, true, 1},	{NodeKind::ProgSource, 14, true, true, 1},
+	{NodeKind::ProgBuild, 15, true, true, 1},	{NodeKind::ProgLog, 16, true, true, 1},
+	{NodeKind::QueueDir, 17, true, false},		{NodeKind::QueueRoot, 18, true, true, 0},
+	{NodeKind::QueueCtl, 19, true, true, 0},	{NodeKind::QueueSubmit, 20, true, true, 0},
+	{NodeKind::QueueFence, 21, true, true, 0},	{NodeKind::QueueEvents, 22, true, true, 0},
+	{NodeKind::ProgKernels, 23, true, true, 1},
 });
 
 static_assert(NodeId{NodeKind::MemBuf, 2, 3}.toFileId() == (11ULL << 51 | 2ULL << 25 | 3));
@@ -89,7 +90,7 @@ TEST(TestNodeId, isDifferentForAllFiles) {
 		}
 	}
 	EXPECT_EQ(count, all.size());
-	EXPECT_EQ(6U + 3U * (6 + 5 * 3 + 5 * 4), count) << "This did not test all";
+	EXPECT_EQ(6U + 3U * (6 + 6 * 3 + 5 * 4), count) << "This did not test all";
 }
 
 
