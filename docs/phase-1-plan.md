@@ -1,6 +1,7 @@
 # Plan for Phase 1: Thin Slice with `MockBackend`
 
-**Status:** accepted, January 2027, with all [decisions](#decisions). **Steps 1, [2](phase-1-step-2.md), [3](phase-1-step-3.md) and [4](phase-1-step-4.md) are done.** It says how to do
+**Status:** accepted, January 2027, with all [decisions](#decisions). **Steps 1, [2](phase-1-step-2.md), [3](phase-1-step-3.md),
+[4](phase-1-step-4.md) and [5](phase-1-step-5.md) are done.** It says how to do
 [Phase 1 of the roadmap](roadmap.md#phase-1--thin-slice-with-mockbackend).
 Steps 1 to 3 are planned in detail, and the others only as far as they can be now.
 
@@ -135,6 +136,8 @@ Its details are in [a document of their own](phase-1-step-5.md).
 and after the end of a command, `Tflush`, more waits than threads, and a context that is lost while others wait for it.
 
 ### 6. Exit criteria
+
+Its details are in [a document of their own](phase-1-step-6.md).
 
 The [walkthrough](filesystem-spec.md#5-end-to-end-shell-walkthrough) without the compiler steps, as a script in the virtual machine.
 The scenarios of the roadmap once more against the whole daemon: clients that are gone, `hang`, `crash`, and `SIGTERM`. Then the
