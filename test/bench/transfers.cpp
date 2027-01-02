@@ -14,7 +14,7 @@
  *  limitations under the License.
  */
 /*******************************************************************************
- * 9p-gpud: speed of transfers between the daemon's threads and a worker, without 9P
+ * 9p-gpud: speed of transfers and commands between the daemon's threads and a worker, without 9P
  *	@file		test/bench/transfers.cpp
  ******************************************************************************/
 #include "supervisor.hpp"
@@ -29,6 +29,7 @@
 #include <format>
 #include <iostream>
 #include <memory>
+#include <semaphore>
 #include <string>
 #include <thread>
 #include <vector>
@@ -107,6 +108,50 @@ measure(GpuContext& context, BufferId buffer, std::vector<Bytes> const& contents
 							 done * static_cast<double>(size) / seconds / static_cast<double>(MiB));
 }
 
+/// Counts the commands that are under way.
+struct Commands final : public ContextObserver {
+	void onStarted(GpuContext&) noexcept override {}
+	void onFinished(GpuContext&, CommandResult const& result) noexcept override {
+		if (result.status != 0) {
+			hasFailed = true;
+		}
+		places.release();
+	}
+
+	static constexpr auto Most = std::ptrdiff_t{worker::MaxCommands};
+
+	std::counting_semaphore<Most> places{Most};
+	std::atomic<bool>			  hasFailed{false};
+};
+
+/// Run a kernel with nearly nothing to do for a while, with some of them under way.
+void
+measureCommands(GpuContext& context, Commands& commands, KernelRun const& kernel, std::ptrdiff_t atOnce) {
+	for (auto i = atOnce; i < Commands::Most; ++i) {
+		commands.places.acquire();
+	}
+	auto	   count = uint64{0};
+	auto const began = Clock::now();
+	while (Clock::now() - began < TimeOfEach) {
+		commands.places.acquire();
+		if (auto accepted = context.run(kernel, 0); !accepted) {
+			fail("run", accepted.getError());
+		}
+		++count;
+	}
+	for (auto i = std::ptrdiff_t{0}; i < atOnce; ++i) {  // Until the last one is done
+		commands.places.acquire();
+	}
+	auto const seconds = std::chrono::duration<double>(Clock::now() - began).count();
+	commands.places.release(Commands::Most);
+	if (commands.hasFailed) {
+		std::cerr << "A command has failed\n";
+		std::exit(EXIT_FAILURE);
+	}
+	std::cout << std::format("kernel, {:2} at once: {:8.1f} us each\n", atOnce,
+							 seconds * 1e6 / static_cast<double>(count));
+}
+
 }  // anonymous namespace
 
 
@@ -125,11 +170,13 @@ main(int argc, char const* argv[]) {
 	if (!supervisor) {
 		fail("supervisor", supervisor.getError());
 	}
-	auto const size	 = MostThreads * PartSize;
-	auto const quota = std::make_shared<ShareQuota>(1, size);
-	auto	   made	 = (*supervisor)
-						   ->makeContext({.backend = backend.c_str(), .device = device, .sharedBytes = 32 * MiB},
-										 ShareQuota::takePlace(quota).move());
+	auto const size		= MostThreads * PartSize;
+	auto const quota	= std::make_shared<ShareQuota>(1, size);
+	auto const commands = std::make_shared<Commands>();
+	auto	   made =
+		(*supervisor)
+			->makeContext({.backend = backend.c_str(), .device = device, .sharedBytes = 32 * MiB, .observer = commands},
+						  ShareQuota::takePlace(quota).move());
 	if (!made) {
 		fail("context", made.getError());
 	}
@@ -156,6 +203,13 @@ main(int argc, char const* argv[]) {
 			measure(*context, *buffer, contents, true, bytes, threads);
 			measure(*context, *buffer, contents, false, bytes, threads);
 		}
+	}
+
+	auto fill		  = KernelRun{.nameSize = 4, .argumentCount = 2, .global = {1}, .name = {'f', 'i', 'l', 'l'}};
+	fill.arguments[0] = {.kind = KernelArgument::Kind::Buffer, .value = *buffer};
+	fill.arguments[1] = {.kind = KernelArgument::Kind::Value, .size = 4, .value = 77};
+	for (auto const atOnce : {1, 8, 64}) {
+		measureCommands(*context, *commands, fill, atOnce);
 	}
 	context->end(EndReason::Closed);
 

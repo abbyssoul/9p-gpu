@@ -19,8 +19,10 @@ It has to be root to mount, so run.sh runs it in a virtual machine. The daemon a
   NINEP_GPUD=path  the daemon to test. Required.
 """
 
+import array
 import errno
 import os
+import shutil
 import signal
 import stat
 import subprocess
@@ -33,6 +35,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../
 import test_9p_gpud as gpud  # noqa: E402  pylint: disable=wrong-import-position
 
 SOON = 0.5  # Seconds. Far less than the 1 s that a slow worker takes
+KERNEL_TIMEOUT = 2000
 
 
 class MountTest(gpud.WorkerTest):
@@ -41,7 +44,7 @@ class MountTest(gpud.WorkerTest):
         self.assertEqual(0, os.getuid(), "only root can mount")
         self.mount_point = os.path.join(self.directory, "mount")
         os.mkdir(self.mount_point)
-        self.daemon = self.start_daemon(self.default_config(), program=self.program)
+        self.daemon = self.start_daemon(self.default_config(f"kernel-timeout-ms: {KERNEL_TIMEOUT}\n"), program=self.program)
         self.addCleanup(self.ends_well)
         self.mount()
 
@@ -386,6 +389,212 @@ fails(lambda: os.pread(g, 10, 0), errno.ECANCELED)
         reader.wait(SOON)
         self.nothing_is_left()
 
+    def test_walkthrough(self):
+        """That of docs/filesystem-spec.md, without what it compiles."""
+        directory = os.path.join(self.directory, "data")
+        os.mkdir(directory)
+        os.chmod(directory, 0o777)
+        a, b = (array.array("f", (i % size for i in range(1048576))) for size in (1000, 7))
+        for name, values in (("a.bin", a), ("b.bin", b)):
+            with open(os.path.join(directory, name), "wb") as f:
+                f.write(values.tobytes())
+            os.chmod(os.path.join(directory, name), 0o644)
+        for shell in ("bash", "dash"):
+            with self.subTest(shell=shell):
+                self.shell(f"""
+                    mnt=$PWD; cd {directory}; rm -f c.bin
+                    exec 3< "$mnt/clone"; read -r cid <&3; ctx="$mnt/ctx/$cid"
+                    exec 4<> "$ctx/ctl"
+                    ask() {{ printf '%s\\n' "$1" >&4; read -r is value <&4; [ "$is" = ok ] || {{ echo "$1: $value" >&2; exit 1; }}; }}
+                    ask 'alloc 4194304'; buf_a=$value
+                    ask 'alloc 4194304'; buf_b=$value
+                    ask 'alloc 4194304'; buf_c=$value
+                    cp a.bin "$ctx/mem/$buf_a"
+                    cp b.bin "$ctx/mem/$buf_b"
+                    printf 'dispatch 0 vec_add 1048576 --args buf:%s buf:%s buf:%s\\n' "$buf_a" "$buf_b" "$buf_c" > "$ctx/queue/0/ctl"
+                    dd if=/dev/null of="$ctx/queue/0/submit" conv=notrunc,fsync status=none || cat "$ctx/status"
+                    cp "$ctx/mem/$buf_c" c.bin
+                    exec 4>&-
+                    exec 3<&-""", shell)
+                with open(os.path.join(directory, "c.bin"), "rb") as f:
+                    self.assertTrue(array.array("f", (x + y for x, y in zip(a, b))).tobytes() == f.read())
+        self.nothing_is_left()
+
+    def test_ways_to_wait(self):
+        """"sync FILE" of uutils is not here, as it does not wait. That of GNU does."""
+        submit = "of=$Q/submit conv=notrunc,fsync"
+        ways = {"dd": f"dd if=/dev/null {submit} status=none", "gnudd": f"gnudd if=/dev/null {submit} status=none",
+                "busybox": f"busybox dd if=/dev/null {submit} 2>/dev/null", "gnusync": "gnusync $Q/submit",
+                "python3": "python3 -c 'import os, sys; os.fsync(os.open(sys.argv[1], os.O_WRONLY))' $Q/submit",
+                "printf": "printf 'dispatch 0 sleep_ms 1 --args u32:0\\n' | "
+                          "dd of=$Q/ctl bs=4k conv=notrunc,fsync status=none"}
+        tried = []
+        for program, way in ways.items():
+            if program != "printf" and not shutil.which(program):
+                continue
+            tried.append(program)
+            with self.subTest(way=way):
+                begin = time.monotonic()
+                self.shell(f"""exec 3<clone; read c <&3; Q=ctx/$c/queue/0
+                               echo 'dispatch 0 sleep_ms 1 --args u32:700' > $Q/ctl; {way}""")
+                self.assertGreaterEqual(time.monotonic() - begin, 0.7)
+        self.assertGreaterEqual(len(tried), 3, tried)
+        self.nothing_is_left()
+
+    def test_dispatch_that_is_refused(self):
+        wait = "dd if=/dev/null of=$Q/submit conv=notrunc,fsync status=none 2>/dev/null; echo $?"
+        for shell in ("bash", "dash"):
+            with self.subTest(shell=shell):
+                out = self.shell(f"""
+                    exec 3<clone; read c <&3; Q=ctx/$c/queue/0
+                    good() {{ (echo 'dispatch 0 sleep_ms 1 --args u32:1' > $Q/ctl) 2>/dev/null; echo $?; }}
+                    good; (echo 'dispatch 0 nothing 1' > $Q/ctl) 2>/dev/null; echo $?
+                    good; {wait}; grep ^last ctx/$c/status
+                    echo reset > $Q/ctl; good; {wait}
+                    exec 4<>$Q/ctl; echo 'dispatch 0 nothing 1' >&4; read a <&4; echo "$a"; {wait}
+                    printf 'dispatch 0 nothing 1\\n' | dd of=$Q/ctl bs=4k conv=notrunc,fsync status=none 2>/dev/null; echo $?
+                    """, shell)
+                self.assertEqual("0\n1\n1\n1\nlast-error: ENOENT there is no such kernel\n0\n0\n"
+                                 "error ENOENT there is no such kernel\n0\n1\n", out)
+        self.nothing_is_left()
+
+    def test_dispatch_in_parts(self):
+        """bash and dd divide what is long. Linux sends each part as it gets it, and none of them may run."""
+        arguments = " ".join(["u32:1000000"] * 128)
+        res = self.python(f"""
+import subprocess
+clone = os.open("clone", os.O_RDONLY)
+queue = "ctx/" + os.read(clone, 100).decode().strip() + "/queue/0/ctl"
+ctl = os.open(queue, os.O_RDWR)
+def command(text):
+    os.write(ctl, text)
+    os.fstat(ctl)
+    return os.read(ctl, 300)
+text = b"dispatch 0 sleep_ms 1 --args {arguments}\\n"
+for end in range(40, 60):
+    assert command(text[:end]).startswith(b"error EINVAL dispatch has to end with a newline"), end
+assert command(text).startswith(b"error EINVAL the kernel does not take"), "128 arguments are possible"
+# 512 bytes are a complete command, but for the newline
+one = b"dispatch 0 sleep_ms 1" + b" " * (512 - 21 - 15) + b"--args u32:1000" + b"00\\n"
+assert one[:512].endswith(b"u32:1000"), one
+done = subprocess.run(["dd", "of=" + queue, "conv=notrunc", "status=none"], input=one, stderr=subprocess.PIPE)
+assert done.returncode == 1, done
+assert command(b"reset") == b"ok 1\\n", "a part has run"
+done = subprocess.run(["dd", "of=" + queue, "bs=4k", "conv=notrunc", "status=none"], input=one.replace(b"100000", b"1"))
+assert done.returncode == 0
+assert command(b"reset") == b"ok 2\\n"
+""")
+        self.assertEqual((0, ""), (res.returncode, res.stderr))
+
+    def test_killed_during_fsync(self):
+        """A signal that ends a program ends its wait. One that it handles does not. That is Linux."""
+        holder = self.background(["bash", "-c", "exec 3<clone; read c <&3; echo $c; read"])
+        self.assertEqual("1\n", holder.stdout.readline())
+        for how in (signal.SIGKILL, signal.SIGINT, signal.SIGTERM):
+            with self.subTest(how=how):
+                self.shell("echo 'dispatch 0 sleep_ms 1 --args u32:900' > ctx/1/queue/0/ctl")
+                begin = time.monotonic()
+                program = self.background(["dd", "if=/dev/null", "of=ctx/1/queue/0/submit", "conv=notrunc,fsync"])
+                time.sleep(0.2)
+                self.assertIsNone(program.poll())
+                program.send_signal(how)
+                program.wait(gpud.DEADLINE)
+                self.assertLess(time.monotonic() - begin, SOON)
+                self.shell("dd if=/dev/null of=ctx/1/queue/0/submit conv=notrunc,fsync status=none")
+                self.assertGreaterEqual(time.monotonic() - begin, 0.85)
+
+        # While one waits, Linux lets nobody else wait with the same file, and that one can not even be killed
+        begin = time.monotonic()
+        self.shell("echo 'dispatch 0 sleep_ms 1 --args u32:900' > ctx/1/queue/0/ctl")
+        fsync = [sys.executable, "-c", "import os, sys; os.fsync(os.open(sys.argv[1], os.O_WRONLY))"]
+        first = self.background([*fsync, "ctx/1/queue/0/submit"])
+        time.sleep(0.2)
+        second = self.background([*fsync, "ctx/1/queue/0/submit"])
+        time.sleep(0.2)
+        second.kill()
+        time.sleep(0.1)
+        self.assertIsNone(second.poll(), "this got better: correct the documents")
+        self.shell("echo 'dispatch 0 sleep_ms 1 --args u32:0' > ctx/1/queue/0/ctl; cat ctx/1/status")
+        self.assertLess(time.monotonic() - begin, 0.85, "others are not delayed")
+        first.send_signal(signal.SIGINT)  # Python handles it, and so the wait goes on
+        time.sleep(0.05)
+        self.assertIsNone(first.poll(), "this got better: correct the documents")
+        self.assertEqual(-signal.SIGINT, first.wait(gpud.DEADLINE))
+        self.assertGreaterEqual(time.monotonic() - begin, 0.9)
+        second.wait(SOON)
+        holder.communicate("\n", timeout=gpud.DEADLINE)
+        self.nothing_is_left()
+
+    def test_many_fsync_at_once(self):
+        res = self.python("""
+import threading, time
+clone = os.open("clone", os.O_RDONLY)
+queue = "ctx/" + os.read(clone, 100).decode().strip() + "/queue/0/"
+ctl = os.open(queue + "ctl", os.O_RDWR)
+begin = time.monotonic()
+os.write(ctl, b"dispatch 0 sleep_ms 1 --args u32:500\\n")
+done = []
+def wait(file):
+    os.fsync(file)
+    done.append(time.monotonic() - begin)
+files = [os.open(queue + "submit", os.O_WRONLY) for _ in range(100)]
+threads = [threading.Thread(target=wait, args=(file,)) for file in files]
+for thread in threads:
+    thread.start()
+for thread in threads:
+    thread.join()
+assert len(done) == 100 and min(done) >= 0.5, done
+
+# That of ctl waits too, and meanwhile nobody can write to this file. That is Linux
+del done[:]
+begin = time.monotonic()
+os.write(ctl, b"dispatch 0 sleep_ms 1 --args u32:500\\n")
+thread = threading.Thread(target=wait, args=(ctl,))
+thread.start()
+time.sleep(0.1)
+other = os.open(queue + "ctl", os.O_WRONLY)
+assert os.write(other, b"dispatch 0 sleep_ms 1 --args u32:0\\n") == 35
+assert time.monotonic() - begin >= 0.5, "this got better: correct the documents"
+thread.join()
+assert done[0] >= 0.5, done
+""")
+        self.assertEqual((0, ""), (res.returncode, res.stderr))
+
+    def test_context_that_ends_during_fsync(self):
+        res = self.python(f"""
+import threading, time
+def sync(file):
+    try:
+        os.fsync(file)
+    except OSError as error:
+        return error.errno
+    return 0
+for what, expected in (("destroy", errno.ECANCELED), ("crash", errno.EIO), ("hang", errno.EIO)):
+    clone = os.open("clone", os.O_RDONLY)
+    name = "ctx/" + os.read(clone, 100).decode().strip()
+    submit = os.open(name + "/queue/0/submit", os.O_WRONLY)
+    with open(name + "/queue/0/ctl", "wb", buffering=0) as ctl:
+        ctl.write(b"dispatch 0 sleep_ms 1 --args u32:100\\n")
+        ctl.write(b"dispatch 0 crash 1\\n" if what == "crash" else b"dispatch 0 hang 1\\n")
+    results = []
+    begin = time.monotonic()
+    thread = threading.Thread(target=lambda: results.append(sync(submit)))
+    thread.start()
+    time.sleep(0.05)
+    assert results == []
+    if what == "destroy":
+        with open(name + "/ctl", "wb", buffering=0) as ctl:
+            ctl.write(b"destroy")
+    thread.join()
+    elapsed = time.monotonic() - begin
+    assert results == [expected], (what, results)
+    assert elapsed < 0.5 if what != "hang" else {KERNEL_TIMEOUT} / 1000 <= elapsed < {KERNEL_TIMEOUT} / 1000 + 1, (what, elapsed)
+    assert sync(submit) == expected
+    os.close(clone)
+""")
+        self.assertEqual((0, ""), (res.returncode, res.stderr))
+        self.nothing_is_left()
+
     def test_refuses_everything_else(self):
         for command in (["mkdir", "x"], ["touch", "x"], ["rm", "-f", "version"], ["mv", "info", "x"],
                         ["ln", "info", "x"], ["ln", "-s", "info", "x"], ["chmod", "600", "clone"], ["rmdir", "ctx"]):
@@ -463,6 +672,10 @@ fails(lambda: os.pread(g, 10, 0), errno.ECANCELED)
             status = os.stat(os.path.join(self.mount_point, name))
             self.assertEqual((kind | mode, gpud.USER.pw_uid, 0 if kind == stat.S_IFREG else status.st_size),
                              (status.st_mode, status.st_uid, status.st_size), name)
+        found = self.shell("exec 3<clone; read c <&3; cd ctx/$c/queue; stat -c '%n %a %F %s' . 0 0/*")
+        self.assertEqual([". 550 directory", "0 550 directory", "0/ctl 660 regular empty file 0",
+                          "0/submit 220 regular empty file 0"],
+                         [line if "file" in line else line.rsplit(" ", 1)[0] for line in found.splitlines()])
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 # Step 5 of Phase 1: The Queue
 
-**Status:** accepted, January 2027, with all [decisions](#decisions). [Parts 1 and 2](#order-of-work) are built. It has the details for
+**Status:** accepted, January 2027, with all [decisions](#decisions). **All [parts](#order-of-work) are built.** It has the details for
 [step 5 of the plan](phase-1-plan.md#5-queue0).
 
 **Result:** `ctx/<cid>/queue/0/`: a shell starts a built-in kernel with one line of text, and waits for its end without a thread of the daemon.
@@ -163,7 +163,22 @@ start of a context work already.
   with transfers meanwhile, a client that leaves while it waits, and `SIGTERM`. `kernel-timeout-ms` from the configuration.
 - **In the virtual machine:** each line of [what Linux does](#what-linux-does), but for `sync` of uutils, which is not ours to test.
 - AddressSanitizer, ThreadSanitizer, and faults on purpose with a control run, as before.
-- **Speed:** `make bench` gets a `dispatch` with its `fsync`. The throwaway server took 130 to 150 µs for `dispatch`, its reply, and `fsync` through the mount.
+- **Speed:** `make bench` measures a `dispatch` with its `fsync`, see [Measured](#measured).
+
+## Measured
+
+With `make bench`, the release build, and a kernel that sets one number, on a desktop computer that did other work too. So these are rough.
+
+| | |
+| --- | --- |
+| `GpuContext::run` and the end of the command, one after the other | 40 to 170 µs |
+| The same, with up to 64 under way | 55 to 85 µs each, as each waits until the worker has accepted it |
+| Unix socket: `fsync` with nothing to wait for | 30 to 40 µs |
+| Unix socket: `dispatch` and `fsync`, sent together | 120 to 200 µs |
+| Unix socket: 8 `dispatch` and one `fsync`, sent together | 215 to 360 µs for all |
+| Mount in the virtual machine: `dispatch`, its reply, and `fsync` | 130 to 150 µs, with the throwaway server |
+
+What costs is that each `dispatch` waits for the worker. Binary batches in Phase 2 have many commands in one request.
 
 ## Order of work
 
@@ -171,10 +186,14 @@ Each is a commit with its tests:
 
 1. **Below the files** *(done)*: the parser, numbers and words of `run`, and `kernel-timeout-ms`. Of 33 faults that were caused on purpose, 32
    were noticed, two of them only after better tests. The last one changes nothing: if the daemon does not look whether a buffer exists, the worker
-   does. That transfers get 10 s more than a command is not tested yet: that needs a kernel that hangs in the daemon, in part 3.
+   does.
 2. **The files and waits** *(done)*, with the tests in C++. Of 36 faults that were caused on purpose, 31 were noticed at first, and all after better tests.
    One of them has a kernel that gets more work if a wait came too late, and less if it was too early, so that thousands of waits begin when the command
    ends: a fixed delay missed that moment with ThreadSanitizer. The mock refuses kernels that read a `wo` buffer, or write to a `ro` one.
-3. **Whole daemon:** the Python client, the mount, and the benchmark.
+3. **Whole daemon** *(done)*: the Python client, the mount, and the benchmark. Of 5 faults that were caused on purpose in the daemon, 4 were noticed at
+   first, and all after a better test: one had sent the slow kernel before the `fsync` that should wait for it, and not together with it.
+   Ten runs at once with AddressSanitizer then found a mistake of part 2 that no other test had: when a request is given up, the supervisor could still
+   find its wait in a list after `~CommandWait`, and write to it. So what the supervisor uses is in `ContextWait` now, whose destructor takes it out of the
+   list. UBSan had only printed such errors, and now they end the test.
 
 **Stop if** an `fsync` needs a thread while it waits, or if the supervisor has to allocate or wait to end one.

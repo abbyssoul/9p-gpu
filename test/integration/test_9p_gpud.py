@@ -17,6 +17,7 @@
   NINEP_GPUD=path  the daemon binary to test. Required.
 """
 
+import array
 import errno
 import os
 import pwd
@@ -562,6 +563,13 @@ class WorkerTest(DaemonTest):
         client.open(fid, "clone", flags=os.O_RDWR)
         return client.read(fid).decode("utf-8").strip()
 
+    def list_of(self, client, *names):
+        client.walk(0, 20, *names)
+        try:
+            return client.list_dir(20, 21)
+        finally:
+            client.clunk(20)
+
     def stop(self, daemon):
         """SIGTERM. It has to end soon, whatever it does, and to leave nothing behind."""
         start = time.monotonic()
@@ -652,13 +660,6 @@ class ContextTest(WorkerTest):
             self.becomes([], lambda: self.children(daemon), "workers")
         self.becomes(before, lambda: self.descriptors(daemon), "descriptors")
         self.stop(daemon)
-
-    def list_of(self, client, *names):
-        client.walk(0, 20, *names)
-        try:
-            return client.list_dir(20, 21)
-        finally:
-            client.clunk(20)
 
     def test_lease_outlives_clone_but_not_the_client(self):
         daemon = self.start("max-contexts: 1\n")
@@ -971,6 +972,264 @@ class ContextTest(WorkerTest):
                     ends.set()
                     for thread in threads:
                         thread.join()
+
+
+class QueueTest(WorkerTest):
+    """Kernels: dispatch, and fsync that waits for them."""
+
+    SLEEP = "dispatch 0 sleep_ms 1 --args u32:%d\n"
+
+    def open_queue(self, client, flags=os.O_RDWR):
+        """A context with its queue: fid 1 is its clone, 2 its ctl, 4 that of the queue, and 5 submit. @return Its number."""
+        number = self.clone(client)
+        client.open(2, "ctx", number, "ctl", flags=os.O_RDWR)
+        client.open(4, "ctx", number, "queue", "0", "ctl", flags=flags)
+        client.open(5, "ctx", number, "queue", "0", "submit", flags=os.O_WRONLY)
+        return number
+
+    def fails(self, expected, what, *arguments):
+        with self.assertRaises(RemoteError) as refused:
+            what(*arguments)
+        self.assertEqual(expected, refused.exception.code)
+
+    @staticmethod
+    def answers(client, count):
+        """The next ones, by their tags: 0 or an errno."""
+        found = {}
+        for _ in range(count):
+            reply, tag, payload = client.recv_frame()
+            found[tag] = struct.unpack("<I", payload)[0] if reply == RLERROR else 0
+        return found
+
+    @staticmethod
+    def begin_fsync(client, fid=5):
+        return client.send_frame(TFSYNC, struct.pack("<II", fid, 0))
+
+    def test_runs_kernels(self):
+        count = 300000
+        daemon = self.start()
+        with self.share() as client:
+            number = self.open_queue(client)
+            self.assertEqual(["ctl", "submit"], self.list_of(client, "ctx", number, "queue", "0"))
+            a = array.array("f", (i % 1000 for i in range(count)))
+            b = array.array("f", (i % 7 for i in range(count)))
+            for fid, data in ((11, a), (12, b), (13, None)):
+                self.assertEqual(f"ok {fid - 10}\n", client.command(2, f"alloc {4 * count}"))
+                client.open(fid, "ctx", number, "mem", str(fid - 10), flags=os.O_RDWR)
+                if data:
+                    client.transfer(fid, [(i, data.tobytes()[i:i + 400000]) for i in range(0, 4 * count, 400000)])
+            self.assertEqual("ok 1\n", client.command(4, f"dispatch 0 vec_add {count} --args buf:1 buf:2 buf:3\n"))
+            client.fsync(5)
+            found = b"".join(client.transfer(13, [(i, 400000) for i in range(0, 4 * count, 400000)]))
+            self.assertTrue(array.array("f", (x + y for x, y in zip(a, b))).tobytes() == found)
+            self.fails(errno.EOPNOTSUPP, client.write, 5, b"9PGQ")
+            client.fsync(5)
+        self.stop(daemon)
+
+    def test_dispatch_and_fsync_sent_together(self):
+        daemon = self.start()
+        with self.share() as client:
+            number = self.open_queue(client)
+            client.command(2, "alloc 4")
+            client.open(3, "ctx", number, "mem", "1", flags=os.O_RDWR)
+            fsync = (TFSYNC, struct.pack("<II", 5, 0))
+            for i in range(200):
+                for text, least in ((self.SLEEP % 3, 0.003), (f"dispatch 0 fill 1 --args buf:1 u32:{i}\n", 0)):
+                    begin = time.monotonic()
+                    results = client.send_batch([(TWRITE, struct.pack("<IQI", 4, 0, len(text)) + text.encode()), fsync])
+                    self.assertGreaterEqual(time.monotonic() - begin, least, "fsync did not wait for what came with it")
+                    self.assertEqual([], [result for result in results.values() if isinstance(result, RemoteError)])
+                self.assertEqual(i, struct.unpack("<I", client.read(3, 0, 4))[0])
+
+            # Both answers have to be looked at: what was refused is not waited for
+            client.open(6, "ctx", number, "queue", "0", "ctl", flags=os.O_WRONLY)
+            bad = b"dispatch 0 nothing 1\n"
+            results = client.send_batch([(TWRITE, struct.pack("<IQI", 6, 0, len(bad)) + bad),
+                                         fsync])
+            self.assertEqual([errno.ENOENT] * 2, [getattr(result, "code", 0) for result in results.values()])
+            self.assertEqual("error ECANCELED the queue is broken, and needs a reset\n", client.command(4, self.SLEEP % 0))
+            self.assertIn("last-error: ENOENT there is no such kernel\n", client.read_text("ctx", number, "status"))
+            self.assertEqual("ok 401\n", client.command(4, "reset"))
+            client.fsync(5)
+        self.stop(daemon)
+
+    def test_fsync_before_during_and_after(self):
+        daemon = self.start()
+        with self.share() as client:
+            self.open_queue(client)
+            client.fsync(5)
+            begin = time.monotonic()
+            self.assertEqual("ok 1\n", client.command(4, self.SLEEP % 300))
+            first = self.begin_fsync(client)
+            time.sleep(0.05)
+            second = self.begin_fsync(client, 4)
+            self.assertEqual("9p-gpu 1\n", client.read_text("version"))
+            self.assertLess(time.monotonic() - begin, 0.25, "something has waited for the kernel")
+            self.assertEqual({first: 0, second: 0}, self.answers(client, 2))
+            self.assertGreaterEqual(time.monotonic() - begin, 0.3)
+            begin = time.monotonic()
+            client.fsync(5)
+            self.assertLess(time.monotonic() - begin, 0.1)
+        self.stop(daemon)
+
+    def test_fsync_that_is_given_up(self):
+        daemon = self.start()
+        with self.share() as client:
+            self.open_queue(client)
+            client.command(4, self.SLEEP % 300)
+            given_up = self.begin_fsync(client)
+            stays = self.begin_fsync(client)
+            time.sleep(0.05)
+            begin = time.monotonic()
+            flush = client.send_frame(TFLUSH, struct.pack("<H", given_up))
+            found = {}
+            while flush not in found:
+                found.update(self.answers(client, 1))
+            self.assertLess(time.monotonic() - begin, 0.2)
+            self.assertIn(found, ({flush: 0}, {flush: 0, given_up: errno.EINTR}))
+            self.assertEqual({stays: 0}, self.answers(client, 1))
+            self.assertEqual("ok 2\n", client.command(4, self.SLEEP % 0), "the work has gone on")
+            client.fsync(5)
+        self.stop(daemon)
+
+    def test_many_that_wait_take_no_thread(self):
+        daemon = self.start(threads=2)
+        before = self.descriptors(daemon)
+        with self.share() as client, self.share() as other:
+            self.open_queue(client)
+            number = self.open_queue(other)
+            other.command(2, "alloc 1000000")
+            other.open(3, "ctx", number, "mem", "1", flags=os.O_RDWR)
+            client.command(4, self.SLEEP % 1000)
+            begin = time.monotonic()
+            waiting = [self.begin_fsync(client) for _ in range(64)]
+            one_more = self.begin_fsync(client)
+            self.assertEqual({one_more: errno.EBUSY}, self.answers(client, 1))
+            for i in range(20):
+                other.write(3, bytes([i]) * 1000000)
+                other.command(4, f"dispatch 0 fill 1 --args buf:1 u32:{i}\n")
+                other.fsync(5)
+                self.assertEqual(struct.pack("<I", i) + bytes([i]), other.read(3, 0, 5))
+            self.assertEqual("9p-gpu 1\n", client.read_text("version"))
+            self.assertLess(time.monotonic() - begin, 0.9)
+            self.assertEqual(dict.fromkeys(waiting, 0), self.answers(client, 64))
+            self.assertGreaterEqual(time.monotonic() - begin, 0.9)
+            client.fsync(5)
+        self.becomes([], lambda: self.children(daemon), "workers")
+        self.becomes(before, lambda: self.descriptors(daemon), "descriptors")
+        self.stop(daemon)
+
+    def test_context_that_ends_during_fsync(self):
+        daemon = self.start()
+        for how, expected in (("destroy", errno.ECANCELED), ("close", errno.ECANCELED), ("crash", errno.EIO),
+                              ("kill", errno.EIO)):
+            with self.subTest(how=how), self.share() as client, self.share() as other:
+                number = self.open_queue(client)
+                client.open(6, "ctx", number, "queue", "0", "ctl", flags=os.O_WRONLY)
+                other.open(5, "ctx", number, "queue", "0", "submit", flags=os.O_WRONLY)
+                client.command(4, self.SLEEP % 100)
+                client.command(4, "dispatch 0 crash 1\n" if how == "crash" else "dispatch 0 hang 1\n")
+                waiting = [(user, self.begin_fsync(user)) for user in (client, other)]
+                self.assertEqual("state: active\n", client.read_text("ctx", number, "status").splitlines(True)[1])
+                if how == "destroy":  # By a third one, as answers to the others can come before its own
+                    with self.share() as third:
+                        third.open(2, "ctx", number, "ctl", flags=os.O_RDWR)
+                        self.assertEqual("ok\n", third.command(2, "destroy"))
+                elif how == "close":
+                    client.clunk(2)
+                    client.clunk(1)
+                elif how == "kill":
+                    os.kill(self.workers()[0], signal.SIGKILL)
+                for user, tag in waiting:
+                    self.assertEqual({tag: expected}, self.answers(user, 1))
+                self.fails(expected, client.fsync, 5)
+                self.fails(expected, client.write, 6, b"reset")
+                reply = client.command(4, self.SLEEP % 0)
+                self.assertTrue(reply.startswith(f"error {errno.errorcode[expected]} "), reply)
+            self.becomes([], lambda: self.children(daemon), "workers")
+        self.stop(daemon)
+
+    def test_time_limits(self):
+        """That of a kernel, and the longer one of a request. The second takes 10 s, so much else is done meanwhile."""
+        daemon = self.start("kernel-timeout-ms: 400\n", threads=4)
+        with self.share() as client, self.share() as silent, self.share() as held:
+            # Two whose workers do not answer. One goes on later than a kernel might
+            self.open_queue(silent)
+            stuck = self.workers()
+            self.open_queue(held)
+            paused = [pid for pid in self.workers() if pid not in stuck]
+            for pid in stuck + paused:
+                os.kill(pid, signal.SIGSTOP)
+            stopped = time.monotonic()
+            for user in (silent, held):
+                user.send_frame(TWRITE, struct.pack("<IQI", 2, 0, 9) + b"alloc 100")
+
+            number = self.open_queue(client)
+            for _ in range(4):  # Each has the time for itself
+                client.command(4, self.SLEEP % 200)
+            client.fsync(5)
+            begin = time.monotonic()
+            client.command(4, "dispatch 0 hang 1\n")
+            client.command(4, self.SLEEP % 0)
+            self.fails(errno.EIO, client.fsync, 5)
+            elapsed = time.monotonic() - begin
+            self.assertGreaterEqual(elapsed, 0.4)
+            self.assertLess(elapsed, 1.5)
+            self.assertIn("lost-reason: kernel-timeout", client.read_text("ctx", number, "status"))
+
+            self.assertGreater(time.monotonic() - stopped, 1)
+            os.kill(paused[0], signal.SIGCONT)
+            self.assertEqual(TWRITE + 1, held.recv_frame()[0])
+            self.assertEqual("ok 1\n", held.read(2).decode("utf-8"), "a request has more time than a kernel")
+
+            silent.connection.settimeout(2 * DEADLINE)
+            self.assertEqual(TWRITE + 1, silent.recv_frame()[0])
+            elapsed = time.monotonic() - stopped
+            self.assertEqual("error EIO worker-timeout\n", silent.read(2).decode("utf-8"))
+            self.assertGreaterEqual(elapsed, 10.4)
+            self.assertLess(elapsed, 12)
+        self.stop(daemon)
+
+    def test_clients_that_leave_while_they_wait(self):
+        daemon = self.start("max-contexts: 4\n")
+        before = self.descriptors(daemon)
+        for seed in range(60):
+            moment = random.Random(seed)
+            with self.share() as client:
+                self.open_queue(client)
+                for i in range(moment.randrange(1, 7)):
+                    text = (self.SLEEP % moment.choice([0, 1, 1000])).encode()
+                    client.send_frame(TWRITE, struct.pack("<IQI", 4, 0, len(text)) + text)
+                    self.begin_fsync(client, moment.choice([4, 5]))
+                    if moment.random() < 0.1:
+                        client.send_frame(TCLUNK, struct.pack("<I", 1))
+                time.sleep(moment.uniform(0, 0.004))
+        self.becomes([], lambda: self.children(daemon), "workers")
+        self.becomes(before, lambda: self.descriptors(daemon), "descriptors")
+        with self.share() as client:
+            self.assertEqual([], self.list_of(client, "ctx"))
+            self.open_queue(client)
+            client.command(4, self.SLEEP % 0)
+            client.fsync(5)
+        self.stop(daemon)
+
+    def test_sigterm_while_they_wait(self):
+        for what in ("dispatch 0 hang 1\n", self.SLEEP % 100, self.SLEEP % 1):
+            with self.subTest(what=what):
+                daemon = self.start()
+                clients = [self.share() for _ in range(3)]
+                try:
+                    for client in clients:
+                        self.open_queue(client)
+                        for _ in range(5):
+                            client.command(4, what)
+                        for _ in range(10):
+                            self.begin_fsync(client)
+                    time.sleep(0.01)
+                    self.stop(daemon)
+                finally:
+                    for client in clients:
+                        client.connection.close()
 
 
 if __name__ == "__main__":

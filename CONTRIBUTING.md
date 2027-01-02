@@ -19,7 +19,7 @@ make test
 make test-integration
 make test-threads   # with ThreadSanitizer
 make test-stress    # contexts that start and end at random, for 30 s
-make bench          # how fast data gets to a worker and back, with nothing else running
+make bench          # how fast data and kernels get to a worker and back, with nothing else running
 ```
 
 `./configure --enable-debug --enable-sanitizer` is for AddressSanitizer and UndefinedBehaviorSanitizer. The program is

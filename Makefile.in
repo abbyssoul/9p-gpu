@@ -59,7 +59,7 @@ test-stress: tests
 test-integration: daemon
 	NINEP_GPUD=$(BUILD_DIR)/bin/$(PROJECT) python3 test/integration/test_9p_gpud.py
 
-# How fast data gets to a worker and back: without 9P, and over a socket. Only a release build says something.
+# How fast data and kernels get to a worker and back: without 9P, and over a socket. Only a release build says something.
 bench: daemon
 	cmake --build $(BUILD_DIR) --target bench_transfers
 	$(BUILD_DIR)/bin/bench_transfers
