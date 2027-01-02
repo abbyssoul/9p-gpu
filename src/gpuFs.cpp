@@ -422,11 +422,9 @@ GpuFS::readDirectory(INode const& dir, uint64 offset, kasofs::EntryDetail, Entry
 /// Shells set the times with '>'. That has to succeed, and means nothing here.
 gpud::Result<void>
 GpuFS::setAttributes(INode const& node, INode const& wanted) {
-	if (!(wanted.owner == node.owner)) {
+	// Not EOPNOTSUPP: chmod(1) takes that for a symbolic link, and says nothing
+	if (!(wanted.owner == node.owner) || !(wanted.permissions == node.permissions)) {
 		return makeError(GenericError::PERM, "setAttributes");
-	}
-	if (!(wanted.permissions == node.permissions)) {
-		return notSupported("setAttributes");
 	}
 
 	return Ok();

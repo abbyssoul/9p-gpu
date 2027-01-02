@@ -437,8 +437,8 @@ class ServingTest(DaemonTest):
         self.assertEqual(0, daemon.wait(DEADLINE), self._read_log(daemon))
 
 
-class ContextTest(DaemonTest):
-    """The daemon with contexts. A copy of it gets a worker that can be told to misbehave, and can be found."""
+class WorkerTest(DaemonTest):
+    """What tests of contexts need. A copy of it gets a worker that can be told to misbehave, and can be found."""
 
     def setUp(self):
         super().setUp()
@@ -454,6 +454,7 @@ class ContextTest(DaemonTest):
                     f"read mode < '{self.mode_path}'\n"
                     'case "$mode" in\n'
                     f"honest) exec '{self.real_worker}' \"$@\";;\n"
+                    f"slow) sleep 1; exec '{self.real_worker}' \"$@\";;\n"
                     f"silent) exec tail -f '{self.mode_path}';;\n"
                     "esac\n"
                     "exit 7\n")
@@ -535,6 +536,10 @@ class ContextTest(DaemonTest):
         self.assertLess(elapsed, 2.0, self._read_log(daemon))
         self.assertEqual([], self.workers())
         self.assertFalse(os.path.exists(self.socket_path))
+
+
+class ContextTest(WorkerTest):
+    """The daemon with contexts."""
 
     def check(self, extra=""):
         cfg = self.write_config(self.default_config(extra), "check.conf")

@@ -38,7 +38,9 @@ and the decisions. Do not open those again without a new reason.
 - **GPU tests on a computer that others use:** ask first, and say what has to stop. Read the [results](docs/gpu-process-spike.md) for its
   driver. Go from harmless to harmful: `self`, `cost`, `kill`, then `alloc` and `fault`, and hangs of 15 s last. Look at the
   kernel's log and all services before and after.
-- **Linux' 9P client is tested in a virtual machine,** without root, as in libapsio's `test/vm/run.sh`. It needs `KERNEL`, a copy of
+- **`chmod` of GNU hides `EOPNOTSUPP`,** and ends with 0. Look at what programs say to an error, not only at what the server answers.
+- **If a fault on purpose goes unnoticed, first check that it changes anything,** and that your edit of it was applied.
+- **Linux' 9P client is tested in a virtual machine,** without root. `test/vm/run.sh` takes seconds. It needs `KERNEL`, a copy of
   `/boot/vmlinuz-*` that you can read. Do it early: what Linux does after a short read was not expected.
 - **This repository is public.** No names of computers, addresses, or paths in a home directory, also not in logs that are quoted.
   This may find nothing but its own line:

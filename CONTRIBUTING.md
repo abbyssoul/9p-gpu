@@ -30,6 +30,10 @@ share: gpu0 mock:0
 auth: local
 ```
 
+`test/vm/run.sh` mounts the daemon with the Linux kernel's client, in a virtual machine and without root. CI does not run it. It needs qemu,
+[9p-serial](https://github.com/abbyssoul/9p-serial) beside this repository, and a kernel that you can read: `KERNEL=<copy of /boot/vmlinuz-*>`. Run it after changes to
+`GpuFS` or `ctl`.
+
 CI builds with Clang too. `CXX=clang++ ./configure` does not: Conan's default profile chooses the compiler, which is mostly GCC. After
 `make tests`, this does:
 

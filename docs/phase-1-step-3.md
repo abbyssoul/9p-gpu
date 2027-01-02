@@ -1,6 +1,6 @@
 # Step 3 of Phase 1: `GpuFS` with Contexts
 
-**Status:** accepted, January 2027, with all [decisions](#decisions). **Parts 1 to 5 of [6](#order-of-work) are built.** It has the details for
+**Status:** accepted, January 2027, with all [decisions](#decisions). **All [6 parts](#order-of-work) are built.** It has the details for
 [step 3 of the plan](phase-1-plan.md#3-gpufs-with-contexts).
 
 **Result:** `version`, `info`, `clone`, and `ctx/<cid>/` with `ctl` (`alloc`, `free`, `destroy`) and `status`, for programs and for shells
@@ -28,6 +28,7 @@ By the maintainer, January 2027. The other documents say the same.
 ## What Linux does
 
 Linux 6.17, `mount -t 9p -o cache=none` in a virtual machine, with a throwaway server that logged each call of its driver.
+`test/vm/mount.py` now tests it with the real daemon.
 
 | | Result |
 | --- | --- |
@@ -41,7 +42,8 @@ Linux 6.17, `mount -t 9p -o cache=none` in a virtual machine, with a throwaway s
 | `ls -l`, `stat`, `test -r` | Do not open `clone`. `grep -r` does |
 | After `destroy`: the open `ctl` | Its reply can be read. `fstat` shows 0 links. Commands fail. New opens give `ENOENT` |
 | A command that fails | `write` returns 0. Then the next `write` to that file fails with `EIO`, and the server never gets it. After `fsync`, which reports the real error, the next one works |
-| The same in `bash` and `dash` with `>` | They notice it, as they try again after 0, and then see the `EIO`. Exit code 1, but always "Input/output error" |
+| The same in `bash` and `dash` with `>` | They notice it, as they try again after 0, and then see the `EIO`. Exit code 1, but always "Input/output error", or "I/O error" in `dash` |
+| `chmod`, if the server answers `EOPNOTSUPP` | Ends with 0 and says nothing. So the answer is `EPERM` |
 | `clone` opens after 2 s: `cat version` of another program | **Had to wait for the rest of the 2 s.** A program that was killed while it opened `clone` was gone after that, too |
 | `clone` opens at once, and the read waits 1.5 s | `cat version` is not delayed. A program that is killed is gone after 27 ms, and its context too. If the start fails, `cat` says "Input/output error" |
 
@@ -148,7 +150,7 @@ is worse than one that is refused.
 | Create, `mkdir`, links, rename, remove | `EOPNOTSUPP`, or `EPERM` and `EACCES` from the permissions before that |
 | Size 0 | Succeeds, and does nothing. Linux asks for it with `>`, and libapsio then need not ask the driver, as the size is 0 already |
 | Another size | `EOPNOTSUPP` |
-| `chmod` | `EOPNOTSUPP` |
+| `chmod` | `EPERM`. With `EOPNOTSUPP`, `chmod` of GNU says nothing and ends with 0, as it takes the file for a symbolic link |
 | Times | Succeeds, and does nothing: `>` needs it |
 | `fsync` | Succeeds: there is nothing to wait for yet |
 | Another user than the daemon's | `EPERM` by the permissions. Nobody else can attach either |
@@ -222,7 +224,10 @@ Each is a commit with its tests:
    by their nodes, as the server does, but it opens them before. 15 of 17 faults that were caused on purpose were noticed. The other two change
    nothing that can be seen: to leave out `Supervisor::stop`, for the reason above, and to destroy the supervisor before the server, as
    no context is left by then.
-6. **The mount:** each line of [what Linux does](#what-linux-does) is a test. It does not run in CI, as it needs a kernel that can be read.
+6. **The mount** *(done)*: each line of [what Linux does](#what-linux-does) is a test, and so are programs of other users, and a daemon that ends while
+   programs wait. It does not run in CI, as it needs a kernel that can be read. It found that `chmod` seemed to work.
+   16 faults that were caused on purpose were all noticed. One seemed not to be: it compared times in whole seconds, and so mostly
+   changed nothing.
 
 AddressSanitizer and ThreadSanitizer run on 1, 3 and 4, and faults are caused on purpose as in step 2.
 

@@ -1,0 +1,17 @@
+#!/bin/bash
+# Mount 9p-gpud with the Linux kernel's client, and use it as programs and shells do. This runs as root in the virtual
+# machine of 9p-serial, so that nobody has to be root here.
+#
+#   usage: run.sh [name of a test, e.g. MountTest.test_killed_while_it_waits]...
+#
+#   NINEP_GPUD   the daemon, default build/Release/bin/9p-gpud
+#   SERIAL_9P    checkout of 9p-serial, default beside this one
+#   KERNEL       kernel to boot, see tests/vm/run.sh there. Often only root can read /boot/vmlinuz-*: make a copy
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+daemon=$(realpath "${NINEP_GPUD:-$here/../../build/Release/bin/9p-gpud}")
+serial=${SERIAL_9P:-$here/../../../9p-serial}
+[ -x "$daemon" ] || { echo "no $daemon: run make first" >&2; exit 2; }
+
+COMMAND=$(printf '%q ' env "NINEP_GPUD=$daemon" python3 "$here/mount.py" -v "$@") exec "$serial/tests/vm/run.sh"

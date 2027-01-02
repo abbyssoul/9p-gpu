@@ -551,7 +551,7 @@ TEST_F(TestGpuFs, refusesWhatThereIsNot) {
 	changed.atime = 1;
 	EXPECT_TRUE(vfs->updateNode(ctl.id, changed)) << "Shells set the times with '>'";
 	changed.permissions = kasofs::FilePermissions{0666};
-	EXPECT_EQ(EOPNOTSUPP, errorOf(vfs->updateNode(ctl.id, changed)));
+	EXPECT_EQ(EPERM, errorOf(vfs->updateNode(ctl.id, changed)));
 	changed		  = ctl.attributes;
 	changed.owner = kasofs::User{0, 0};
 	EXPECT_EQ(EPERM, errorOf(vfs->updateNode(ctl.id, changed)));
