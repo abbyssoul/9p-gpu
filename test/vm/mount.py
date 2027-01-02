@@ -457,6 +457,8 @@ fails(lambda: os.pread(g, 10, 0), errno.ECANCELED)
                               ([sys.executable, f"{examples}/sgemm.py"], "The result is right")):
             done = self.run_as_user([*command, self.mount_point])
             self.assertEqual((0, "", last), (done.returncode, done.stderr, done.stdout.splitlines()[-1]), done)
+        self.unmount(self.mount_point)
+        self.ends_well()  # Before it is killed: cleanups run in the opposite order
 
     def test_programs(self):
         """Shells see that a build has failed, and can read why. An editor can change a source."""
