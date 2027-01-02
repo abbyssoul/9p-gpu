@@ -39,7 +39,10 @@ and the decisions. Do not open those again without a new reason.
   driver. Go from harmless to harmful: `self`, `cost`, `kill`, then `alloc` and `fault`, and hangs of 15 s last. Look at the
   kernel's log and all services before and after.
 - **`chmod` of GNU hides `EOPNOTSUPP`,** and ends with 0. Look at what programs say to an error, not only at what the server answers.
-- **If a fault on purpose goes unnoticed, first check that it changes anything,** and that your edit of it was applied.
+- **A benchmark measures its client too.** One in Python that joined and copied messages showed a third of the real speed. Before you write a
+  number down, compare it with another client, one after the other.
+- **If a fault on purpose goes unnoticed, first check that it changes anything,** and that your edit of it was applied. If it is noticed by tests
+  that have nothing to do with it, look at their errors: once `/tmp` was full of such builds, and every fault seemed to be noticed.
 - **Linux' 9P client is tested in a virtual machine,** without root. `test/vm/run.sh` takes seconds. It needs `KERNEL`, a copy of
   `/boot/vmlinuz-*` that you can read. Do it early: what Linux does after a short read was not expected.
 - **This repository is public.** No names of computers, addresses, or paths in a home directory, also not in logs that are quoted.

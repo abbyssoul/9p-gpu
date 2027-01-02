@@ -45,8 +45,9 @@ constexpr uint32 MaxFids = 4096;
 /// Open files of one context while it starts: two sockets, the shared memory, and the process.
 constexpr uint64 FilesOfContext = 4;
 
-/// Open files of the daemon itself, generously: sockets, the log, events, and what libraries have.
-constexpr uint64 OwnFiles = 32;
+/// Open files of the daemon itself, generously: sockets, the log, and events. And up to 32 pipes that libapsio keeps
+/// for large reads.
+constexpr uint64 OwnFiles = 32 + 2 * 32;
 
 constexpr uint64 MiB = 1024 * 1024;
 

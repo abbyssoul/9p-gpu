@@ -46,7 +46,8 @@ class MountTest(gpud.WorkerTest):
         self.mount()
 
     def mount(self, name="gpu0"):
-        options = f"trans=unix,version=9p2000.L,uname={gpud.USER.pw_name},aname={name},access=any,cache=none"
+        options = (f"trans=unix,version=9p2000.L,uname={gpud.USER.pw_name},aname={name},access=any,cache=none,"
+                   "msize=1048576")
         subprocess.run(["mount", "-i", "-t", "9p", self.socket_path, self.mount_point, "-o", options], check=True,
                        timeout=gpud.DEADLINE)
         self.addCleanup(self.unmount)
@@ -253,6 +254,137 @@ for i in range(1, 21):
         assert reply == b"ok %d\\n" % number, reply
 """)
         self.assertEqual((0, ""), (res.returncode, res.stderr))
+
+    def test_buffer_with_programs(self):
+        size = 3000000
+        path = os.path.join(self.directory, "data")
+        with open(path, "wb") as f:
+            f.write(os.urandom(size))
+        with open(path + "-short", "wb") as f:
+            f.write(os.urandom(1000))
+        for name in (path, path + "-short"):
+            os.chmod(name, 0o644)
+        for shell in ("bash", "dash"):
+            for how in ("cp $F mem/1", "cat $F > mem/1", "cat $F 1<>mem/1", "dd if=$F of=mem/1 bs=1M status=none",
+                        "dd if=$F of=mem/1 bs=77777 conv=notrunc status=none"):
+                with self.subTest(shell=shell, how=how):
+                    out = self.shell(f"""
+                        F={path}; exec 3<clone; read c <&3; cd ctx/$c; exec 4<>ctl
+                        echo "alloc {size}" >&4; read a <&4
+                        ls mem; {how}
+                        cmp $F mem/1 && cat mem/1 | cmp - $F && dd if=mem/1 bs=1M status=none | cmp - $F && echo same
+                        cp $F-short mem/1; cmp -n 1000 $F-short mem/1 && cmp -i 1000 $F mem/1 && echo the rest stays
+                        truncate -s 0 mem/1; truncate -s {size} mem/1; stat -c "%s %a" mem/1""", shell)
+                    self.assertEqual(f"1\nsame\nthe rest stays\n{size} 660\n", out)
+        self.nothing_is_left()
+
+    def test_buffer_with_too_much(self):
+        script = """
+            exec 3<clone; read c <&3; cd ctx/$c; exec 4<>ctl; echo "alloc 1500000" >&4; read a <&4
+            %s"""
+        for command in ("dd if=/dev/zero of=mem/1 bs=1M count=2 conv=notrunc", "head -c 2000000 /dev/zero > mem/1",
+                        "echo x >> mem/1", "truncate -s 5 mem/1", "truncate -s 1500001 mem/1", "rm -f mem/1",
+                        "touch mem/2", "mv mem/1 mem/3", "chmod 600 mem/1"):
+            with self.subTest(command=command):
+                res = self.run_as_user(["bash", "-c", script % command])
+                self.assertEqual(1, res.returncode, res)
+                self.assertNotEqual("", res.stderr)
+        self.nothing_is_left()
+
+    def test_ends_and_errors_of_a_buffer(self):
+        """What a failed write does to the next call is Linux. If this fails with another kernel, correct the documents."""
+        res = self.python("""
+import mmap
+def fails(what, expected):
+    try:
+        what()
+    except OSError as error:
+        assert error.errno == expected, error
+    else:
+        raise AssertionError("no error")
+clone = os.open("clone", os.O_RDONLY)
+name = "ctx/" + os.read(clone, 100).decode().strip()
+ctl = os.open(name + "/ctl", os.O_RDWR)
+def command(text):
+    os.write(ctl, text)
+    os.fstat(ctl)
+    return os.read(ctl, 300)
+size = 3000000
+assert command(b"alloc %d" % size) == b"ok 1\\n"
+f = os.open(name + "/mem/1", os.O_RDWR)
+data = os.urandom(size)
+assert os.pwrite(f, data, 0) == size
+assert os.pread(f, size + 100, 0) == data
+assert os.pread(f, 100, size - 10) == data[-10:] and os.pread(f, 10, size) == b"" == os.pread(f, 10, size + 1)
+
+assert os.pwrite(f, b"x" * 100, size - 10) == 0
+fails(lambda: os.pread(f, 10, 0), errno.EIO)
+assert os.pread(f, 10, size - 10) == data[-10:]
+assert os.pwrite(f, b"x" * 100, size - 10) == 0
+fails(lambda: os.fsync(f), errno.EFBIG)
+assert os.pwrite(f, b"x", size) == 0
+fails(lambda: os.fsync(f), errno.EINVAL)
+written = os.pwrite(f, b"y" * size, 1000)  # Linux divides it, and what comes before the end is written
+assert 0 < written < size - 1000, written
+fails(lambda: os.fsync(f), errno.EFBIG)
+assert os.pread(f, size, 1000) == b"y" * written + data[1000 + written:]
+
+private = mmap.mmap(f, size, mmap.MAP_PRIVATE, mmap.PROT_READ)
+assert private[:1000] == data[:1000]
+private.close()
+fails(lambda: mmap.mmap(f, size, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE), errno.EINVAL)
+direct = os.open(name + "/mem/1", os.O_RDONLY | os.O_DIRECT)
+assert os.pread(direct, 1000, 0) == data[:1000]
+os.close(direct)
+
+assert command(b"free 1") == b"ok\\n"
+status = os.fstat(f)
+assert (status.st_nlink, status.st_size) == (0, 0), status
+fails(lambda: os.pread(f, 10, 0), errno.ENOENT)
+assert os.pwrite(f, b"x", 0) == 0
+fails(lambda: os.fsync(f), errno.ENOENT)
+fails(lambda: os.open(name + "/mem/1", os.O_RDONLY), errno.ENOENT)
+assert command(b"alloc 100") == b"ok 2\\n"
+g = os.open(name + "/mem/2", os.O_RDWR)
+assert command(b"destroy") == b"ok\\n"
+fails(lambda: os.pread(g, 10, 0), errno.ECANCELED)
+""")
+        self.assertEqual((0, ""), (res.returncode, res.stderr))
+
+    def test_programs_with_a_buffer_each(self):
+        script = """
+            exec 3<clone; read c <&3; cd ctx/$c; exec 4<>ctl; echo "alloc 8000000" >&4; read a <&4
+            head -c 8000000 /dev/urandom > $1
+            for i in 1 2 3; do cp $1 mem/1; cmp $1 mem/1 || exit 1; done; echo right"""
+        programs = []
+        for i in range(8):
+            path = os.path.join("/tmp", f"gpud-mount-test-{i}")
+            self.addCleanup(os.remove, path)
+            programs.append(self.background(["bash", "-c", script, "bash", path]))
+        for program in programs:
+            self.assertEqual(("right\n", ""), program.communicate(timeout=60))
+        self.nothing_is_left()
+
+    def test_transfer_that_hangs(self):
+        """One delays nobody else. Who waits can only be killed once the context has ended."""
+        holder = self.background(["bash", "-c", """exec 3<clone; read c <&3; exec 4<>ctx/$c/ctl; echo "alloc 100" >&4
+                                                   read a <&4; echo "$a"; read"""])
+        self.assertEqual("ok 1\n", holder.stdout.readline())
+        for pid in self.workers():
+            os.kill(pid, signal.SIGSTOP)
+        reader = self.background(["cat", "ctx/1/mem/1"])
+        time.sleep(0.2)
+        self.assertIsNone(reader.poll())
+        begin = time.monotonic()
+        self.assertEqual("9p-gpu 1\n", self.text("version"))
+        self.assertEqual("2\n", self.shell("cat clone"))
+        self.assertLess(time.monotonic() - begin, SOON)
+        reader.kill()
+        time.sleep(0.2)
+        self.assertIsNone(reader.poll(), "this got better: correct the documents")
+        self.shell('echo destroy > ctx/1/ctl')
+        reader.wait(SOON)
+        self.nothing_is_left()
 
     def test_refuses_everything_else(self):
         for command in (["mkdir", "x"], ["touch", "x"], ["rm", "-f", "version"], ["mv", "info", "x"],

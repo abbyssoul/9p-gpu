@@ -65,5 +65,10 @@ target_link_libraries(test_gpuFsAllocation ${PROJECT_NAME}_workers)
 add_dependencies(test_gpuFsAllocation 9p-gpu-worker)
 add_test(NAME test_gpuFsAllocation COMMAND test_gpuFsAllocation)
 
-add_dependencies(test_${PROJECT_NAME} test_workers test_workersAllocation test_gpuFsAllocation
+# Not a test, see "make bench". It is only built with the tests, so that it does not get old
+add_executable(bench_transfers EXCLUDE_FROM_ALL bench/transfers.cpp)
+target_link_libraries(bench_transfers ${PROJECT_NAME}_workers)
+add_dependencies(bench_transfers 9p-gpu-worker)
+
+add_dependencies(test_${PROJECT_NAME} bench_transfers test_workers test_workersAllocation test_gpuFsAllocation
     test_workersStress)

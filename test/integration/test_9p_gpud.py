@@ -105,12 +105,13 @@ class Client:
         return tag
 
     def receive(self, size):
-        data = bytearray()
-        while len(data) < size:
-            part = self.connection.recv(size - len(data))
-            if not part:
+        data = bytearray(size)
+        received = 0
+        while received < size:
+            count = self.connection.recv_into(memoryview(data)[received:])
+            if count == 0:
                 raise EOFError("connection closed")
-            data.extend(part)
+            received += count
         return bytes(data)
 
     def send_frame(self, kind, body, tag=None):
@@ -217,6 +218,31 @@ class Client:
         self.write(fid, text.encode("utf-8"))
         return self.read(fid).decode("utf-8")
 
+    def transfer(self, fid, parts, at_once=8):
+        """Many reads or writes without waiting for each answer. A part is an offset and data, or an offset and a size.
+
+        @return What the parts have read, or how many bytes they wrote, in their order. Errors are in the list too.
+        """
+        results = [None] * len(parts)
+        under_way = {}
+        sent = done = 0
+        while done < len(parts):
+            while sent < len(parts) and len(under_way) < at_once:
+                offset, what = parts[sent]
+                is_read = isinstance(what, int)
+                head = struct.pack("<IQI", fid, offset, what if is_read else len(what))
+                tag = self.send_frame(TREAD if is_read else TWRITE, head if is_read else head + what)
+                under_way[tag] = sent
+                sent += 1
+            reply, tag, payload = self.recv_frame()
+            index = under_way.pop(tag)
+            if reply == RLERROR:
+                results[index] = RemoteError(struct.unpack("<I", payload)[0])
+            else:
+                results[index] = payload[4:] if reply == TREAD + 1 else struct.unpack("<I", payload)[0]
+            done += 1
+        return results
+
     def clunk(self, fid):
         self.call(TCLUNK, struct.pack("<I", fid))
 
@@ -255,12 +281,12 @@ class DaemonTest(unittest.TestCase):
         os.chmod(path, 0o644)
         return path
 
-    def default_config(self, extra=""):
+    def default_config(self, extra="", threads=2):
         return (
             f"listen: unix:{self.socket_path}\n"
             "share: gpu0 mock:0\n"
             "auth: local\n"
-            "gpu-threads: 2\n"
+            f"gpu-threads: {threads}\n"
             f"{extra}"
         )
 
@@ -492,7 +518,16 @@ class WorkerTest(DaemonTest):
 
     @staticmethod
     def descriptors(daemon):
-        return len(os.listdir(f"/proc/{daemon.pid}/fd"))
+        """Without pipes: libapsio keeps up to 32 for large reads."""
+        kinds = []
+        for name in os.listdir(f"/proc/{daemon.pid}/fd"):
+            try:
+                kinds.append(os.readlink(f"/proc/{daemon.pid}/fd/{name}"))
+            except FileNotFoundError:
+                pass  # It was just closed
+        pipes = sum(kind.startswith("pipe:") for kind in kinds)
+        assert pipes <= 64 + 2, pipes
+        return len(kinds) - pipes
 
     def becomes(self, expected, ask, what):
         deadline = time.monotonic() + DEADLINE
@@ -501,8 +536,8 @@ class WorkerTest(DaemonTest):
                 self.fail(f"{what}: {value} instead of {expected}")
             time.sleep(0.005)
 
-    def start(self, extra=""):
-        daemon = self.start_daemon(self.default_config(extra), program=self.program)
+    def start(self, extra="", threads=2):
+        daemon = self.start_daemon(self.default_config(extra, threads), program=self.program)
         # The connection that start_daemon tried is closed some time later
         with self.share():
             pass
@@ -570,7 +605,7 @@ class ContextTest(WorkerTest):
         def few():
             resource.setrlimit(resource.RLIMIT_NOFILE, (200, 200))
 
-        for contexts, expected in ((40, 0), (41, 1)):  # 32 + 8 + 4 * 40 is 200
+        for contexts, expected in ((24, 0), (25, 1)):  # 96 + 8 + 4 * 24 is 200
             with self.subTest(contexts=contexts):
                 text = self.default_config(f"max-clients: 8\nmax-contexts: {contexts}\n")
                 if expected == 0:
@@ -753,6 +788,128 @@ class ContextTest(WorkerTest):
             self.assertGreater(numbers[0], 100)  # So the others did make contexts
             self.assertEqual(contexts, len(self.workers()))
         self.stop(daemon)
+
+    def open_buffer(self, client, size, flags=os.O_RDWR):
+        """A context with a buffer: fid 1 is its clone, 2 its ctl, and 3 the buffer. @return Its number."""
+        number = self.clone(client)
+        client.open(2, "ctx", number, "ctl", flags=os.O_RDWR)
+        self.assertEqual("ok 1\n", client.command(2, f"alloc {size}"))
+        client.open(3, "ctx", number, "mem", "1", flags=flags)
+        return number
+
+    def test_buffer_has_what_was_written(self):
+        size = 20_000_001
+        part = 1048576 - 24  # As much as fits into a message
+        data = random.Random(1).randbytes(size)
+        offsets = range(0, size, part)
+        daemon = self.start("max-contexts: 1\n")
+        before = self.descriptors(daemon)
+        with self.share() as client, self.share() as other:
+            number = self.open_buffer(client, size)
+            self.assertEqual(["1"], self.list_of(client, "ctx", number, "mem"))
+            shuffled = random.Random(2).sample(offsets, len(offsets))
+            written = client.transfer(3, [(offset, data[offset:offset + part]) for offset in shuffled])
+            self.assertEqual([min(part, size - offset) for offset in shuffled], written)
+            self.assertTrue(data == b"".join(client.transfer(3, [(offset, part) for offset in offsets])))
+
+            # Another client, sizes that libapsio treats in another way, and the end
+            other.open(3, "ctx", number, "mem", "1")
+            for count in (1, 4096, 131071, 131072, 131073, 1000000):
+                for offset in (0, 77, size - count, size - 1, size, size + 5):
+                    with self.subTest(count=count, offset=offset):
+                        self.assertTrue(data[offset:offset + count] == other.read(3, offset, count))
+            for offset, count, expected in ((size - 5, 6, errno.EFBIG), (size, 1, errno.EINVAL),
+                                            (size - 200000, 200001, errno.EFBIG)):
+                with self.assertRaises(RemoteError) as refused:
+                    client.write(3, b"x" * count, offset)
+                self.assertEqual(expected, refused.exception.code)
+            client.fsync(3)
+            self.assertTrue(data[-200000:] == other.read(3, size - 200000, 200000), "nothing of those was written")
+
+            # Freed, destroyed, and closed, while it is open
+            self.assertEqual("ok\n", client.command(2, "free 1"))
+            for user in (client, other):
+                with self.assertRaises(RemoteError) as refused:
+                    user.read(3, 0, 10)
+                self.assertEqual(errno.ENOENT, refused.exception.code)
+            self.assertEqual("ok 2\n", client.command(2, "alloc 1000"))
+            other.open(4, "ctx", number, "mem", "2")
+            self.assertEqual(bytes(10), other.read(4, 990, 100))
+            client.clunk(2)
+            client.clunk(1)
+            with self.assertRaises(RemoteError) as refused:
+                other.read(4, 0, 10)
+            self.assertEqual(errno.ECANCELED, refused.exception.code)
+            self.becomes([], lambda: self.children(daemon), "workers")
+            self.assertEqual("2", self.clone(client), "a buffer that is open takes no place")
+        self.becomes([], lambda: self.children(daemon), "workers")
+        self.becomes(before, lambda: self.descriptors(daemon), "descriptors")
+        self.stop(daemon)
+
+    def test_clients_that_leave_during_transfers(self):
+        daemon = self.start("max-contexts: 4\nstaging-mib: 2\n")
+        before = self.descriptors(daemon)
+        part = 1000000
+        for seed in range(40):
+            moment = random.Random(seed)
+            with self.share() as client:
+                self.open_buffer(client, 8 * part)
+                for i in range(moment.randrange(1, 9)):
+                    if moment.random() < 0.5:
+                        client.send_frame(TREAD, struct.pack("<IQI", 3, i * part, part))
+                    else:
+                        client.send_frame(TWRITE, struct.pack("<IQI", 3, i * part, part) + bytes(part))
+                if moment.random() < 0.3:  # In the middle of a message
+                    client.connection.sendall(struct.pack("<IBHIQI", 23 + part, TWRITE, 99, 3, 0, part) + bytes(5000))
+                time.sleep(moment.uniform(0, 0.003))
+        self.becomes([], lambda: self.children(daemon), "workers")
+        self.becomes(before, lambda: self.descriptors(daemon), "descriptors")
+        with self.share() as client:
+            self.assertEqual([], self.list_of(client, "ctx"))
+            self.open_buffer(client, 100)
+            self.assertEqual(bytes(100), client.read(3))
+        self.stop(daemon)
+
+    def test_context_that_hangs_delays_no_other_client(self):
+        daemon = self.start("staging-mib: 1\n", threads=9)  # So one waits for the worker, and the others for it
+        with self.share() as client, self.share() as other:
+            self.open_buffer(client, 100)
+            hanging = self.workers()
+            self.open_buffer(other, 2000000)
+            os.kill(hanging[0], signal.SIGSTOP)
+            for _ in range(8):  # As many as a session can have at work
+                client.send_frame(TREAD, struct.pack("<IQI", 3, 0, 100))
+            time.sleep(0.1)
+            begin = time.monotonic()
+            for _ in range(20):
+                other.transfer(3, [(0, bytes(1000000)), (1000000, 1000000)])
+            self.assertEqual("9p-gpu 1\n", other.read_text("version"))
+            self.assertLess(time.monotonic() - begin, 5)
+            answered, _, _ = select.select([client.connection], [], [], 0)
+            self.assertEqual([], answered, "nothing hung")
+
+            # Who sees that can end it, and then all get an answer
+            other.open(5, "ctx", "1", "ctl", flags=os.O_RDWR)
+            self.assertEqual("ok\n", other.command(5, "destroy"))
+            for _ in range(8):
+                reply, _, payload = client.recv_frame()
+                self.assertEqual((RLERROR, struct.pack("<I", errno.ECANCELED)), (reply, payload))
+        self.stop(daemon)
+
+    def test_sigterm_during_transfers(self):
+        for seed in range(6):
+            with self.subTest(seed=seed):
+                daemon = self.start()
+                with self.share() as client, self.share() as other:
+                    self.open_buffer(client, 8000000)
+                    self.open_buffer(other, 8000000)
+                    if seed % 2:
+                        os.kill(self.workers()[0], signal.SIGSTOP)
+                    for user in (client, other):
+                        for i in range(6):
+                            user.send_frame(TWRITE, struct.pack("<IQI", 3, i * 1000000, 1000000) + bytes(1000000))
+                    time.sleep(random.Random(seed).uniform(0, 0.01))
+                    self.stop(daemon)
 
     def test_sigterm_during_start_of_worker(self):
         daemon = self.start()

@@ -1,6 +1,6 @@
 # Step 4 of Phase 1: Buffers as Files
 
-**Status:** accepted, January 2027, with all [decisions](#decisions). **Part 1 of [2](#order-of-work) is built.** It has the details for
+**Status:** accepted, January 2027, with all [decisions](#decisions). **Both [parts](#order-of-work) are built.** It has the details for
 [step 4 of the plan](phase-1-plan.md#4-membid).
 
 **Result:** `ctx/<cid>/mem/<bid>`: programs and shells read and write the memory of the GPU as a file, such as `cp a.bin mem/1`.
@@ -9,8 +9,8 @@
 
 - **Little is missing.** `GpuContext::read` and `write` exist since step 2, with their tests. This step gives buffers names, sizes, and files.
 - **The plan was tried with Linux** and a throwaway server. `cp`, `cat`, `dd`, `cmp`, and `>` work, if a size of 0 is accepted.
-- **Speed is no problem.** The daemon transfers 2.6 to 4.6 GiB/s over a Unix socket, more than twice what 10 GbE can carry. The worker and the
-  supervisor add 12 µs to a small request.
+- **Speed is no problem.** With several requests at once, the daemon transfers 1.7 GiB/s or more over a Unix socket, and 10 GbE can carry
+  1.2. The worker and the supervisor add 12 to 50 µs to a small request.
 - **A GPU that hangs is one.** Who waits for it can not be killed for up to 20 s, and eight of them stop a whole mount.
 
 ## Decisions
@@ -23,7 +23,7 @@ Where this differs from the plan, or from what the specification said before.
 | 2 | What happens if a buffer is freed while somebody has it open? The specification keeps it until the last close. But to free it needs the worker, and closing must not wait. Also, `free` would say `ok` while its memory stays charged. | **It is gone at once.** Open files then get `ENOENT`, as they get `ECANCELED` after `destroy`. Commands that were accepted still keep it, as built in step 2 |
 | 3 | `rm mem/1` was to free a buffer too. libapsio does nothing else for a session while a name is removed. So behind a GPU that hangs, one `rm` stops its whole mount for up to 20 s. `free` in `ctl` does not. | **Leave `rm` out:** `free` is the only way, and `mem/` has mode 0550. The same for programs and queues later. If somebody needs it, the worker can be asked without waiting for the answer |
 | 4 | Who waits for a GPU that hangs can not be killed before the limit, 20 s with `kernel-timeout-ms: 10000`, as libapsio does not stop what a thread does. And a session has at most 8 requests at work: with 8 such, **`cat version` in the same mount took 15 s**. | **Accept both in Phase 1, and document them.** Other connections go on, as there are 16 `gpu-threads`, but two mounts with 8 such requests each stop the transfers of all. Whoever shares a mount with strangers' kernels needs one of their own. `destroy` ends the wait at once, if it still gets through. To give transfers no thread would need a change of libapsio. Decide that after Phase 3 has shown how often real drivers hang |
-| 5 | The plan asks whether `gpu-threads` should read the socket of a worker themselves, as the supervisor costs one more change of threads. | **Leave it.** A request takes 12 µs with all of its changes of threads, and one that comes over a socket 50 to 160 µs |
+| 5 | The plan asks whether `gpu-threads` should read the socket of a worker themselves, as the supervisor costs one more change of threads. | **Leave it.** A request takes 12 µs with all of its changes of threads if the computer is quick, and one that comes over a socket 50 to 160 µs |
 
 ## What Linux does
 
@@ -48,7 +48,8 @@ Linux 6.17, `cache=none`, in the virtual machine, with the daemon of step 3 and 
 ## Measured
 
 On a desktop computer with 20 threads, release build, and the mock, whose memory is that of the host. Real GPUs are slower or faster
-in the last step only. Numbers vary by some 20%.
+in the last step only. The first numbers are the best of the prototype. `make bench` now measures the same, and gives **down to half of
+them,** as the desktop saves power and does other work: compare only what was measured one after the other.
 
 | | 4 KiB | 1 MiB |
 | --- | --- | --- |
@@ -113,7 +114,7 @@ for a place holds a thread, and is woken when the context ends.
 - **With the Python client:** large messages, 8 at a time, and a client that leaves in the middle. `SIGTERM` during transfers.
 - **In the virtual machine:** each line of [what Linux does](#what-linux-does).
 - AddressSanitizer, ThreadSanitizer, and faults on purpose with a control run, as before.
-- **Speed:** the program that measured this is kept as `test/bench/`, so that Phase 3 can compare real GPUs.
+- **Speed:** the program that measured this is kept as `test/bench/`, for `make bench`, so that Phase 3 can compare real GPUs.
 
 ## Order of work
 
@@ -122,7 +123,9 @@ Each is a commit with its tests:
 1. **The files** *(done)*: names, lists, sizes, `MemFile`, and truncation, with the tests in C++. 18 faults that were caused on purpose were all
    noticed, two of them only after a better test. A third one showed that a check in `open` was not needed: the `Vfs` refuses a buffer
    that is gone before that.
-2. **Whole daemon:** the Python client, the mount, clients that leave, `SIGTERM`, and the program that measures.
+2. **Whole daemon** *(done)*: the Python client, the mount, clients that leave, `SIGTERM`, and the program that measures. All 14 faults that were
+   caused on purpose were noticed. It found that the daemon counted too few open files for itself: libapsio keeps up to 32 pipes for
+   large reads. And the first version of the benchmark measured how fast Python copies.
 
 **Stop if** a transfer of one context has to wait for another that hangs while threads are free, or if a request over the socket copies data on the
 server's thread.

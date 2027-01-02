@@ -176,7 +176,8 @@ This is built. Two rules came out of it:
 
 - **At the start, and for `--check`,** a worker is started for each share, and ended when it has told its numbers. If that fails, the daemon does not
   start. Signals wait until it serves, so a driver that hangs can delay `SIGTERM` by the 10 s that a start may take, for each share.
-- **Open files are counted:** one for each client, 4 for each context that may exist, and 32 for the daemon. If the limit is too low for that, it does
+- **Open files are counted:** one for each client, 4 for each context that may exist, and 96 for the daemon, of which 64 are pipes that libapsio keeps for
+  large reads. If the limit is too low for that, it does
   not start. Otherwise `clone` would fail later, or nobody could connect.
 - **Order at the end:** the control thread calls `Supervisor::stop`, then `Server::stop`. When `run` returns, server, threads, VFS, and supervisor
   are destroyed in this order. With today's libapsio, `Server::stop` alone is as fast: it closes all sessions, the leases are given back, and that ends

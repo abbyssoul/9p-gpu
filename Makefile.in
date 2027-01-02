@@ -16,7 +16,7 @@ ifdef CONAN_PROFILE
     CONAN_INSTALL_PROFILE = --profile:host "$(CONAN_PROFILE)"
 endif
 
-.PHONY: all build-config daemon tests test test-threads test-stress test-integration install
+.PHONY: all build-config daemon tests test test-threads test-stress test-integration bench install
 all: daemon
 
 # Unreleased dependencies must be in the Conan cache first: see ci/export-deps.sh.
@@ -58,6 +58,12 @@ test-stress: tests
 # The daemon with real 9P clients, see test/integration.
 test-integration: daemon
 	NINEP_GPUD=$(BUILD_DIR)/bin/$(PROJECT) python3 test/integration/test_9p_gpud.py
+
+# How fast data gets to a worker and back: without 9P, and over a socket. Only a release build says something.
+bench: daemon
+	cmake --build $(BUILD_DIR) --target bench_transfers
+	$(BUILD_DIR)/bin/bench_transfers
+	NINEP_GPUD=$(BUILD_DIR)/bin/$(PROJECT) python3 test/bench/transfers.py
 
 install: daemon
 	cmake --install $(BUILD_DIR)
