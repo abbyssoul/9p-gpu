@@ -410,6 +410,9 @@ TEST_F(TestWorkerCommands, keepsBuffersThatAreUsed) {
 	ASSERT_TRUE(context->run(makeRun("sleep_ms", {valueOf(uint32{200})}), 4));
 	EXPECT_TRUE(context->free(from));
 	EXPECT_FALSE(context->bufferSize(from));
+	auto const next = context->nextBuffer(0);
+	ASSERT_TRUE(next);
+	EXPECT_EQ(to, (*next).id) << "Nobody finds it any more";
 	EXPECT_EQ(ENOENT, errorOf(context->free(from)));
 	EXPECT_EQ(ENOENT, errorOf(context->run(makeRun("copy", {bufferOf(from), bufferOf(to)}), 5)));
 	EXPECT_EQ(0U, results.count());

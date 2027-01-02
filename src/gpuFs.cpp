@@ -18,6 +18,7 @@
 #include "context.hpp"
 #include "contextWaits.hpp"
 #include "ctlFile.hpp"
+#include "memFile.hpp"
 #include "shareQuota.hpp"
 
 #include <solace/posixErrorDomain.hpp>
@@ -63,10 +64,10 @@ attributesOf(gpud::NodeKind kind) noexcept {
 	if (kind == ShareRoot) {
 		return {kasofs::NodeKind::Directory, 0555};
 	}
-	if (kind == CtxDir || kind == CtxRoot) {
+	if (kind == CtxDir || kind == CtxRoot || kind == MemDir) {
 		return {kasofs::NodeKind::Directory, 0550};
 	}
-	if (kind == Clone || kind == CtxCtl) {
+	if (kind == Clone || kind == CtxCtl || kind == MemBuf) {
 		return {kasofs::NodeKind::File, 0660};
 	}
 
@@ -89,6 +90,7 @@ constexpr NamedKind ShareEntries[] = {
 constexpr NamedKind ContextEntries[] = {
 	{"ctl", gpud::NodeKind::CtxCtl},
 	{"status", gpud::NodeKind::CtxStatus},
+	{"mem", gpud::NodeKind::MemDir},
 };
 
 
@@ -104,6 +106,24 @@ parseNumber(StringView name) noexcept {
 
 	return number;
 }
+
+/// The name of a context or buffer. It has to exist as long as its view.
+class NumberName final {
+public:
+	explicit NumberName(uint32 number) noexcept
+		: _end{std::to_chars(_digits.data(), _digits.data() + _digits.size(), number).ptr} {}
+
+	NumberName(NumberName const&)			  = delete;
+	NumberName& operator= (NumberName const&) = delete;
+
+	StringView view() const noexcept {
+		return {_digits.data(), static_cast<StringView::size_type>(_end - _digits.data())};
+	}
+
+private:
+	std::array<char, 10> _digits{};
+	char const*			 _end;
+};
 
 /// Others would mislead the client, such as EMFILE: it is not the client that has too many files.
 Error
@@ -125,13 +145,14 @@ struct OpenFile {
 	std::shared_ptr<Context> context{};  //!< If it keeps one alive
 	std::string				 text{};  //!< As of when it was opened
 	std::shared_ptr<CtlFile> ctl{};  //!< If it is one: this has its replies
+	std::shared_ptr<MemFile> mem{};  //!< If it is a buffer
 
 	/// Whether it keeps the context alive.
 	bool isLease() const noexcept { return id.kind == gpud::NodeKind::Clone || id.kind == gpud::NodeKind::CtxCtl; }
 
 	bool isDirectory() const noexcept {
 		return id.kind == gpud::NodeKind::ShareRoot || id.kind == gpud::NodeKind::CtxDir ||
-			   id.kind == gpud::NodeKind::CtxRoot;
+			   id.kind == gpud::NodeKind::CtxRoot || id.kind == gpud::NodeKind::MemDir;
 	}
 };
 
@@ -164,7 +185,7 @@ struct GpuFS::Tables final {
 		return found != contexts.end() && !found->second->isDestroyed() ? found->second : std::shared_ptr<Context>{};
 	}
 
-	/// Attributes of a file. One of a context that is gone has no links.
+	/// Attributes of a file. One of a context that is gone has no links, and a buffer that was freed neither.
 	INode describe(gpud::NodeId id) const noexcept {
 		auto const attributes = attributesOf(id.kind);
 		auto const context	  = id.context != 0 ? find(id.context) : std::shared_ptr<Context>{};
@@ -174,6 +195,11 @@ struct GpuFS::Tables final {
 		node.nLinks			  = id.context == 0 || context ? 1 : 0;
 		node.atime			  = static_cast<uint32>(context ? context->madeAt() : madeAt);
 		node.mtime			  = node.atime;
+		if (id.kind == gpud::NodeKind::MemBuf) {
+			auto const size = context ? context->gpu().bufferSize(id.item) : Optional<uint64>{};
+			node.nLinks		= size ? 1 : 0;
+			node.dataSize	= size ? *size : 0;
+		}
 
 		return node;
 	}
@@ -356,6 +382,10 @@ GpuFS::lookup(INode const& dir, StringView name) {
 		if (auto const number = parseNumber(name); number && *number <= NodeId::MaxContext) {
 			found = NodeId{.kind = gpud::NodeKind::CtxRoot, .context = *number};
 		}
+	} else if (inDir.kind == gpud::NodeKind::MemDir) {
+		if (auto const number = parseNumber(name); number && *number <= NodeId::MaxItem) {
+			found = NodeId{.kind = gpud::NodeKind::MemBuf, .context = inDir.context, .item = *number};
+		}
 	} else {
 		return makeError(GenericError::NOTDIR, "lookup");
 	}
@@ -370,7 +400,7 @@ GpuFS::lookup(INode const& dir, StringView name) {
 }
 
 
-/// Offsets in "ctx" are numbers of contexts, so that they stay valid when others come and go.
+/// Offsets in "ctx" and "mem" are numbers of contexts and buffers, so that they stay valid when others come and go.
 gpud::Result<void>
 GpuFS::readDirectory(INode const& dir, uint64 offset, kasofs::EntryDetail, EntryVisitor const& visitor) {
 	auto const maybeDir = NodeId::fromFileId(dir.fileId);
@@ -404,10 +434,22 @@ GpuFS::readDirectory(INode const& dir, uint64 offset, kasofs::EntryDetail, Entry
 			if (i->second->isDestroyed()) {
 				continue;
 			}
-			auto	   digits = std::array<char, 10>{};
-			auto const end	  = std::to_chars(digits.data(), digits.data() + digits.size(), number).ptr;
-			auto const name	  = StringView{digits.data(), static_cast<StringView::size_type>(end - digits.data())};
-			if (!visitor(name, _tables->describe({.kind = gpud::NodeKind::CtxRoot, .context = number}), number)) {
+			if (!visitor(NumberName{number}.view(),
+						 _tables->describe({.kind = gpud::NodeKind::CtxRoot, .context = number}), number)) {
+				break;
+			}
+		}
+	} else if (inDir.kind == gpud::NodeKind::MemDir) {
+		auto const context = _tables->find(inDir.context);
+		if (!context) {
+			return makeError(GenericError::NOENT, "readDirectory");
+		}
+		for (auto buffer = context->gpu().nextBuffer(offset); buffer;
+			 buffer		 = context->gpu().nextBuffer((*buffer).id)) {
+			auto const number = static_cast<uint32>((*buffer).id);
+			auto const node =
+				_tables->describe({.kind = gpud::NodeKind::MemBuf, .context = inDir.context, .item = number});
+			if (node.nLinks > 0 && !visitor(NumberName{number}.view(), node, number)) {  // It can just have been freed
 				break;
 			}
 		}
@@ -491,6 +533,8 @@ GpuFS::open(INode& node, Permissions op) {
 		} else if (id.kind == gpud::NodeKind::CtxCtl) {
 			file.ctl	 = std::make_shared<CtlFile>(context, op.isReadable());
 			file.context = context;
+		} else if (id.kind == gpud::NodeKind::MemBuf) {
+			file.mem = std::make_shared<MemFile>(context, id.item);
 		}  // All others are directories. The server lists them by their nodes
 
 		return Ok(_tables->add(mv(file)));
@@ -536,6 +580,9 @@ GpuFS::readAtOnce(OpenFID fid, size_type offset, MutableMemoryView dest) {
 	if (file->isDirectory()) {
 		return makeError(GenericError::ISDIR, "read");
 	}
+	if (file->mem) {  // It takes a thread, and waits for the worker
+		return Ok(Optional<size_type>{});
+	}
 	if (file->ctl) {
 		return Ok(Optional<size_type>{file->ctl->takeReply(dest)});
 	}
@@ -566,7 +613,7 @@ GpuFS::read(OpenFID fid, INode&, size_type offset, MutableMemoryView dest) {
 }
 
 
-/// Only commands need another thread. All else is read at once, and can not be written.
+/// Only commands and buffers need another thread. All else is read at once, and can not be written.
 gpud::Result<std::shared_ptr<kasofs::SharedContent>>
 GpuFS::share(OpenFID fid) {
 	auto const* const file = _tables->fileOf(fid);
@@ -574,7 +621,8 @@ GpuFS::share(OpenFID fid) {
 		return makeError(GenericError::BADF, "share");
 	}
 
-	return Ok(std::shared_ptr<kasofs::SharedContent>{file->ctl});
+	return Ok(file->mem ? std::shared_ptr<kasofs::SharedContent>{file->mem}
+						: std::shared_ptr<kasofs::SharedContent>{file->ctl});
 }
 
 
@@ -591,9 +639,15 @@ GpuFS::seek(OpenFID, INode&, size_type offset, SeekDirection) {
 }
 
 
+/// Programs make a file empty before they write it. For a buffer that means nothing, as for a disk: it keeps its
+/// content.
 gpud::Result<void>
-GpuFS::truncate(OpenFID, INode&, size_type size) {
-	if (size != 0) {
+GpuFS::truncate(OpenFID fid, INode&, size_type size) {
+	auto const* const file = _tables->fileOf(fid);
+	if (!file) {
+		return makeError(GenericError::BADF, "truncate");
+	}
+	if (size != 0 && !(file->mem && size == _tables->describe(file->id).dataSize)) {
 		return notSupported("truncate");
 	}
 

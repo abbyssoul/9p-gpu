@@ -37,25 +37,6 @@ namespace {
 
 class TestGpuFs : public TestShare {
 protected:
-	/// Each read goes on where the one before it ended.
-	Names listOneByOne(std::string const& path) {
-		auto names	= Names{};
-		auto offset = uint64{0};
-		auto more	= true;
-		while (more && names.size() < 100) {
-			more			= false;
-			auto const read = vfs->readDirectory(Me, (*find(path)).id, offset,
-												 [&](kasofs::Entry const& entry, kasofs::INode const&, uint64 next) {
-													 names.emplace_back(entry.name.data(), entry.name.size());
-													 offset = next;
-													 more	= true;
-													 return false;
-												 });
-			EXPECT_TRUE(read);
-		}
-		return names;
-	}
-
 	/// Any one of ours.
 	static void killAWorker() {
 		auto process = pid_t{0};
@@ -99,15 +80,15 @@ TEST_F(TestGpuFs, hasTheFilesOfAShare) {
 	auto const context = clone();
 	ASSERT_TRUE(context);
 	EXPECT_EQ("ctx/1", context->path);
-	EXPECT_EQ((Names{"ctl", "status"}), list("ctx/1"));
+	EXPECT_EQ((Names{"ctl", "status", "mem"}), list("ctx/1"));
 	EXPECT_EQ(Names{"1"}, list("ctx"));
 	auto all = std::set<uint64>{};
 	for (auto const& expected :
 		 {Expected{"", kasofs::NodeKind::Directory, 0555}, Expected{"version", kasofs::NodeKind::File, 0444},
 		  Expected{"info", kasofs::NodeKind::File, 0444}, Expected{"clone", kasofs::NodeKind::File, 0660},
 		  Expected{"ctx", kasofs::NodeKind::Directory, 0550}, Expected{"ctx/1", kasofs::NodeKind::Directory, 0550},
-		  Expected{"ctx/1/ctl", kasofs::NodeKind::File, 0660},
-		  Expected{"ctx/1/status", kasofs::NodeKind::File, 0444}}) {
+		  Expected{"ctx/1/ctl", kasofs::NodeKind::File, 0660}, Expected{"ctx/1/status", kasofs::NodeKind::File, 0444},
+		  Expected{"ctx/1/mem", kasofs::NodeKind::Directory, 0550}}) {
 		SCOPED_TRACE(expected.path);
 		auto const node = find(expected.path);
 		ASSERT_TRUE(node);
@@ -121,7 +102,7 @@ TEST_F(TestGpuFs, hasTheFilesOfAShare) {
 		EXPECT_NE(0U, attributes.fileId);
 		all.insert(attributes.fileId);
 	}
-	EXPECT_EQ(8U, all.size());
+	EXPECT_EQ(9U, all.size());
 }
 
 
@@ -130,9 +111,9 @@ TEST_F(TestGpuFs, hasNoOtherNames) {
 	mount();
 	auto const context = clone();
 	ASSERT_TRUE(context);
-	for (auto const* const path : {"stats", "Version", "version ", "ctx/0", "ctx/2", "ctx/01", "ctx/+1", "ctx/-1",
-								   "ctx/1 ", "ctx/x", "ctx/ctl", "ctx/67108863", "ctx/67108864", "ctx/4294967297",
-								   "ctx/99999999999999999999", "ctx/1/mem", "ctx/1/x", "ctx/1/clone"}) {
+	for (auto const* const path :
+		 {"stats", "Version", "version ", "ctx/0", "ctx/2", "ctx/01", "ctx/+1", "ctx/-1", "ctx/1 ", "ctx/x", "ctx/ctl",
+		  "ctx/67108863", "ctx/67108864", "ctx/4294967297", "ctx/99999999999999999999", "ctx/1/x", "ctx/1/clone"}) {
 		EXPECT_EQ(ENOENT, errorOf(find(path))) << path;
 	}
 }
@@ -486,7 +467,7 @@ TEST_F(TestGpuFs, listsWhileContextsComeAndGo) {
 	EXPECT_EQ((Names{"5", "6"}), list("ctx", 3, 2));
 	EXPECT_EQ(list("ctx"), listOneByOne("ctx"));
 	EXPECT_EQ(list(""), listOneByOne(""));
-	EXPECT_EQ((Names{"ctl", "status"}), listOneByOne("ctx/1"));
+	EXPECT_EQ((Names{"ctl", "status", "mem"}), listOneByOne("ctx/1"));
 	EXPECT_EQ((Names{"7", "8", "9", "10", "11", "13"}), list("ctx", 6));
 	EXPECT_EQ(Names{}, list("ctx", 13));
 	EXPECT_EQ(Names{}, list("ctx", ~uint64{0}));
@@ -515,7 +496,7 @@ TEST_F(TestGpuFs, opensDirectories) {
 	mount();
 	auto context = clone();
 	ASSERT_TRUE(context);
-	for (auto const* const path : {"", "ctx", "ctx/1"}) {
+	for (auto const* const path : {"", "ctx", "ctx/1", "ctx/1/mem"}) {
 		auto directory = open(path);
 		ASSERT_TRUE(directory) << path;
 		EXPECT_EQ((std::pair<std::string, int>{"", EISDIR}), readAll(*directory)) << path;

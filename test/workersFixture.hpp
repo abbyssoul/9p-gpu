@@ -75,6 +75,9 @@ struct TestProcesses final : public WorkerProcesses {
 			return Solace::makeError(Solace::GenericError::AGAIN, "test");
 		}
 		auto made = WorkerProcesses::start(request);
+		if (made) {
+			lastStarted = (*made).id;
+		}
 		std::this_thread::sleep_for(delayAfter.load());
 		return made;
 	}
@@ -85,6 +88,7 @@ struct TestProcesses final : public WorkerProcesses {
 
 	std::atomic<bool>					   isStarting{false};
 	std::atomic<bool>					   failsToStart{false};
+	std::atomic<pid_t>					   lastStarted{-1};
 	std::atomic<bool>					   areStuck{false};
 	std::atomic<std::chrono::milliseconds> delayBefore{std::chrono::milliseconds{0}};
 	std::atomic<std::chrono::milliseconds> delayAfter{std::chrono::milliseconds{0}};

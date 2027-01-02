@@ -208,6 +208,26 @@ protected:
 		return read ? names : std::vector<std::string>{"error " + std::to_string(errorOf(read))};
 	}
 
+	/// Each read goes on where the one before it ended.
+	std::vector<std::string> listOneByOne(std::string const& path) {
+		auto names	= std::vector<std::string>{};
+		auto offset = Solace::uint64{0};
+		auto more	= true;
+		while (more && names.size() < 100) {
+			more = false;
+			auto const read =
+				vfs->readDirectory(Me, (*find(path)).id, offset,
+								   [&](kasofs::Entry const& entry, kasofs::INode const&, Solace::uint64 next) {
+									   names.emplace_back(entry.name.data(), entry.name.size());
+									   offset = next;
+									   more	  = true;
+									   return false;
+								   });
+			EXPECT_TRUE(read);
+		}
+		return names;
+	}
+
 	/// No worker is left, and there is room for as many contexts as at first.
 	static bool isEmpty() {
 		return becomesTrue([]() {

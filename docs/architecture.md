@@ -232,8 +232,8 @@ before it uses another one.
 
 ### 4.3 Sharing between threads
 
-- `SharedContent` must not refer to its driver or the VFS. So each holds a `std::shared_ptr<GpuContext>`, which has the
-  connection to the worker, and never a pointer to `GpuFS`.
+- `SharedContent` must not refer to its driver or the VFS. So each has a reference to the `Context`, which has
+  the connection to the worker, and never a pointer to `GpuFS`. That of an open buffer is weak, as it is no lease.
 - A context has one mutex for its tables and replies. It is held for short, and **never** while anything waits for the worker
   or a system call. The server's thread takes it for metadata.
 - Objects that a `ctl` command makes appear in the tree without the VFS having made them. `GpuFS` reports them through

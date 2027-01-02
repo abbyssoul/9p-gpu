@@ -1,6 +1,6 @@
 # Step 4 of Phase 1: Buffers as Files
 
-**Status:** accepted, January 2027, with all [decisions](#decisions). No part is built yet. It has the details for
+**Status:** accepted, January 2027, with all [decisions](#decisions). **Part 1 of [2](#order-of-work) is built.** It has the details for
 [step 4 of the plan](phase-1-plan.md#4-membid).
 
 **Result:** `ctx/<cid>/mem/<bid>`: programs and shells read and write the memory of the GPU as a file, such as `cp a.bin mem/1`.
@@ -70,7 +70,8 @@ into the shared memory, and into the buffer. That is not worth a change before a
   mutex nobody holds while waiting.
 - **`ro` and `wo` of `alloc`** are for kernels. Clients can always read and write.
 - **Lost contexts:** the names stay until the context is closed, and each transfer gives `EIO`. After `destroy`, it is `ECANCELED`.
-- **To have a buffer open is no lease.** Otherwise a program that forgets a file would keep the GPU's memory of all others.
+- **To have a buffer open is no lease.** Otherwise a program that forgets a file would keep the GPU's memory of all others. The file does not even
+  have a reference to its context that keeps it, or it would take a place of `max-contexts`. Once the context is closed, it gives `ECANCELED`.
 - **Order:** requests of the same client can overtake each other. Who needs an order waits for the answer, as the
   [specification](filesystem-spec.md#4-ordering-and-round-trips) says. `fsync` comes after all earlier writes, and has nothing to do.
 
@@ -98,7 +99,7 @@ for a place holds a thread, and is woken when the context ends.
 
 | File | Change |
 | --- | --- |
-| `src/memFile.{hpp,cpp}` | `MemFile`: a `SharedContent` of one open buffer. It has the `Context` and the number. It is made once by `open`, so that requests allocate nothing |
+| `src/memFile.{hpp,cpp}` | `MemFile`: a `SharedContent` of one open buffer. It has a weak reference to the `Context`, and the number. It is made once by `open`, so that requests allocate nothing |
 | `src/gpuFs.cpp` | `mem` in a context, its list, sizes, and `open`. About 60 lines |
 | `src/gpuContext.{hpp,cpp}` | `nextBuffer(after)`: number and size of the next one, for the list |
 
@@ -118,7 +119,9 @@ for a place holds a thread, and is woken when the context ends.
 
 Each is a commit with its tests:
 
-1. **The files:** names, lists, sizes, `MemFile`, and truncation, with the tests in C++.
+1. **The files** *(done)*: names, lists, sizes, `MemFile`, and truncation, with the tests in C++. 18 faults that were caused on purpose were all
+   noticed, two of them only after a better test. A third one showed that a check in `open` was not needed: the `Vfs` refuses a buffer
+   that is gone before that.
 2. **Whole daemon:** the Python client, the mount, clients that leave, `SIGTERM`, and the program that measures.
 
 **Stop if** a transfer of one context has to wait for another that hangs while threads are free, or if a request over the socket copies data on the

@@ -183,6 +183,15 @@ public:
 	/// @return Size of a buffer, or none if there is no such one.
 	auto bufferSize(BufferId buffer) const noexcept -> Solace::Optional<Solace::uint64>;
 
+	struct BufferInfo {
+		BufferId	   id{0};
+		Solace::uint64 bytes{0};
+	};
+
+	/// @return The first buffer with a higher number that can be used, or none. So they can be listed while others come
+	/// and go.
+	auto nextBuffer(BufferId after) const noexcept -> Solace::Optional<BufferInfo>;
+
 	/// @return Number of buffers that count for Settings::maxBuffers: also those that are being made, or were freed
 	/// while commands still use them.
 	Solace::uint32 bufferCount() const noexcept;

@@ -91,16 +91,34 @@ run(Supervisor& supervisor) {
 		return vfs.open(Me, (*node).nodeId,
 						kasofs::Permissions{kasofs::Permissions::READ | kasofs::Permissions::WRITE});
 	}();
+	auto mem = [&]() {
+		auto const command	= std::string_view{"alloc 100"};
+		auto const made		= (*(*ctl).share(kasofs::Permissions{kasofs::Permissions::WRITE}))
+								  ->write(0, wrapMemory(command.data(), command.size()));
+		auto const contexts = vfs.lookup(*mounted, "ctx");
+		auto const first	= vfs.lookup((*contexts).nodeId, "1");
+		auto const buffers	= vfs.lookup((*first).nodeId, "mem");
+		auto const node		= vfs.lookup((*buffers).nodeId, "1");
+		return vfs.open(Me, (*node).nodeId,
+						kasofs::Permissions{kasofs::Permissions::READ | kasofs::Permissions::WRITE});
+	}();
+	auto bytes	 = (*mem).share(kasofs::Permissions{kasofs::Permissions::WRITE}).moveResult();
 	auto content = (*ctl).share(kasofs::Permissions{kasofs::Permissions::WRITE}).moveResult();
 
 	failsAllocations  = true;
 	auto const canNot = cannotAllocate();  // Or this would test nothing
 	failures		  = 0;
-	auto wrong		  = 0;
+	auto	   wrong  = 0;
+	auto	   data	  = std::array<char, 101>{"abc"};
+	auto const view	  = [&](size_t size) { return wrapMemory(data.data(), size); };
+	wrong += !bytes->write(97, view(3)) || bytes->write(0, view(101)) || bytes->write(100, view(1));
+	data[0] = 'x';
+	wrong += !bytes->read(97, view(100)) || data[0] != 'a' || !bytes->sync();
 	for (auto const& [command, expected] : {
-			 std::pair{"alloc 500\n", "ok 1\n"},
-			 std::pair{"alloc 501\n", "error ENOMEM vram-mib\n"},
 			 std::pair{"free 1\n", "ok\n"},
+			 std::pair{"alloc 500\n", "ok 2\n"},
+			 std::pair{"alloc 501\n", "error ENOMEM vram-mib\n"},
+			 std::pair{"free 2\n", "ok\n"},
 			 std::pair{"nonsense\n", "error EINVAL there is no such command\n"},
 			 std::pair{"destroy\n", "ok\n"},
 			 std::pair{"alloc 1\n", "error ECANCELED closed\n"},
@@ -110,6 +128,9 @@ run(Supervisor& supervisor) {
 		auto const read	   = (*ctl).readAtOnce(0, wrapMemory(reply.data(), reply.size()));
 		wrong += !written || !read || std::string_view{reply.data()} != expected;
 	}
+	wrong += bool{bytes->read(0, view(1))};
+	bytes.reset();
+	{ auto const closed = mem.moveResult(); }
 	content.reset();
 	{ auto const closed = ctl.moveResult(); }
 	for (auto const& wait : waits) {

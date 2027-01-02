@@ -273,6 +273,17 @@ GpuContext::bufferSize(BufferId buffer) const noexcept {
 }
 
 
+Optional<GpuContext::BufferInfo>
+GpuContext::nextBuffer(BufferId after) const noexcept {
+	auto const lock	 = std::lock_guard{_mutex};
+	auto const first = std::ranges::upper_bound(_buffers, after, {}, &Buffer::id);
+	auto const found = std::find_if(first, _buffers.end(),
+									[](auto const& item) noexcept { return item.state == Buffer::State::Usable; });
+
+	return found != _buffers.end() ? Optional<BufferInfo>{BufferInfo{found->id, found->bytes}} : none;
+}
+
+
 GpuContext::Buffer*
 GpuContext::find(BufferId buffer) noexcept {
 	auto const found = std::ranges::lower_bound(_buffers, buffer, {}, &Buffer::id);

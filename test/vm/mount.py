@@ -101,7 +101,7 @@ class MountTest(gpud.WorkerTest):
         self.assertEqual("clone\nctx\ninfo\nversion\n", self.shell("ls"))
         self.assertEqual("9p-gpu 1\n", self.shell("cat version"))
         self.assertIn("backend: mock\n", self.shell("cat info"))
-        self.assertEqual("1\nctl\nstatus\n", self.shell("exec 3<clone; read c <&3; ls ctx; ls ctx/$c"))
+        self.assertEqual("1\nctl\nmem\nstatus\n", self.shell("exec 3<clone; read c <&3; ls ctx; ls ctx/$c"))
         self.nothing_is_left()
 
     def test_all_shares_in_one_mount(self):
