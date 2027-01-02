@@ -28,8 +28,10 @@
 
 #include <solace/types.hpp>
 
+#include <array>
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include <time.h>
@@ -66,8 +68,12 @@ public:
 	time_t		   madeAt() const noexcept { return _madeAt; }
 
 	/// End it, and hide it from now on: for its clients it is gone, although some have it open. Any thread can do that.
-	void destroy() noexcept;
+	/// @return False if that was done already.
+	bool destroy() noexcept;
 	bool isDestroyed() const noexcept { return _isDestroyed; }
+
+	/// Keep an error of a command for "status", until the next one.
+	void noteError(Solace::Error const& error) noexcept;
 
 	/// Content of "status", now.
 	std::string describe() const;
@@ -82,6 +88,9 @@ private:
 	ShareQuota::Charge const			_lease;
 	time_t const						_madeAt{::time(nullptr)};
 	std::atomic<bool>					_isDestroyed{false};
+
+	mutable std::mutex	  _mutex{};  //!< Nobody waits while holding it
+	std::array<char, 200> _lastError{"none"};  //!< It ends with a zero
 };
 
 }  // End of namespace gpud

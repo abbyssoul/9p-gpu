@@ -17,6 +17,7 @@
 
 #include "context.hpp"
 #include "contextWaits.hpp"
+#include "ctlFile.hpp"
 #include "shareQuota.hpp"
 
 #include <solace/posixErrorDomain.hpp>
@@ -123,6 +124,7 @@ struct OpenFile {
 	gpud::NodeId			 id;
 	std::shared_ptr<Context> context{};  //!< If it has one
 	std::string				 text{};  //!< As of when it was opened
+	std::shared_ptr<CtlFile> ctl{};  //!< If it is one: this has its replies
 
 	/// Whether it keeps the context alive.
 	bool isLease() const noexcept { return id.kind == gpud::NodeKind::Clone || id.kind == gpud::NodeKind::CtxCtl; }
@@ -335,7 +337,8 @@ GpuFS::lookup(INode const& dir, StringView name) {
 	auto const inDir  = *maybeDir;
 	auto	   found  = Optional<NodeId>{};
 	auto const findIn = [&](auto const& entries) {
-		auto const entry = std::ranges::find_if(entries, [&](auto const& item) noexcept { return name.equals(item.name); });
+		auto const entry =
+			std::ranges::find_if(entries, [&](auto const& item) noexcept { return name.equals(item.name); });
 		if (entry != std::end(entries)) {
 			found = NodeId{.kind = entry->kind, .context = inDir.context};
 		}
@@ -461,7 +464,7 @@ GpuFS::prepare(TreeRequest const& request) {
 
 
 gpud::Result<GpuFS::OpenFID>
-GpuFS::open(INode& node, Permissions) {
+GpuFS::open(INode& node, Permissions op) {
 	auto const maybeId = NodeId::fromFileId(node.fileId);
 	if (!maybeId) {
 		return makeError(GenericError::NOENT, "open");
@@ -482,7 +485,9 @@ GpuFS::open(INode& node, Permissions) {
 			file.text = context->describe();
 		} else if (id.kind == gpud::NodeKind::Clone) {  // To make a context takes a task. This is to change its size
 			return notSupported("open:clone");
-		} else if (id.kind != gpud::NodeKind::CtxCtl) {
+		} else if (id.kind == gpud::NodeKind::CtxCtl) {
+			file.ctl = std::make_shared<CtlFile>(context, op.isReadable());
+		} else {
 			return makeError(GenericError::ISDIR, "open");
 		}
 
@@ -526,6 +531,10 @@ GpuFS::readAtOnce(OpenFID fid, size_type offset, MutableMemoryView dest) {
 		}
 	}
 
+	if (file->ctl) {
+		return Ok(Optional<size_type>{file->ctl->takeReply(dest)});
+	}
+
 	auto const from	 = std::min(offset, size_type{file->text.size()});
 	auto const count = std::min(size_type{dest.size()}, file->text.size() - from);
 	if (count > 0) {
@@ -552,6 +561,19 @@ GpuFS::read(OpenFID fid, INode&, size_type offset, MutableMemoryView dest) {
 }
 
 
+/// Only commands need another thread. All else is read at once, and can not be written.
+gpud::Result<std::shared_ptr<kasofs::SharedContent>>
+GpuFS::share(OpenFID fid) {
+	auto const* const file = _tables->fileOf(fid);
+	if (!file) {
+		return makeError(GenericError::BADF, "share");
+	}
+
+	return Ok(std::shared_ptr<kasofs::SharedContent>{file->ctl});
+}
+
+
+/// The server only asks this for what it can not share. A command would have to wait here.
 gpud::Result<GpuFS::size_type>
 GpuFS::write(OpenFID, INode&, size_type, MemoryView) {
 	return notSupported("write");

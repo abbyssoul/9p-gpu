@@ -82,6 +82,8 @@ public:
 	auto readAtOnce(OpenFID fid, size_type offset, Solace::MutableMemoryView dest)
 		-> Result<Solace::Optional<size_type>> override;
 
+	auto share(OpenFID fid) -> Result<std::shared_ptr<kasofs::SharedContent>> override;
+
 	auto wait(OpenFID fid, kasofs::WaitKind kind) -> Result<std::unique_ptr<kasofs::FileWait>> override;
 	void takeReady() noexcept override;
 	int	 readyDescriptor() const noexcept override;

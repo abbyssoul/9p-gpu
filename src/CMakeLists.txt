@@ -1,7 +1,9 @@
 # Worker processes, who looks after them, and their files. Apart from the rest, so that ThreadSanitizer can have it alone
 add_library(${PROJECT_NAME}_workers STATIC
+        command.cpp
         context.cpp
         contextWaits.cpp
+        ctlFile.cpp
         gpuContext.cpp
         gpuFs.cpp
         sharedMemory.cpp
@@ -22,7 +24,6 @@ install(TARGETS 9p-gpu-worker RUNTIME DESTINATION libexec/9p-gpu COMPONENT daemo
 
 # All but main(), for the tests
 add_library(${PROJECT_NAME}_core STATIC
-        command.cpp
         config.cpp
         daemon.cpp
         log.cpp

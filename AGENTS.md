@@ -83,6 +83,7 @@ test code. Require C++23 or newer.
 - **Read a worker's socket to its end.** If it had not read all itself, Linux reports `ECONNRESET` once, before what it has sent.
 - **Refer to a `Context`, never to its `GpuContext`.** The last reference to that frees the shared memory, which takes long. `~Context` hands it over to
   the supervisor.
+- **The tag of an error of `GpuContext` is read by users of `ctl`,** after the name of its `errno`. Write words, not `function:detail`.
 - **A `ContextObserver` is called on the supervisor's thread:** it must not wait, or all contexts do. Each context gets `onStarted` once, and each
   accepted command `onFinished`. It may not have references to contexts, or none is ever freed.
 - **A wait that ends never changes a queue.** Only the supervisor enforces `kernel-timeout-ms`, for each command.

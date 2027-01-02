@@ -69,6 +69,10 @@ auto nameOf(EndReason reason) noexcept -> Solace::StringLiteral;
 auto errorFor(EndReason reason) noexcept -> Solace::Error;
 
 
+/// Name of the errno of an error, such as "ENOMEM", for programs that read a reply.
+auto nameOf(Solace::Error const& error) noexcept -> Solace::StringLiteral;
+
+
 /// Number of a buffer in its context, from 1. It is not used again.
 using BufferId	   = Solace::uint64;
 using BufferAccess = worker::BufferAccess;
@@ -149,8 +153,8 @@ public:
 	void end(EndReason reason) noexcept;
 
 	/**
-	 * Functions that ask the worker. They wait for it, and so are not for the thread of the server. If the context ends
-	 * meanwhile, they return soon, with errorFor its reason.
+	 * Functions that ask the worker. Tags of their errors are words for the users of "ctl". They wait for it, and so
+	 * are not for the thread of the server. If the context ends meanwhile, they return soon, with errorFor its reason.
 	 */
 	///@{
 

@@ -205,12 +205,15 @@ ignored.
 | `free-prog <pid>` | Destroys program `<pid>` | `ok\n` | `ENOENT` |
 | `queue [in-order\|out-of-order]` | Creates a new command queue `queue/<qid>/` (default: `in-order`) | `ok <qid>\n` | `ENOSPC`, `EINVAL` |
 | `free-queue <qid>` | Destroys queue `<qid>` (`0` cannot be freed directly) | `ok\n` | `ENOENT`, `EBUSY` |
-| `destroy` | Ends context `<cid>` at once, whatever leases it has | `ok\n` | — |
+| `destroy` | Ends context `<cid>` at once, whatever leases it has | `ok\n` | `ECANCELED` the second time |
 
 **If a command fails, the `Twrite` succeeds, and the reply is `error <name> <text>\n`**, such as `error ENOMEM
 vram-mib`. `<name>` is that of an `errno`, for programs. The text is for people, and can change. Only if the file was
 opened for writing alone, as with `>` in a shell, the `Twrite` fails with that `errno`, as nobody could read the reply.
-In both cases, `ctx/<cid>/status` has it as `last-error`.
+In both cases, `ctx/<cid>/status` has it as `last-error`, until the next failure: `last-error: ENOMEM vram-mib`.
+
+A context that was lost answers `error EIO <lost-reason>`, and one that was destroyed `error ECANCELED closed`. Before it is ready, commands other than
+`destroy` get `EAGAIN`.
 
 The reason is Linux, see [errors through a mount](#errors-through-a-mount).
 

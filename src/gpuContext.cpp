@@ -20,6 +20,7 @@
 #include <solace/posixErrorDomain.hpp>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstring>
 #include <utility>
 
@@ -48,6 +49,22 @@ Error
 gpud::errorFor(EndReason reason) noexcept {
 	return reason == EndReason::Closed ? makeError(SystemErrors::CANCELED, nameOf(reason))
 									   : makeError(GenericError::IO, nameOf(reason));
+}
+
+
+StringLiteral
+gpud::nameOf(Error const& error) noexcept {
+	switch (error.value()) {
+	case EAGAIN: return "EAGAIN";
+	case EBUSY: return "EBUSY";
+	case ECANCELED: return "ECANCELED";
+	case EFBIG: return "EFBIG";
+	case EINVAL: return "EINVAL";
+	case ENOENT: return "ENOENT";
+	case ENOMEM: return "ENOMEM";
+	case ENOSPC: return "ENOSPC";
+	default: return "EIO";  // It is the one for all that a client can not do anything about
+	}
 }
 
 
@@ -141,7 +158,7 @@ public:
 			return errorFor(_context->_reason);
 		}
 		if (request.status != 0) {
-			return makeError(static_cast<GenericError>(request.status), "worker");
+			return makeError(static_cast<GenericError>(request.status), "the device has refused it");
 		}
 
 		return Ok();
@@ -292,7 +309,7 @@ GpuContext::checkActive() const noexcept {
 		return errorFor(_reason);
 	}
 	if (_state != ContextState::Active) {
-		return makeError(GenericError::AGAIN, "context");
+		return makeError(GenericError::AGAIN, "the context still starts");
 	}
 
 	return Ok();
@@ -324,16 +341,16 @@ GpuContext::allocate(uint64 bytes, BufferAccess access) {
 			return isAllowed.moveError();
 		}
 		if (bytes == 0 || bytes > _deviceMemory.largestBuffer) {
-			return makeError(GenericError::INVAL, "allocate:size");
+			return makeError(GenericError::INVAL, "the size has to be from 1 to max-alloc-bytes");
 		}
 		if (_bufferCount >= _settings.maxBuffers) {
-			return makeError(GenericError::NOSPC, "allocate:count");
+			return makeError(GenericError::NOSPC, "max-buffers-per-context");
 		}
 		if (_lastBuffer >= _settings.lastBuffer) {
-			return makeError(GenericError::NOSPC, "allocate:number");
+			return makeError(GenericError::NOSPC, "no number is left for a buffer");
 		}
 		if (!_charge.takeBytes(bytes)) {
-			return makeError(GenericError::NOMEM, "allocate:quota");
+			return makeError(GenericError::NOMEM, "vram-mib");
 		}
 		++_bufferCount;
 		id = ++_lastBuffer;
@@ -367,7 +384,7 @@ GpuContext::free(BufferId buffer) {
 		}
 		auto* const found = find(buffer);
 		if (!found || found->state != Buffer::State::Usable) {
-			return makeError(GenericError::NOENT, "free");
+			return makeError(GenericError::NOENT, "there is no such buffer");
 		}
 		found->state = Buffer::State::Freeing;
 	}

@@ -1,6 +1,6 @@
 # Step 3 of Phase 1: `GpuFS` with Contexts
 
-**Status:** accepted, January 2027, with all [decisions](#decisions). **Parts 1 to 3 of [6](#order-of-work) are built.** It has the details for
+**Status:** accepted, January 2027, with all [decisions](#decisions). **Parts 1 to 4 of [6](#order-of-work) are built.** It has the details for
 [step 3 of the plan](phase-1-plan.md#3-gpufs-with-contexts).
 
 **Result:** `version`, `info`, `clone`, and `ctx/<cid>/` with `ctl` (`alloc`, `free`, `destroy`) and `status`, for programs and for shells
@@ -127,7 +127,8 @@ is worse than one that is refused.
 | `error <name> <text>` | It was not. `<name>` is that of an `errno`, for programs. The text is for people, and can change |
 
 - If the file was not opened for reading, a failed command fails the `Twrite` with that `errno`.
-- Each failure is also in `last-error` of `status`, in the same words.
+- Each failure is also in `last-error` of `status`, in the same words, such as `last-error: ENOMEM vram-mib`. It stays until the next failure.
+- If commands of one open file overlap, the reply is that of the one that was done last. A client that needs each reply has to wait for the `Rwrite`.
 - Commands for a context that is lost give `error EIO <reason>`, and after `destroy` `error ECANCELED closed`. While it starts, they give
   `EAGAIN`: nobody knows its number then, except from `ls`.
 - `ctl` can be read before a command, and then is empty.
@@ -196,7 +197,7 @@ New settings, each refused if it is out of range:
 | `src/gpuFs.{hpp,cpp}` | The `TreeFilesystem`, its tables, and the task of `clone` |
 | `src/context.{hpp,cpp}` | `Context`, and the text of `status` |
 | `src/contextWaits.{hpp,cpp}` | Requests that wait, the observer of each context, and the `eventfd` of the share. Step 5 uses it too |
-| `src/ctlFile.{hpp,cpp}` | `CtlFile`, in part 4 |
+| `src/ctlFile.{hpp,cpp}` | `CtlFile`: does commands, and has their reply |
 | `test/vm/` | The mount, run by the script of `9p-serial`, as in libapsio |
 
 ## Order of work
@@ -210,10 +211,10 @@ Each is a commit with its tests:
    compared with a second parser. 20 faults that were caused on purpose were all noticed.
 3. **The tree** *(done)*: `version`, `info`, `clone`, `ctx/`, and `status`, used through a `Vfs` in C++. Tests: leases in each order, a start that is slow,
    fails, or ends while somebody waits, and a wait that ends at the moment when it begins. What is gone, also by a node from before.
-   `ctl` can be opened, but takes no commands yet. 26 faults that were caused on purpose were all noticed, three only after the tests got better: to hit the
+   26 faults that were caused on purpose were all noticed, three only after the tests got better: to hit the
    moment when a wait could be missed takes thousands of waits for each start.
-4. **`ctl`:** replies read byte by byte and at any offset, commands at the same time, all quotas with their errors, and the two ways to report
-   them.
+4. **`ctl`** *(done)*: replies read byte by byte and at any offset, commands at the same time, all quotas with their errors, and the two ways to report
+   them. 18 faults that were caused on purpose were all noticed. That `ro` and `wo` reach the worker is not tested before kernels use buffers, in step 5.
 5. **The daemon:** `--check`, `SIGTERM` during each operation, and clients that leave at any moment of `clone`. Afterwards, no process, place, or
    descriptor is left. With the Python client.
 6. **The mount:** each line of [what Linux does](#what-linux-does) is a test. It does not run in CI, as it needs a kernel that can be read.

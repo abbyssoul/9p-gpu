@@ -14,7 +14,7 @@
  *  limitations under the License.
  */
 /*******************************************************************************
- * 9p-gpud unit tests: to close files of a share, and to end waits, takes no memory
+ * 9p-gpud unit tests: to do commands, close files of a share, and end waits takes no memory
  *	@file		test/test_gpuFsAllocation.cpp
  ******************************************************************************/
 #include "failingAllocations.hpp"
@@ -22,10 +22,14 @@
 
 #include <kasofs/vfs.hpp>
 
+#include <array>
 #include <chrono>
+#include <cstring>
 #include <iostream>
 #include <memory>
+#include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <sys/wait.h>
@@ -77,9 +81,37 @@ run(Supervisor& supervisor) {
 		waits.push_back(files.back().wait(kasofs::WaitKind::Data).moveResult());
 	}
 
+	auto ctl = [&]() {  // Of one that is ready
+		while (!*files[0].readAtOnce(0, {})) {
+			std::this_thread::sleep_for(1ms);
+		}
+		auto const contexts = vfs.lookup(*mounted, "ctx");
+		auto const first	= vfs.lookup((*contexts).nodeId, "1");
+		auto const node		= vfs.lookup((*first).nodeId, "ctl");
+		return vfs.open(Me, (*node).nodeId,
+						kasofs::Permissions{kasofs::Permissions::READ | kasofs::Permissions::WRITE});
+	}();
+	auto content = (*ctl).share(kasofs::Permissions{kasofs::Permissions::WRITE}).moveResult();
+
 	failsAllocations  = true;
 	auto const canNot = cannotAllocate();  // Or this would test nothing
 	failures		  = 0;
+	auto wrong		  = 0;
+	for (auto const& [command, expected] : {
+			 std::pair{"alloc 500\n", "ok 1\n"},
+			 std::pair{"alloc 501\n", "error ENOMEM vram-mib\n"},
+			 std::pair{"free 1\n", "ok\n"},
+			 std::pair{"nonsense\n", "error EINVAL there is no such command\n"},
+			 std::pair{"destroy\n", "ok\n"},
+			 std::pair{"alloc 1\n", "error ECANCELED closed\n"},
+		 }) {
+		auto	   reply   = std::array<char, 100>{};
+		auto const written = content->write(0, wrapMemory(command, std::strlen(command)));
+		auto const read	   = (*ctl).readAtOnce(0, wrapMemory(reply.data(), reply.size()));
+		wrong += !written || !read || std::string_view{reply.data()} != expected;
+	}
+	content.reset();
+	{ auto const closed = ctl.moveResult(); }
 	for (auto const& wait : waits) {
 		wait->start(listener);
 	}
@@ -103,9 +135,9 @@ run(Supervisor& supervisor) {
 	}
 	failsAllocations = false;
 
-	if (!canNot || failures != 0 || calls != static_cast<int>(Count / 2) || areLeft) {
+	if (!canNot || failures != 0 || wrong != 0 || calls != static_cast<int>(Count / 2) || areLeft) {
 		std::cerr << "Fails allocations: " << canNot << ", tried: " << failures << ", calls: " << calls
-				  << ", processes left: " << areLeft << '\n';
+				  << ", wrong replies: " << wrong << ", processes left: " << areLeft << '\n';
 		return 1;
 	}
 

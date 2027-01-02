@@ -36,6 +36,7 @@ add_executable(test_workers EXCLUDE_FROM_ALL main_gtest.cpp ci/teamcity_messages
     test_workerCommands.cpp
     test_workerIsolation.cpp
     test_workerLifetime.cpp
+    test_ctl.cpp
     test_gpuFs.cpp
     )
 target_link_libraries(test_workers ${PROJECT_NAME}_workers GTest::gtest)

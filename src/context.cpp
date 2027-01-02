@@ -68,10 +68,22 @@ Context::~Context() {
 }
 
 
-void
+bool
 Context::destroy() noexcept {
-	_isDestroyed = true;
+	auto const wasDestroyed = _isDestroyed.exchange(true);
 	_gpu->end(EndReason::Closed);
+
+	return !wasDestroyed;
+}
+
+
+void
+Context::noteError(Error const& error) noexcept {
+	auto const lock = std::lock_guard{_mutex};
+	auto const end =
+		std::format_to_n(_lastError.data(), _lastError.size() - 1, "{} {}", nameOf(error).data(), error.tag().data())
+			.out;
+	*end = '\0';
 }
 
 
@@ -83,11 +95,18 @@ Context::describe() const {
 						: state == ContextState::Starting ? std::string_view{"starting"}
 														  : std::string_view{"active"};
 
+	auto lastError = decltype(_lastError){};
+	{
+		auto const lock = std::lock_guard{_mutex};
+		lastError		= _lastError;
+	}
+
 	return std::format("context-id: {}\n"
 					   "state: {}\n"
 					   "lost-reason: {}\n"
 					   "vram-allocated-bytes: {}\n"
 					   "buffers: {}\n"
-					   "last-error: none\n",
-					   number(), name, nameOf(reason).data(), _gpu->chargedBytes(), _gpu->bufferCount());
+					   "last-error: {}\n",
+					   number(), name, nameOf(reason).data(), _gpu->chargedBytes(), _gpu->bufferCount(),
+					   lastError.data());
 }
