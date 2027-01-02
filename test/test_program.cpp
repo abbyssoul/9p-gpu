@@ -286,10 +286,10 @@ TEST_F(TestProgram, isBuiltWhileOthersGoOn) {
 	ASSERT_EQ("ok 1\n", ask(*opened->ctl, "alloc 4\n"));
 	auto	   source = open(path + "/source", WriteOnly);
 	auto	   build  = open(path + "/build", ReadWrite);
+	auto const shared = *(*build).share(WriteOnly);  // Only this thread may use the files
 	auto const began  = Clock::now();
 	auto	   result = -1;
-	auto	   thread = std::thread{
-		[&]() noexcept { result = send(*(*build).share(WriteOnly), "format=opencl-c options=-mock-sleep\n"); }};
+	auto	   thread = std::thread{[&]() noexcept { result = send(shared, "format=opencl-c options=-mock-sleep\n"); }};
 	EXPECT_TRUE(becomesTrue([&]() { return textOf(path + "/build") == "state: building\n"; }));
 	EXPECT_EQ("error EBUSY the program is being built\n", ask(*opened->ctl, "free-prog 1\n"));
 	EXPECT_EQ(EBUSY, send(*(*source).share(WriteOnly), "x"));

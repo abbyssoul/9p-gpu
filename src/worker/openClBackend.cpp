@@ -127,7 +127,7 @@ public:
 	ClWork(ClWork const&)			  = delete;
 	ClWork& operator= (ClWork const&) = delete;
 
-	Solace::Result<void, Error> start(GpuQueue& queue) final {
+	Solace::Result<void, Error> start(GpuQueue& queue) override {
 		if (auto const error = enqueue(static_cast<ClQueue&>(queue).get(), &_event); error != CL_SUCCESS) {
 			_event = nullptr;
 			return _backend.fail(error);
@@ -135,7 +135,7 @@ public:
 		return Ok();
 	}
 
-	Solace::Result<GpuTimes, Error> finish() final {
+	Solace::Result<GpuTimes, Error> finish() override {
 		if (auto const error = _backend._cl.clWaitForEvents(1, &_event); error != CL_SUCCESS) {
 			return _backend.fail(error);
 		}
