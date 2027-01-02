@@ -211,7 +211,7 @@ class OpenClTest(gpud.WorkerTest):
         """All kinds of them, offsets of the work, and groups."""
         context = self.context()
         program = context.program("""
-            kernel void all(global ulong* to, ulong a, uint b, float c, local uint* sums) {
+            kernel void every(global ulong* to, ulong a, uint b, float c, local uint* sums) {
                 if (get_local_id(0) == 0) { sums[0] = 0; }
                 barrier(CLK_LOCAL_MEM_FENCE);
                 atomic_add((volatile local int*)sums, (int)get_global_id(0));
@@ -221,7 +221,7 @@ class OpenClTest(gpud.WorkerTest):
         size = 8 * 64
         buffer = context.buffer(size)
         big = (1 << 62) + 5
-        context.run(f"{program} all 32 --offset 16 --local 8 --args buf:{buffer} u64:{big} u32:7 f32:3 "
+        context.run(f"{program} every 32 --offset 16 --local 8 --args buf:{buffer} u64:{big} u32:7 f32:3 "
                     "local:64")
         found = struct.unpack(f"<{size // 8}Q", context.read(buffer, size))
         expected = [0] * (size // 8)
@@ -232,10 +232,10 @@ class OpenClTest(gpud.WorkerTest):
         for wrong in (f"buf:{buffer} u64:1 u32:1 f32:1", f"u64:{buffer} u64:1 u32:1 f32:1 local:64",
                       f"buf:{buffer} buf:{buffer} u32:1 f32:1 local:64",
                       f"buf:{buffer} u64:1 u32:1 f32:1 buf:{buffer}"):
-            self.assertRegex(context.dispatch(f"{program} all 32 --args {wrong}"), "^error EINVAL ", wrong)
+            self.assertRegex(context.dispatch(f"{program} every 32 --args {wrong}"), "^error EINVAL ", wrong)
             context.ask("reset", 3)
         for sizes in ("0", "32 --local 7", "32 --local 32 --offset 1 1", "1048576 --local 1048576"):
-            self.assertRegex(context.dispatch(f"{program} all {sizes} --args buf:{buffer} u64:1 u32:1 f32:1 local:64"),
+            self.assertRegex(context.dispatch(f"{program} every {sizes} --args buf:{buffer} u64:1 u32:1 f32:1 local:64"),
                              "^error EINVAL ", sizes)
             context.ask("reset", 3)
         self.assertRegex(context.dispatch(f"{program} other 32"), "^error ENOENT ")
@@ -282,7 +282,8 @@ class OpenClTest(gpud.WorkerTest):
                 program, reply = context.build(f'#include "{secret}"\nkernel void k() {{}}')
                 self.assertRegex(reply, "^error EINVAL ")
                 log = context.log(program)
-                self.assertEqual(setting == "no", "7f3a91c0" in log, log)
+                # Some compilers show the line, and others only say where in the file it is
+                self.assertEqual(setting == "no", "7f3a91c0" in log or "secret.key:1" in log, log)
 
     def test_new_buffers_have_zeros(self):
         """Also where another context has just had data."""
@@ -306,7 +307,7 @@ class OpenClTest(gpud.WorkerTest):
 
     def test_eight_contexts_at_once(self):
         """Each has its own numbers, and nobody gets those of another."""
-        source = """kernel void mix(global uint* a, uint seed) {
+        source = """kernel void stir(global uint* a, uint seed) {
             uint v = a[get_global_id(0)];
             for (uint i = 0; i < 1000; ++i) { v = v * 1664525u + seed; }
             a[get_global_id(0)] = v; }"""
@@ -320,7 +321,7 @@ class OpenClTest(gpud.WorkerTest):
         for turn in range(5):
             for i, (context, program, buffer) in enumerate(ready):
                 seed = 1000 * turn + i
-                self.assertRegex(context.dispatch(f"{program} mix {count} --args buf:{buffer} u32:{seed}"), "^ok ")
+                self.assertRegex(context.dispatch(f"{program} stir {count} --args buf:{buffer} u32:{seed}"), "^ok ")
                 values[i] = [(v * factor + offset * seed) % 2**32 for v in values[i]]
         for i, (context, _, buffer) in enumerate(ready):
             context.client.fsync(4)

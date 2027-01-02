@@ -73,7 +73,7 @@ public:
 	static apsio::Result<std::unique_ptr<Daemon>> make(Config const& config, Log& log, Mode mode = Mode::Serve);
 
 	/// @param directory The only one that workers can write to. It is removed at the end.
-	Daemon(PassKey, Config const& config, Log& log, User user, Mode mode, std::string directory);
+	Daemon(PassKey, Config const& config, Log& log, User user, Mode mode, std::string const& directory);
 
 	~Daemon();
 

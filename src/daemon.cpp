@@ -214,12 +214,12 @@ limitsFor(Config const& config) noexcept {
 }  // anonymous namespace
 
 
-Daemon::Daemon(PassKey, Config const& config, Log& log, User user, Mode mode, std::string directory)
+Daemon::Daemon(PassKey, Config const& config, Log& log, User user, Mode mode, std::string const& directory)
 	: _log{log}
 	, _user{mv(user)}
 	, _keyFile{toString(config.tls.key)}
 	, _memory{MemoryManager::size_type{config.memoryMiB} * 1024 * 1024}
-	, _scratch{mv(directory)}
+	, _scratch{directory}
 	, _processes{{.directory = _scratch.path, .isConfined = config.confinesWorkers}}
 	, _vfs{kasofs::User{0, 0}, kasofs::FilePermissions{0755}}  // Nobody attaches as root, so only startup writes here
 	, _guard{reserveOf(config, _systemMemory.total())} {
