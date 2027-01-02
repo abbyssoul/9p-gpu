@@ -132,3 +132,58 @@ jobs:
       - run: bash ci/export-deps.sh
       - run: ./configure --enable-debug
       - run: make test-threads CONAN_FLAGS="$SKIP_TESTS"
+
+  # The Linux kernel's 9P client, which only root can use: so it is in a virtual machine
+  mount:
+    name: Mounts in a virtual machine
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: abbyssoul/9p-serial
+          ref: 880fea98ccaf29fb2d59da4c41f726eb95eae81d
+          path: build/9p-serial
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install conan==2.34.0 ninja==1.13.0
+      - run: conan profile detect --force
+
+      - name: Cache Conan packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.conan2/p
+          key: conan-2.34-ubuntu-24.04-g++-23-Release-${{ hashFiles('conanfile.py', 'ci/export-deps.sh') }}
+
+      # The kernel of this computer can lack the modules for 9P
+      - name: Get a kernel and the virtual machine
+        run: |
+          sudo apt-get update
+          version=$(apt-cache depends linux-image-generic | sed -n 's/.*Depends: linux-image-\([0-9].*-generic\)$/\1/p')
+          sudo apt-get install -y --no-install-recommends "linux-image-$version" "linux-modules-extra-$version" \
+            qemu-system-x86 busybox-static cpio zstd zsh libssl-dev
+          sudo install -m 644 "/boot/vmlinuz-$version" build/vmlinuz
+          echo "KERNEL_VERSION=$version" >> "$GITHUB_ENV"
+
+      # Without it, the machine would be so slow that the time limits of the tests say nothing
+      - name: Allow KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle
+          test -w /dev/kvm
+
+      - run: bash ci/export-deps.sh
+      - run: ./configure
+      - run: make daemon CONAN_FLAGS="$SKIP_TESTS"
+      - name: Test
+        run: |
+          # Another user runs the daemon in the machine, and can not read the directory of this one
+          sudo mkdir /opt/9p-gpu
+          sudo cp -r build/Release/bin build/Release/libexec test docs /opt/9p-gpu/
+          NINEP_GPUD=/opt/9p-gpu/bin/9p-gpud SERIAL_9P=$PWD/build/9p-serial KERNEL=$PWD/build/vmlinuz TIMEOUT=300 \
+            /opt/9p-gpu/test/vm/run.sh
