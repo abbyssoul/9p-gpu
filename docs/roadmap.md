@@ -58,6 +58,8 @@ run from a shell on a mount with the Linux kernel's client and `cache=none`, wit
 
 ## Phase 2 — The Complete Daemon
 
+**Done,** January 2027.
+
 **Goal:** the whole v1 schema, for clients on the network.
 
 The [plan](phase-2-plan.md) is one with that of Phase 3, as what a first release needs comes first.

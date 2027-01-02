@@ -33,11 +33,12 @@ using namespace gpud;
 gpud::Result<std::shared_ptr<ReadyWaits>>
 ReadyWaits::make() {
 	auto event = Descriptor{::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)};
-	if (!event.isOpen()) {
+	auto news  = Descriptor{::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)};
+	if (!event.isOpen() || !news.isOpen()) {
 		return makeErrno("waits");
 	}
 
-	return Ok(std::make_shared<ReadyWaits>(PassKey{}, mv(event)));
+	return Ok(std::make_shared<ReadyWaits>(PassKey{}, mv(event), mv(news)));
 }
 
 
@@ -71,6 +72,47 @@ ReadyWaits::next() noexcept {
 	wait.leave();
 
 	return std::exchange(wait._listener, nullptr);
+}
+
+
+void
+ReadyWaits::signalNews() noexcept {
+	auto const					one		= uint64{1};
+	[[maybe_unused]] auto const written = ::write(_news.get(), &one, sizeof(one));
+}
+
+
+void
+ReadyWaits::takeNews(kasofs::FunctionRef<void(uint64)> const& visitor) {
+	auto						ignored = uint64{0};
+	[[maybe_unused]] auto const size	= ::read(_news.get(), &ignored, sizeof(ignored));  // First, to miss none
+	for (auto const& watched : _watched) {
+		auto hasNews = false;
+		{
+			auto const lock = std::lock_guard{_mutex};
+			hasNews			= std::exchange(watched.queue->_hasNews, false);
+		}
+		if (hasNews) {
+			visitor(watched.fileId);
+		}
+	}
+}
+
+
+void
+ReadyWaits::unwatch(uint64 fileId) noexcept {
+	auto const found = std::ranges::find(_watched, fileId, &Watched::fileId);
+	if (found == _watched.end()) {
+		return;
+	}
+
+	{
+		auto const lock			 = std::lock_guard{_mutex};
+		found->queue->_isWatched = false;
+		found->queue->_hasNews	 = false;
+	}
+	std::swap(*found, _watched.back());
+	_watched.pop_back();
 }
 
 
@@ -134,6 +176,7 @@ makeEvent(BatchResult const& result, uint32 command) noexcept {
 void
 ContextWaits::onFinished(GpuContext&, BatchResult const& result) noexcept {
 	auto isAnyOver = false;
+	auto isNews	   = false;
 	{
 		auto const	lock  = std::lock_guard{_ready->_mutex};
 		auto* const queue = find(result.queue);
@@ -141,6 +184,7 @@ ContextWaits::onFinished(GpuContext&, BatchResult const& result) noexcept {
 			return;
 		}
 		queue->_lastFinished = result.number;
+		isNews				 = queue->noteNews();
 		queue->add(makeEvent(result, QueueEvent::WholeBatch));
 		if (result.status != 0) {
 			for (auto* const wait : queue->_forBatches) {  // All of them wait for this one too
@@ -162,6 +206,9 @@ ContextWaits::onFinished(GpuContext&, BatchResult const& result) noexcept {
 	if (isAnyOver) {
 		_ready->signal();
 	}
+	if (isNews) {
+		_ready->signalNews();
+	}
 }
 
 
@@ -175,7 +222,7 @@ ContextWaits::onProfiled(GpuContext&, BatchResult const& result, uint32 command)
 }
 
 
-void
+bool
 ContextWaits::endAll(QueueWaits& queue) noexcept {
 	queue._isOver = true;
 	for (auto* const list : {&queue._forBatches, &queue._forEvents}) {
@@ -183,18 +230,24 @@ ContextWaits::endAll(QueueWaits& queue) noexcept {
 			list->front()->moveTo(_ready->_ready);
 		}
 	}
+
+	return queue.noteNews();
 }
 
 
 void
 ContextWaits::onEnded(GpuContext&) noexcept {
+	auto isNews = false;
 	{
 		auto const lock = std::lock_guard{_ready->_mutex};
 		for (auto const& [id, queue] : _queues) {
-			endAll(*queue);
+			isNews = endAll(*queue) || isNews;
 		}
 	}
 	_ready->signal();
+	if (isNews) {
+		_ready->signalNews();
+	}
 }
 
 
@@ -209,18 +262,41 @@ ContextWaits::onQueueMade(QueueId queue) {
 
 void
 ContextWaits::onQueueFreed(QueueId queue) noexcept {
-	auto last = std::shared_ptr<QueueWaits>{};  // Destroyed without the mutex
+	auto last	= std::shared_ptr<QueueWaits>{};  // Destroyed without the mutex
+	auto isNews = false;
 	{
 		auto const lock	 = std::lock_guard{_ready->_mutex};
 		auto const found = _queues.find(queue);
 		if (found == _queues.end()) {
 			return;
 		}
-		endAll(*found->second);  // Its lists are empty now, and so nobody is left who has to find them
-		last = mv(found->second);
+		isNews = endAll(*found->second);  // Its lists are empty now, and so nobody is left who has to find them
+		last   = mv(found->second);
 		_queues.erase(found);
 	}
 	_ready->signal();
+	if (isNews) {
+		_ready->signalNews();
+	}
+}
+
+
+bool
+ContextWaits::watchFence(QueueId queue, uint64 fileId) {
+	auto& watched = _ready->_watched;
+	watched.push_back({fileId, nullptr});  // Without the mutex, as it can allocate
+	{
+		auto const lock	 = std::lock_guard{_ready->_mutex};
+		auto const found = _queues.find(queue);
+		if (found != _queues.end()) {
+			found->second->_isWatched = true;
+			watched.back().queue	  = found->second;
+			return true;
+		}
+	}
+	watched.pop_back();
+
+	return false;
 }
 
 

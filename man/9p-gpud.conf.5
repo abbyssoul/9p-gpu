@@ -116,6 +116,10 @@ From 1 to 1024, by default 16.
 Each is a process, which takes 30 to 100 MiB of the computer's memory.
 .SH LIMITS FOR EACH CONTEXT
 .TP
+.BI vram-per-context-mib: " number"
+Memory of the GPU for the buffers of one context, by default as much as for all.
+It can not be more than that.
+.TP
 .BI max-buffers-per-context: " number"
 From 1 to 65536, by default 256.
 .TP

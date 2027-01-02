@@ -50,6 +50,7 @@ public:
 		DeviceMemory   memory{};  //!< What a worker has told of the device
 		std::string	   deviceText{};  //!< More of that, see GpuContext::deviceText
 		Solace::uint64 vramLimit{0};  //!< For the buffers of all contexts
+		Solace::uint64 vramPerContext{0};  //!< For those of each context, or 0 if only the other limit counts
 		Solace::uint32 maxContexts{16};
 		Solace::uint32 maxBuffers{256};  //!< Of each context
 		Solace::uint32 maxPrograms{64};  //!< The same
@@ -90,6 +91,12 @@ public:
 	auto wait(OpenFID fid, kasofs::WaitKind kind) -> Result<std::unique_ptr<kasofs::FileWait>> override;
 	void takeReady() noexcept override;
 	int	 readyDescriptor() const noexcept override;
+
+	/// Only "fence" can be watched: others do not notice what changes them.
+	auto watch(kasofs::INode const& node) -> Result<void> override;
+	void unwatch(kasofs::INode const& node) noexcept override;
+	void takeChanges(ChangeVisitor const& visitor) override;
+	int	 changesDescriptor() const noexcept override;
 
 	auto root() -> Result<kasofs::INode> override;
 	bool userCan(kasofs::User user, kasofs::INode const& node, kasofs::Permissions op) const noexcept override;

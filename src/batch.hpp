@@ -177,6 +177,7 @@ struct BatchNeeds {
 	std::vector<Solace::uint64> programs{};  //!< The same
 	Solace::uint32				commandCount{0};
 	Solace::uint32				dispatchCount{0};
+	Solace::uint64				writtenBytes{0};  //!< That come with it
 
 	/// Read all of a batch. @return Why it is none, or can not work whatever there is.
 	/// @throws std::bad_alloc

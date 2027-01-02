@@ -25,6 +25,7 @@
 #include "gpuContext.hpp"
 
 #include <kasofs/fs.hpp>
+#include <kasofs/functionRef.hpp>
 
 #include <solace/mutableMemoryView.hpp>
 #include <solace/optional.hpp>
@@ -34,6 +35,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 
@@ -56,8 +58,9 @@ public:
 
 	static auto make() -> Result<std::shared_ptr<ReadyWaits>>;
 
-	ReadyWaits(PassKey, Descriptor&& event) noexcept
-		: _event{Solace::mv(event)} {}
+	ReadyWaits(PassKey, Descriptor&& event, Descriptor&& news) noexcept
+		: _event{Solace::mv(event)}
+		, _news{Solace::mv(news)} {}
 
 	/// It is readable while there is something to take.
 	int descriptor() const noexcept { return _event.get(); }
@@ -65,15 +68,32 @@ public:
 	/// Call the listener of each wait that is over, once. For the thread of the server.
 	void take() noexcept;
 
+	/// The same for changes of files "fence" that are watched, see kasofs::TreeFilesystem::watch.
+	int newsDescriptor() const noexcept { return _news.get(); }
+
+	/// Report the files that have changed since the last call, by INode::fileId. For the thread of the server.
+	void takeNews(kasofs::FunctionRef<void(Solace::uint64)> const& visitor);
+
+	/// Forget a file that is watched. For the thread of the server. It does not allocate.
+	void unwatch(Solace::uint64 fileId) noexcept;
+
 private:
 	friend class ContextWaits;
 	friend class ContextWait;
 	friend class EventReader;
 
 	void signal() noexcept;
+	void signalNews() noexcept;
 	auto next() noexcept -> kasofs::FileWait::Listener*;
 
-	Descriptor const _event;
+	struct Watched {
+		Solace::uint64					  fileId;
+		std::shared_ptr<class QueueWaits> queue;
+	};
+
+	Descriptor const	 _event;
+	Descriptor const	 _news;
+	std::vector<Watched> _watched{};  //!< Only for the thread of the server
 
 	/// Also for the waits of all contexts of the share. Nobody waits, or makes a system call, while holding it. That of
 	/// a GpuContext can be taken with it, but not the other way round.
@@ -103,6 +123,7 @@ public:
 	static constexpr size_t KeptEvents = 1024;
 
 private:
+	friend class ReadyWaits;
 	friend class ContextWaits;
 	friend class ContextWait;
 	friend class EventReader;
@@ -110,10 +131,15 @@ private:
 
 	void add(QueueEvent const& event) noexcept;
 
+	/// Its fence has changed. @return Whether somebody has to be told who was not told yet.
+	bool noteNews() noexcept { return _isWatched && !std::exchange(_hasNews, true); }
+
 	ReadyWaits::List		_forBatches{};  //!< In the order of the numbers that they wait for
 	ReadyWaits::List		_forEvents{};
 	Solace::uint64			_lastFinished{0};  //!< Number of the last batch that is done, or ended with the context
 	bool					_isOver{false};  //!< It was freed, or the context has ended
+	bool					_isWatched{false};  //!< It is in ReadyWaits::_watched
+	bool					_hasNews{false};
 	std::vector<QueueEvent> _events{};  //!< A ring. Empty until somebody wants to read them
 	Solace::uint64			_eventCount{0};  //!< So far, since there is a ring
 };
@@ -144,13 +170,17 @@ public:
 	/// @return Nullptr if there is no such queue.
 	std::shared_ptr<class EventReader> openEvents(QueueId queue);
 
+	/// From now on, ReadyWaits::takeNews reports each change of the fence of this queue. For the thread of the server.
+	/// @return False if there is no such queue. @throws std::bad_alloc
+	bool watchFence(QueueId queue, Solace::uint64 fileId);
+
 private:
 	friend class ContextWait;
 	friend class StartWait;
 
 	// With the mutex of _ready
 	auto find(QueueId queue) const noexcept -> QueueWaits*;
-	void endAll(QueueWaits& queue) noexcept;
+	bool endAll(QueueWaits& queue) noexcept;  //!< @return The same as QueueWaits::noteNews
 
 	std::shared_ptr<ReadyWaits> const _ready;
 

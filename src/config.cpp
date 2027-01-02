@@ -173,6 +173,9 @@ struct Reader {
 		if (key.equals("vram-mib")) {
 			return readNumber(value, uint32{1}, MaxVramMiB, config.vramMiB);
 		}
+		if (key.equals("vram-per-context-mib")) {
+			return readNumber(value, uint32{1}, MaxVramMiB, config.vramPerContextMiB);
+		}
 		if (key.equals("max-contexts")) {
 			return readNumber(value, uint32{1}, MaxContexts, config.maxContexts);
 		}

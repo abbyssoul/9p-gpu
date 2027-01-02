@@ -57,10 +57,10 @@ protected:
 TEST_F(TestGpuFs, hasTheFilesOfAShare) {
 	beginHonest();
 	mount({.vramLimit = 1000 * MiB, .maxContexts = 3});
-	EXPECT_EQ((Names{"version", "info", "clone", "ctx"}), list(""));
-	EXPECT_EQ((Names{"clone", "ctx"}), list("", 2));
+	EXPECT_EQ((Names{"version", "info", "stats", "clone", "ctx"}), list(""));
+	EXPECT_EQ((Names{"clone", "ctx"}), list("", 3));
 	EXPECT_EQ((Names{"info"}), list("", 1, 1));
-	EXPECT_EQ(Names{}, list("", 4));
+	EXPECT_EQ(Names{}, list("", 5));
 	EXPECT_EQ(Names{}, list("", ~uint64{0}));
 	EXPECT_EQ(Names{}, list("ctx"));
 	EXPECT_EQ("9p-gpu 1\n", textOf("version"));
@@ -68,6 +68,7 @@ TEST_F(TestGpuFs, hasTheFilesOfAShare) {
 			  "backend: mock\n"
 			  "vram-total-bytes: 8589934592\n"
 			  "vram-limit-bytes: 1048576000\n"
+			  "vram-per-context-bytes: 1048576000\n"
 			  "max-alloc-bytes: 1048576000\n"
 			  "max-contexts: 3\n"
 			  "max-batch-bytes: 1044480\n"
@@ -114,7 +115,7 @@ TEST_F(TestGpuFs, hasNoOtherNames) {
 	auto const context = clone();
 	ASSERT_TRUE(context);
 	for (auto const* const path :
-		 {"stats", "Version", "version ", "ctx/0", "ctx/2", "ctx/01", "ctx/+1", "ctx/-1", "ctx/1 ", "ctx/x", "ctx/ctl",
+		 {"stat", "Version", "version ", "ctx/0", "ctx/2", "ctx/01", "ctx/+1", "ctx/-1", "ctx/1 ", "ctx/x", "ctx/ctl",
 		  "ctx/67108863", "ctx/67108864", "ctx/4294967297", "ctx/99999999999999999999", "ctx/1/x", "ctx/1/clone"}) {
 		EXPECT_EQ(ENOENT, errorOf(find(path))) << path;
 	}
@@ -527,7 +528,7 @@ TEST_F(TestGpuFs, refusesWhatThereIsNot) {
 	EXPECT_NE(0, errorOf(vfs->createDirectory(root.id, "x", Me)));
 	EXPECT_NE(0, errorOf(vfs->unlink(Me, root.id, "clone")));
 	EXPECT_NE(0, errorOf(vfs->rename(Me, root.id, "info", "x")));
-	EXPECT_EQ((Names{"version", "info", "clone", "ctx"}), list(""));
+	EXPECT_EQ((Names{"version", "info", "stats", "clone", "ctx"}), list(""));
 	EXPECT_EQ(EPERM, errorOf(open("version", ReadWrite)));
 	EXPECT_TRUE(vfs->open(kasofs::User{1001, 1001}, (*find("info")).id, ReadOnly)) << "Who gets in is not decided here";
 

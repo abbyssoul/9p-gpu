@@ -50,11 +50,12 @@ USER = (next(a for a in pwd.getpwall() if 1000 <= a.pw_uid < 60000) if IS_ROOT e
 NOFID = 0xFFFFFFFF
 NOTAG = 0xFFFF
 DEADLINE = 10
-SHARE = ["clone", "ctx", "info", "version"]
+SHARE = ["clone", "ctx", "info", "stats", "version"]
 
 # 9P2000.L message types
 RLERROR = 7
 TLOPEN = 12
+TGETATTR = 24
 TREADDIR = 40
 TFSYNC = 50
 TVERSION = 100
@@ -631,6 +632,7 @@ class ContextTest(WorkerTest):
                 self.assertFalse(os.path.exists(self.socket_path))
 
         fails("vram-mib: 8193\n", "'vram-mib' is 8193", "mock:0", "only has 8192")
+        fails("vram-mib: 8\nvram-per-context-mib: 9\n", "'vram-per-context-mib' is 9", "only have 8")
         self.set_mode("exits")
         fails("", "Can not use mock:0 for 'gpu0'")
         os.remove(self.worker)
@@ -1131,6 +1133,68 @@ class QueueTest(WorkerTest):
             client.send_frame(TWRITE, struct.pack("<IQI", 2, 0, 7) + b"destroy")
             found = {tag: payload for _, tag, payload in (client.recv_frame(), client.recv_frame())}
             self.assertEqual(struct.pack("<I", 0), found[reading], "the end of the file")
+        self.stop(daemon)
+
+    def test_news_of_fences(self):
+        """9P2000.L+changes: one request waits for the fences of many queues."""
+        daemon = self.start("max-queues-per-context: 3\n")
+        watch = 1 << 63
+        with self.connect(dialect="9P2000.L+ordered+changes") as client:
+            client.attach("gpu0")
+            number = self.open_queue(client)
+            client.command(2, "queue")
+            client.open(6, "ctx", number, "queue", "1", "submit", flags=os.O_WRONLY)
+            client.walk(0, 30, "/changes")
+            qids = {}
+            for queue, fid in ((0, 31), (1, 32)):
+                client.walk(0, fid, "ctx", number, "queue", str(queue), "fence")
+                reply = client.call(TGETATTR, struct.pack("<IQ", fid, watch | 0x7FF))
+                self.assertTrue(struct.unpack_from("<Q", reply)[0] & watch, "it is watched")
+                qids[reply[8 + 5:8 + 13]] = queue
+            client.walk(0, 33, "stats")
+            reply = client.call(TGETATTR, struct.pack("<IQ", 33, watch | 0x7FF))
+            self.assertFalse(struct.unpack_from("<Q", reply)[0] & watch, "nobody would notice that this changes")
+
+            news = (TREAD, struct.pack("<IQI", 30, 0, 4096))
+            reading = client.send_frame(*news)
+            self.assertEqual("9p-gpu 1\n", client.read_text("version"), "others do not wait")
+            for queue, fid in ((1, 6), (0, 5), (1, 6)):
+                done = int(client.read_text("ctx", number, "queue", str(queue), "fence"))
+                batch = self.nap(done + 1, 20)
+                sent = client.send_frame(TWRITE, struct.pack("<IQI", fid, 0, len(batch)) + batch)
+                reply, tag, _ = client.recv_frame()
+                self.assertEqual((TWRITE + 1, sent), (reply, tag))
+                reply, tag, payload = client.recv_frame()
+                self.assertEqual((TREAD + 1, reading), (reply, tag))
+                kind, path, length = struct.unpack_from("<B5x8sH", payload, 4)
+                self.assertEqual((4 + 16, 1, queue, 0), (len(payload), kind, qids[path], length))
+                reading = client.send_frame(*news)
+                self.assertEqual(f"{done + 1}\n", client.read_text("ctx", number, "queue", str(queue), "fence"))
+        self.stop(daemon)
+
+    def test_statistics(self):
+        daemon = self.start("kernel-timeout-ms: 400\n")
+
+        def stats(client):
+            return dict(line.split(": ") for line in client.read_text("stats").splitlines())
+
+        with self.share() as client, self.share() as other:
+            number = self.open_queue(client)
+            self.assertEqual("ok 1\n", client.command(2, "alloc 4096"))
+            client.open(3, "ctx", number, "mem", "1", flags=os.O_RDWR)
+            client.write(3, bytes(1000))
+            client.read(3, 0, 50)
+            client.write(5, self.nap(1, 0))
+            client.fsync(5)
+            expected = {"active-contexts": "1", "vram-allocated-bytes": "4096", "buffers-live": "1",
+                        "programs-live": "0", "queues-live": "1", "dispatches-total": "1", "bytes-htod-total": "1000",
+                        "bytes-dtoh-total": "50", "timeouts-total": "0", "contexts-lost-total": "0", "workers-stuck": "0"}
+            self.assertEqual(expected, {name: value for name, value in stats(other).items() if name != "vram-limit-bytes"})
+            client.command(4, "dispatch 0 hang 1\n")
+            self.fails(errno.EIO, client.fsync, 5)
+            self.becomes("0", lambda: stats(other)["vram-allocated-bytes"], "memory of a context that was lost")
+            self.assertEqual(("0", "1", "1"), tuple(stats(other)[name] for name in (
+                "active-contexts", "timeouts-total", "contexts-lost-total")))
         self.stop(daemon)
 
     def test_several_queues(self):

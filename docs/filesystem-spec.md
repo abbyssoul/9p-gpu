@@ -3,11 +3,7 @@
 This document defines the synthetic directory tree, file formats, binary command stream, and 9P2000.L wire semantics
 exposed by `9p-gpud` via `libapsio` and `libkasofs`.
 
-**It is the goal for version 1, and some of it is missing.** What is not listed here exists and is tested:
-
-| Missing | Comes with |
-| --- | --- |
-| `stats`, and anything about `+changes` | [Phase 2](phase-2-plan.md), step 8 |
+**All of it exists and is tested,** with the mock in CI, and with OpenCL on GPUs of AMD, NVIDIA and Intel.
 
 ## 1. Protocol Dialect & Mount Model
 
@@ -116,6 +112,7 @@ name: AMD Radeon RX 7900 XTX
 driver-version: 3625.0
 vram-total-bytes: 25769803776
 vram-limit-bytes: 8589934592
+vram-per-context-bytes: 8589934592
 compute-units: 96
 max-workgroup-size: 1024
 max-workgroup-dims: 1024 1024 1024
@@ -153,6 +150,11 @@ timeouts-total: 0
 contexts-lost-total: 0
 workers-stuck: 0
 ```
+
+- **What is there now:** `active-contexts` and `…-live` leave out contexts that were lost. `vram-allocated-bytes` counts until a process is gone, like the quota.
+- **Totals** are since the daemon has started, and not for the next one. `dispatches-total` are kernels that were accepted. `bytes-htod-total` has gone to buffers, `OP_WRITE_BUF`
+  included, and `bytes-dtoh-total` came from them.
+- `contexts-lost-total` has those of `timeouts-total` in it. `workers-stuck` are processes that were killed more than 5 s ago, and are still there.
 
 ### 3.4 `clone` (0666) — Context Allocation & Lease Handle
 Follows the Plan 9 `/net/tcp/clone` pattern:
@@ -439,7 +441,8 @@ Offset  Size  Field
   nothing [before it is answered](https://github.com/abbyssoul/libapsio/blob/master/docs/proposals/parked-requests.md#what-linux-does). Programs on a mount do not
   notice. Clients that speak 9P themselves always read at offset 0, so for them 0 bytes only mean the end of the context.
 - **`9P2000.L+changes`:** clients can watch `queue/<qid>/fence` with bit 63 of `Tgetattr`, and read the news from `/changes`.
-  That tells them that batches are done, without a waiting read for each queue.
+  That tells them that batches are done, without a waiting read for each queue. Several batches can be one change, so read `fence` after it. The end of a queue or context is
+  a change too. No other file can be watched, and the answer to `Tgetattr` says so.
 
 ---
 

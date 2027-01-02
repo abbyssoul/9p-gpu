@@ -90,12 +90,13 @@ struct Config {
 	Solace::uint32					 maxContexts{16};
 
 	// For each context
-	Solace::uint32 maxBuffers{256};  //!< "max-buffers-per-context"
-	Solace::uint32 maxPrograms{64};  //!< "max-programs-per-context"
-	Solace::uint32 maxQueues{4};  //!< "max-queues-per-context"
-	Solace::uint32 stagingMiB{32};
-	Solace::uint32 kernelTimeoutMs{10000};  //!< "kernel-timeout-ms", for each command of a queue
-	Solace::uint32 buildTimeoutMs{60000};  //!< "build-timeout-ms"
+	Solace::Optional<Solace::uint32> vramPerContextMiB;  //!< "vram-per-context-mib": if omitted, that of the share
+	Solace::uint32					 maxBuffers{256};  //!< "max-buffers-per-context"
+	Solace::uint32					 maxPrograms{64};  //!< "max-programs-per-context"
+	Solace::uint32					 maxQueues{4};  //!< "max-queues-per-context"
+	Solace::uint32					 stagingMiB{32};
+	Solace::uint32					 kernelTimeoutMs{10000};  //!< "kernel-timeout-ms", for each command of a queue
+	Solace::uint32					 buildTimeoutMs{60000};  //!< "build-timeout-ms"
 
 	bool confinesWorkers{true};  //!< "worker-confinement"
 

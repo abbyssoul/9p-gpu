@@ -311,6 +311,7 @@ public:
 	}
 	bool operator() (command::Fill const& command) { return needs(command.buffer, command.offset, command.bytes); }
 	bool operator() (command::Write const& command) {
+		_needs.writtenBytes += command.data.size();
 		return needs(command.buffer, command.offset, command.data.size());
 	}
 

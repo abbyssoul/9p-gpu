@@ -400,22 +400,31 @@ Daemon::share(Config const& config, Share const& share) {
 		return makeError(GenericError::INVAL, "vram-mib");
 	}
 
-	auto shared = GpuFS::make(*_supervisor,
-							  {
-								  .backend	   = toString(share.backend),
-								  .device	   = share.device,
-								  .memory	   = memory,
-								  .deviceText  = (*asked).text,
-								  .vramLimit   = limit,
-								  .maxContexts = config.maxContexts,
-								  .maxBuffers  = config.maxBuffers,
-								  .maxPrograms = config.maxPrograms,
-								  .maxQueues   = config.maxQueues,
-								  .sharedBytes = config.stagingMiB * MiB,
-								  .owner	   = _user.ids,
-							  })
-					  .then([this](std::unique_ptr<GpuFS>&& driver) { return _vfs.registerFilesystem(mv(driver)); })
-					  .then([&](kasofs::VfsId id) { return _vfs.mount(_vfs.rootId(), share.name, id); });
+	auto const perContext = config.vramPerContextMiB ? *config.vramPerContextMiB * MiB : limit;
+	if (perContext > limit) {
+		_log.error("'vram-per-context-mib' is {}, but all contexts of '{}' together only have {}",
+				   *config.vramPerContextMiB, name, limit / MiB);
+		return makeError(GenericError::INVAL, "vram-per-context-mib");
+	}
+
+	auto shared =
+		GpuFS::make(*_supervisor,
+					{
+						.backend		= toString(share.backend),
+						.device			= share.device,
+						.memory			= memory,
+						.deviceText		= (*asked).text,
+						.vramLimit		= limit,
+						.vramPerContext = config.vramPerContextMiB ? perContext : 0,  // Errors name the one that is set
+						.maxContexts	= config.maxContexts,
+						.maxBuffers		= config.maxBuffers,
+						.maxPrograms	= config.maxPrograms,
+						.maxQueues		= config.maxQueues,
+						.sharedBytes	= config.stagingMiB * MiB,
+						.owner			= _user.ids,
+					})
+			.then([this](std::unique_ptr<GpuFS>&& driver) { return _vfs.registerFilesystem(mv(driver)); })
+			.then([&](kasofs::VfsId id) { return _vfs.mount(_vfs.rootId(), share.name, id); });
 	if (!shared) {
 		_log.error("Can not share '{}': {}", name, describe(shared.getError()));
 		return shared.moveError();

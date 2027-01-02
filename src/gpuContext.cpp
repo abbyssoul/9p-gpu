@@ -196,6 +196,7 @@ GpuContext::GpuContext(PassKey, Supervisor& supervisor, Settings const& settings
 					   Descriptor&& socket, Descriptor&& workerSocket, SharedMemory&& memory)
 	: _supervisor{supervisor}
 	, _settings{settings}
+	, _stats{settings.stats ? settings.stats : std::make_shared<ShareStats>()}
 	, _socket{mv(socket)}
 	, _workerSocket{mv(workerSocket)}
 	, _memory{mv(memory)}
@@ -231,6 +232,12 @@ GpuContext::end(EndReason reason) noexcept {
 		_reason	   = reason;
 		_state	   = ContextState::Ending;
 		hasProcess = _processState == Process::Exists;
+	}
+	if (reason != EndReason::Closed) {
+		ShareStats::add(_stats->lostContexts);
+	}
+	if (reason == EndReason::KernelTimeout || reason == EndReason::BuildTimeout || reason == EndReason::WorkerTimeout) {
+		ShareStats::add(_stats->timeouts);
 	}
 
 	// If a thread is about to start one, that looks for a reason afterwards, and kills it
@@ -407,6 +414,9 @@ GpuContext::allocate(uint64 bytes, BufferAccess access) {
 		if (_lastBuffer >= _settings.lastBuffer) {
 			return makeError(GenericError::NOSPC, "no number is left for a buffer");
 		}
+		if (bytes > _settings.maxBytes - _charge.bytes()) {  // It never has more than that
+			return makeError(GenericError::NOMEM, "vram-per-context-mib");
+		}
 		if (!_charge.takeBytes(bytes)) {
 			return makeError(GenericError::NOMEM, "vram-mib");
 		}
@@ -491,6 +501,7 @@ GpuContext::write(BufferId buffer, uint64 offset, MemoryView data) {
 		if (!written) {
 			return written.moveError();
 		}
+		ShareStats::add(_stats->bytesToDevice, count);
 		done += count;
 	}
 
@@ -519,6 +530,7 @@ GpuContext::read(BufferId buffer, uint64 offset, MutableMemoryView dest) {
 			return ready.moveError();
 		}
 		std::memcpy(static_cast<byte*>(dest.dataAddress()) + done, (*exchange).place(), count);
+		ShareStats::add(_stats->bytesFromDevice, count);
 		done += count;
 	}
 
@@ -1262,6 +1274,8 @@ GpuContext::accept(uint64 request, Submission const& submission) noexcept {
 			buffer->users |= uint64{1} << (place - _batches.begin());
 		}
 	}
+	ShareStats::add(_stats->kernels, submission.needs.dispatchCount);
+	ShareStats::add(_stats->bytesToDevice, submission.needs.writtenBytes);
 	if (auto* const queue = findQueue(submission.queue)) {
 		queue->lastAccepted = std::max(queue->lastAccepted, submission.number);
 		noteTurn(*queue, false);

@@ -558,6 +558,7 @@ Supervisor::reap(GpuContext& context, Clock::time_point now) noexcept {
 		if (!own.isStuck && now - own.finishedAt >= _limits.reap) {
 			own.isStuck = true;
 			_stuckCount.fetch_add(1, std::memory_order_relaxed);
+			context._stats->stuckWorkers.fetch_add(1, std::memory_order_relaxed);
 			log(apsio::LogLevel::Warning,
 				"Worker {} of context {} was killed, and is still there: its place stays taken", context._process.id,
 				context.id());
@@ -567,6 +568,7 @@ Supervisor::reap(GpuContext& context, Clock::time_point now) noexcept {
 
 	if (own.isStuck) {
 		_stuckCount.fetch_sub(1, std::memory_order_relaxed);
+		context._stats->stuckWorkers.fetch_sub(1, std::memory_order_relaxed);
 		log(apsio::LogLevel::Info, "Worker {} of context {} is gone at last", context._process.id, context.id());
 	}
 	if (auto const reason = context.reason(); reason != EndReason::Closed) {

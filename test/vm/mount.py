@@ -137,7 +137,7 @@ class MountTest(gpud.WorkerTest):
             return f.read()
 
     def test_reads_what_there_is(self):
-        self.assertEqual("clone\nctx\ninfo\nversion\n", self.shell("ls"))
+        self.assertEqual("clone\nctx\ninfo\nstats\nversion\n", self.shell("ls"))
         self.assertEqual("9p-gpu 1\n", self.shell("cat version"))
         self.assertIn("backend: mock\n", self.shell("cat info"))
         self.assertEqual("1\nctl\nmem\nprog\nqueue\nstatus\n", self.shell("exec 3<clone; read c <&3; ls ctx; ls ctx/$c"))
@@ -798,7 +798,7 @@ for what, expected in (("destroy", errno.ECANCELED), ("crash", errno.EIO), ("han
             with self.subTest(command=command):
                 res = self.run_as_user(command)
                 self.assertEqual(1, res.returncode, res)
-        self.assertEqual("clone\nctx\ninfo\nversion\n", self.shell("ls"))
+        self.assertEqual("clone\nctx\ninfo\nstats\nversion\n", self.shell("ls"))
 
     def test_mount_for_one_user(self):
         """The option of the mount decides who can use it. The daemon only sees one connection for all."""

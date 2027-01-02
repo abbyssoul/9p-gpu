@@ -8,7 +8,7 @@ GPUs as synthetic trees.
 It differs from `apsiod` in one important way: **the daemon never loads a GPU driver.** Each context has a worker process
 that does, and that can be killed.
 
-**It is the goal for version 1.** Missing so far, with the steps of the [plan](phase-2-plan.md): `stats` and changes for `+changes` (8), metrics (Phase 6), and all
+**It is the goal for version 1.** Missing so far: metrics (Phase 6), and all
 [clients](#7-clients) but the mount.
 
 ---
@@ -45,6 +45,7 @@ Workstation (no GPU required)                 GPU host (AMD / NVIDIA)
 | `daemon.{hpp,cpp}` | Owns everything below |
 | `log.{hpp,cpp}` + `liblogq` | Non-blocking log (`discard_new`, never `stderr` directly) |
 | `metrics.{hpp,cpp}`, `telemetry.{hpp,cpp}` + `libmetriq` | Fixed-size metrics, exported by a thread of their own |
+| `shareQuota.hpp`, `shareStats.hpp` | What the contexts of a share may have, and have done: counters that any thread can change |
 | `memoryGuard.{hpp,cpp}` | Watches the host's memory (`reserve-mib`), refuses new contexts, and refuses or closes the newest clients |
 | `signals.{hpp,cpp}` | Control thread: `SIGTERM`/`SIGINT` stop the server, `SIGHUP` reloads credentials |
 | `threadPool.{hpp,cpp}` | `apsio::Executor` pools for `Workers::files` and `Workers::sends` |
@@ -258,8 +259,8 @@ before it uses another one.
   the connection to the worker, and never a pointer to `GpuFS`. That of an open buffer is weak, as it is no lease.
 - A context has one mutex for its tables and replies. It is held for short, and **never** while anything waits for the worker
   or a system call. The server's thread takes it for metadata.
-- Objects that a `ctl` command makes appear in the tree without the VFS having made them. `GpuFS` reports them through
-  `takeChanges`, as it does for completed batches.
+- Objects that a `ctl` command makes appear in the tree without the VFS having made them. Nobody is told: only `fence` can be watched. Clients must not remember
+  names, as `cache=none` says.
 - An operation that is under way when its context ends gets `ECANCELED`, or `EIO` if the context was lost. It does not wait
   for the process to end.
 - **A stuck worker holds the threads that wait for it,** until the time limit. A session has at most 8 requests at work, so there are 16

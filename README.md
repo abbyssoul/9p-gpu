@@ -31,7 +31,7 @@ Unix socket):
 /mnt/gpu0/
 ├── version              # "9p-gpu 1"
 ├── info                 # GPU capabilities (key-value text)
-├── stats                # Live VRAM, contexts, and dispatch counters (planned)
+├── stats                # Live VRAM, contexts, and dispatch counters
 ├── clone                # Open to allocate a leased context; close to end it
 └── ctx/
     └── <cid>/

@@ -23,7 +23,7 @@ Each is a commit or more, with its tests, and CI stays green.
 | 5 | Package *(done)* | 6 | `.deb` with the daemon, its worker, a systemd unit, manual pages, and `mount.9ps` as a package of its own. A release on GitHub, made by CI from a tag |
 | 6 | **Version 0.1** *(release candidate, see [below](#release-candidate))* | | Installed from the release page on machines with AMD and NVIDIA, and used from another one |
 | 7 | Queues and batches *(done, see [below](#queues-and-batches))* | 2 | `queue`, `submit` with `9PGQ` and a fuzzer, `fence`, `events`, `cancel` |
-| 8 | `stats`, and news for `+changes` | 2 | The rest of the schema |
+| 8 | `stats`, news for `+changes`, and `vram-per-context-mib` *(done)* | 2 | The rest of the schema |
 
 Phases 4 and 5, a client library and OpenCL for programs that know nothing of this, come after the [decision](roadmap.md#phase-3--openclbackend) at the end of
 Phase 3: whether somebody needs them beside PoCL-Remote.

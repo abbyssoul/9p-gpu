@@ -533,7 +533,7 @@ TEST_F(TestQueue, endsAtAnyMoment) {
 		}));
 		auto silent = openCtl(context->context->path + "/queue/0", WriteOnly);
 		ASSERT_TRUE(silent);
-		auto	   threads = runMany(3, [&, content = silent->content](int t) {
+		auto threads = runMany(3, [&, content = silent->content](int t) {
 			while (true) {
 				auto const error = send(content, t == 0 ? "reset\n" : "dispatch 0 sleep_ms 1 --args u32:0\n");
 				if (error == ECANCELED && errorOf(content->write(0, wrapMemory("reset", 5))) == ECANCELED) {
@@ -543,7 +543,8 @@ TEST_F(TestQueue, endsAtAnyMoment) {
 				accepted += error == 0 && t != 0;
 			}
 		});
-		auto const end	   = Clock::now() + std::chrono::microseconds{random() / 7 % 1500};
+		// Longer if too little was accepted, as on a slow computer
+		auto const end = Clock::now() + std::chrono::microseconds{random() / 7 % (1500 + 20 * std::max(i - 150, 0))};
 		auto	   waiting = std::vector<Waiting>{};
 		while (Clock::now() < end) {
 			waiting.push_back(beginSync(context->submit));

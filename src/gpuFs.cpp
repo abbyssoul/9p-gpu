@@ -87,10 +87,8 @@ struct NamedKind {
 
 /// In this order, they are also listed.
 constexpr NamedKind ShareEntries[] = {
-	{"version", gpud::NodeKind::Version},
-	{"info", gpud::NodeKind::Info},
-	{"clone", gpud::NodeKind::Clone},
-	{"ctx", gpud::NodeKind::CtxDir},
+	{"version", gpud::NodeKind::Version}, {"info", gpud::NodeKind::Info},  {"stats", gpud::NodeKind::Stats},
+	{"clone", gpud::NodeKind::Clone},	  {"ctx", gpud::NodeKind::CtxDir},
 };
 
 constexpr NamedKind ContextEntries[] = {
@@ -196,6 +194,7 @@ struct GpuFS::Tables final {
 	Tables(Supervisor& theSupervisor, Settings&& theSettings, std::shared_ptr<ReadyWaits> ready)
 		: supervisor{theSupervisor}
 		, settings{mv(theSettings)}
+		, vramPerContext{settings.vramPerContext != 0 ? settings.vramPerContext : settings.vramLimit}
 		, readyWaits{mv(ready)}
 		, quota{std::make_shared<ShareQuota>(settings.maxContexts, settings.vramLimit)}
 		, leases{std::make_shared<ShareQuota>(settings.maxContexts, 0)}
@@ -204,13 +203,14 @@ struct GpuFS::Tables final {
 						   "{}"
 						   "vram-total-bytes: {}\n"
 						   "vram-limit-bytes: {}\n"
+						   "vram-per-context-bytes: {}\n"
 						   "max-alloc-bytes: {}\n"
 						   "max-contexts: {}\n"
 						   "max-batch-bytes: {}\n"
 						   "kernel-timeout-ms: {}\n",
 						   settings.backend, settings.deviceText, settings.memory.total, settings.vramLimit,
-						   std::min(settings.memory.largestBuffer, settings.vramLimit), settings.maxContexts,
-						   uint32{BatchReader::MaxBytes}, supervisor.limits().command.count())} {}
+						   vramPerContext, std::min(settings.memory.largestBuffer, vramPerContext),
+						   settings.maxContexts, uint32{BatchReader::MaxBytes}, supervisor.limits().command.count())} {}
 
 	/// @return None if it is gone, or is hidden.
 	std::shared_ptr<Context> find(uint32 number) const noexcept {
@@ -243,6 +243,40 @@ struct GpuFS::Tables final {
 		return node;
 	}
 
+	/// Content of "stats", now. What is there is counted without contexts that were lost: nothing in them can be used.
+	std::string describeStats() const {
+		auto active	  = uint32{0};
+		auto buffers  = uint64{0};
+		auto programs = uint64{0};
+		auto queues	  = uint64{0};
+		for (auto const& [number, context] : contexts) {
+			auto const& gpu = context->gpu();
+			if (gpu.reason() == EndReason::None) {
+				++active;
+				buffers += gpu.bufferCount();
+				programs += gpu.programCount();
+				queues += gpu.queueCount();
+			}
+		}
+
+		return std::format("active-contexts: {}\n"
+						   "vram-allocated-bytes: {}\n"
+						   "vram-limit-bytes: {}\n"
+						   "buffers-live: {}\n"
+						   "programs-live: {}\n"
+						   "queues-live: {}\n"
+						   "dispatches-total: {}\n"
+						   "bytes-htod-total: {}\n"
+						   "bytes-dtoh-total: {}\n"
+						   "timeouts-total: {}\n"
+						   "contexts-lost-total: {}\n"
+						   "workers-stuck: {}\n",
+						   active, quota->bytes(), settings.vramLimit, buffers, programs, queues,
+						   ShareStats::get(stats->kernels), ShareStats::get(stats->bytesToDevice),
+						   ShareStats::get(stats->bytesFromDevice), ShareStats::get(stats->timeouts),
+						   ShareStats::get(stats->lostContexts), ShareStats::get(stats->stuckWorkers));
+	}
+
 	OpenFile* fileOf(OpenFID fid) noexcept {
 		auto const found = files.find(fid);
 		return found != files.end() ? &found->second : nullptr;
@@ -264,6 +298,8 @@ struct GpuFS::Tables final {
 
 	Supervisor&						  supervisor;
 	Settings const					  settings;
+	uint64 const					  vramPerContext;
+	std::shared_ptr<ShareStats> const stats{std::make_shared<ShareStats>()};
 	std::shared_ptr<ReadyWaits> const readyWaits;
 	std::shared_ptr<ShareQuota> const quota;  //!< Of processes, until they were reaped, and of their buffers
 	/// Of contexts that somebody can use. One that was lost has no process, but memory of the host until it is closed.
@@ -293,17 +329,19 @@ public:
 
 	void run() noexcept override {
 		auto const& settings = _tables->settings;
-		auto		made	 = Context::make(_tables->supervisor,
-											 {
-												 .id		  = _number,
-												 .backend	  = settings.backend.c_str(),
-												 .device	  = settings.device,
-												 .maxBuffers  = settings.maxBuffers,
-												 .maxPrograms = settings.maxPrograms,
-												 .maxQueues	  = settings.maxQueues,
-												 .sharedBytes = settings.sharedBytes,
-											 },
-											 _tables->readyWaits, mv(_place), mv(_lease));
+		auto made = Context::make(_tables->supervisor,
+								  {
+									  .id		  = _number,
+									  .backend	  = settings.backend.c_str(),
+									  .device	  = settings.device,
+									  .maxBytes	  = settings.vramPerContext != 0 ? settings.vramPerContext : ~uint64{0},
+									  .maxBuffers = settings.maxBuffers,
+									  .maxPrograms = settings.maxPrograms,
+									  .maxQueues   = settings.maxQueues,
+									  .sharedBytes = settings.sharedBytes,
+									  .stats	   = _tables->stats,
+								  },
+								  _tables->readyWaits, mv(_place), mv(_lease));
 		if (made) {
 			_context = made.moveResult();
 		} else {
@@ -614,6 +652,8 @@ GpuFS::open(INode& node, Permissions op) {
 			file.text = VersionText.data();
 		} else if (id.kind == gpud::NodeKind::Info) {
 			file.text = _tables->info;
+		} else if (id.kind == gpud::NodeKind::Stats) {
+			file.text = _tables->describeStats();
 		} else if (id.kind == gpud::NodeKind::CtxStatus) {
 			file.text = context->describe();
 		} else if (id.kind == gpud::NodeKind::Clone) {  // To make a context takes a task. This is to change its size
@@ -836,6 +876,40 @@ GpuFS::takeReady() noexcept {
 int
 GpuFS::readyDescriptor() const noexcept {
 	return _tables->readyWaits->descriptor();
+}
+
+
+gpud::Result<void>
+GpuFS::watch(INode const& node) {
+	auto const id = NodeId::fromFileId(node.fileId);
+	if (!id || (*id).kind != gpud::NodeKind::QueueFence) {
+		return notSupported("watch");
+	}
+
+	try {
+		auto const context = _tables->find((*id).context);
+		return context && context->waits().watchFence((*id).item, node.fileId)
+				   ? gpud::Result<void>{Ok()}
+				   : makeError(GenericError::NOENT, "watch");
+	} catch (std::bad_alloc const&) { return makeError(GenericError::NOMEM, "watch"); }
+}
+
+
+void
+GpuFS::unwatch(INode const& node) noexcept {
+	_tables->readyWaits->unwatch(node.fileId);
+}
+
+
+void
+GpuFS::takeChanges(ChangeVisitor const& visitor) {
+	_tables->readyWaits->takeNews([&](uint64 fileId) { visitor(kasofs::ChangeKind::Content, fileId, {}); });
+}
+
+
+int
+GpuFS::changesDescriptor() const noexcept {
+	return _tables->readyWaits->newsDescriptor();
 }
 
 

@@ -25,6 +25,7 @@
 #include "descriptor.hpp"
 #include "nodeId.hpp"
 #include "shareQuota.hpp"
+#include "shareStats.hpp"
 #include "sharedMemory.hpp"
 #include "workerProcess.hpp"
 #include "workerProtocol.hpp"
@@ -162,12 +163,14 @@ public:
 		Solace::uint32 id{0};  //!< For the log
 		char const*	   backend{nullptr};  //!< It has to stay valid until the context was started
 		Solace::uint16 device{0};
+		Solace::uint64 maxBytes{~Solace::uint64{0}};  //!< Of all its buffers, besides the limit of the share
 		Solace::uint32 maxBuffers{256};
 		Solace::uint32 maxPrograms{64};
 		Solace::uint32 maxQueues{4};
 		Solace::uint64 sharedBytes{
 			worker::PlaceSize};  //!< Size of the shared memory: a multiple of worker::PlaceSize. Builds get one more
 		std::shared_ptr<ContextObserver> observer{};  //!< Empty if nobody wants to know
+		std::shared_ptr<ShareStats>		 stats{};  //!< The same
 		BufferId  lastBuffer{NodeId::MaxItem};  //!< After it, no more can be made, as files have such numbers
 		ProgramId lastProgram{NodeId::MaxItem};  //!< The same
 		QueueId	  lastQueue{NodeId::MaxItem};
@@ -464,12 +467,13 @@ private:
 	static auto parseReport(Solace::byte const* place) -> Solace::Optional<worker::BuildReport>;
 	auto		usableSize(BufferId buffer, Solace::StringLiteral tag) const noexcept -> Result<Solace::uint64>;
 
-	class Supervisor&  _supervisor;
-	Settings const	   _settings;
-	Descriptor const   _socket;
-	Descriptor		   _workerSocket;  //!< End of the worker. Only the thread that starts it uses this
-	SharedMemory const _memory;
-	Clock::time_point  _madeAt{Clock::now()};
+	class Supervisor&				  _supervisor;
+	Settings const					  _settings;
+	std::shared_ptr<ShareStats> const _stats;  //!< Never null
+	Descriptor const				  _socket;
+	Descriptor						  _workerSocket;  //!< End of the worker. Only the thread that starts it uses this
+	SharedMemory const				  _memory;
+	Clock::time_point				  _madeAt{Clock::now()};
 
 	/// Nobody waits, or makes a system call, while holding it.
 	mutable std::mutex _mutex{};

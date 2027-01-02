@@ -82,6 +82,7 @@ TEST(TestConfig, parsesMinimalValidConfigWithDefaults) {
 	EXPECT_EQ(512U, config.memoryMiB);
 	EXPECT_FALSE(config.gpuThreads);
 	EXPECT_FALSE(config.vramMiB);
+	EXPECT_FALSE(config.vramPerContextMiB);
 	EXPECT_EQ(16U, config.maxContexts);
 	EXPECT_EQ(256U, config.maxBuffers);
 	EXPECT_EQ(32U, config.stagingMiB);
@@ -103,6 +104,7 @@ TEST(TestConfig, parsesAllSupportedSettings) {
 									"memory-mib: 128\n"
 									"gpu-threads: 8\n"
 									"vram-mib: 1024\n"
+									"vram-per-context-mib: 512\n"
 									"max-contexts: 8\n"
 									"max-buffers-per-context: 64\n"
 									"max-programs-per-context: 5\n"
@@ -125,6 +127,8 @@ TEST(TestConfig, parsesAllSupportedSettings) {
 	EXPECT_EQ(8U, *config.gpuThreads);
 	ASSERT_TRUE(config.vramMiB);
 	EXPECT_EQ(1024U, *config.vramMiB);
+	ASSERT_TRUE(config.vramPerContextMiB);
+	EXPECT_EQ(512U, *config.vramPerContextMiB);
 	EXPECT_EQ(8U, config.maxContexts);
 	EXPECT_EQ(64U, config.maxBuffers);
 	EXPECT_EQ(16U, config.stagingMiB);
@@ -187,8 +191,6 @@ TEST(TestConfig, rejectsSocketsThatCanNotBeMade) {
 TEST(TestConfig, rejectsUnknownAndUnimplementedSettingsWithLineNumber) {
 	for (StringLiteral const key : {
 			 StringLiteral{"unknown-setting"},
-			 StringLiteral{"vram-per-context-mib"},
-			 StringLiteral{"max-queues-per-context"},
 			 StringLiteral{"telemetry"},
 			 StringLiteral{"gateway-user"},
 		 }) {
@@ -356,6 +358,8 @@ TEST(TestConfig, limitsQuotas) {
 	};
 	constexpr Quota Quotas[] = {
 		{"vram-mib", 1, 16 * 1024 * 1024, [](Config const& config) { return config.vramMiB ? *config.vramMiB : 0; }},
+		{"vram-per-context-mib", 1, 16 * 1024 * 1024,
+		 [](Config const& config) { return config.vramPerContextMiB ? *config.vramPerContextMiB : 0; }},
 		{"max-contexts", 1, 1024, [](Config const& config) { return config.maxContexts; }},
 		{"max-programs-per-context", 1, 1024, [](Config const& config) { return config.maxPrograms; }},
 		{"max-queues-per-context", 1, 64, [](Config const& config) { return config.maxQueues; }},

@@ -603,3 +603,207 @@ TEST_F(TestSubmit, keepsTheOrderUnderLoad) {
 	EXPECT_TRUE(ask(*context->ctl, "free 1").starts_with("ok"));
 	EXPECT_EQ("buffers: 4", lineOf("ctx/1", "buffers")) << "No batch keeps it";
 }
+
+
+/////////////////////////////////////////////////////////////
+/// Changes and numbers
+/////////////////////////////////////////////////////////////
+
+namespace {
+
+/// Learns what the VFS says of files that are watched.
+class TestNews : public TestSubmit {
+protected:
+	void SetUp() override {
+		TestSubmit::SetUp();
+		beginHonest();
+		mount();
+		context = openQueue();
+		ASSERT_TRUE(context);
+		observer = vfs->addObserver([this](kasofs::Change const& change) { changes.push_back(change); });
+	}
+
+	void TearDown() override {
+		if (vfs) {
+			vfs->removeObserver(observer);
+		}
+		context.reset();
+		TestSubmit::TearDown();
+	}
+
+	gpud::Result<kasofs::Vfs::Watch> watch(std::string const& path) {
+		auto const node = find(path);
+		return node ? vfs->watch((*node).id) : gpud::Result<kasofs::Vfs::Watch>{Error{node.getError()}};
+	}
+
+	/// Whether the descriptor says that there is something, within this time. Then it is taken.
+	bool takeNews(int descriptor, std::chrono::milliseconds limit = 3s) {
+		auto	   item	   = pollfd{.fd = descriptor, .events = POLLIN, .revents = 0};
+		auto const isReady = ::poll(&item, 1, static_cast<int>(limit.count())) == 1;
+		vfs->takeChanges();
+		return isReady;
+	}
+
+	std::unique_ptr<Opened>				context;
+	std::vector<kasofs::Change>			changes;
+	decltype(vfs->addObserver(nullptr)) observer{};
+};
+
+}  // anonymous namespace
+
+
+TEST_F(TestNews, tellsOfFences) {
+	auto watched = watch(Queue0 + "fence");
+	ASSERT_TRUE(watched) << errorOf(watched);
+	auto const descriptor = (*watched).descriptor();
+	ASSERT_LE(0, descriptor);
+	EXPECT_FALSE(takeNews(descriptor, 20ms)) << "Nothing has happened";
+	EXPECT_TRUE(changes.empty());
+
+	EXPECT_EQ(0, submit(context->submit, makeBatch(1, "sleep_ms", {command::SetScalar{0, asBytes(1)}})));
+	EXPECT_EQ(0, submit(context->submit, makeBatch(2, "sleep_ms", {command::SetScalar{0, asBytes(1)}})));
+	EXPECT_EQ(0, sync(context->submit));
+	EXPECT_TRUE(takeNews(descriptor));
+	ASSERT_EQ(1U, changes.size()) << "Once, as nobody has asked in between";
+	EXPECT_EQ(kasofs::ChangeKind::Content, changes[0].kind);
+	EXPECT_EQ((*find(Queue0 + "fence")).id, changes[0].node);
+	EXPECT_FALSE(takeNews(descriptor, 20ms));
+
+	// One that fails is done too, and so is a queue that ends
+	EXPECT_EQ(0, submit(context->submit, makeBatch(3, "fail")));
+	EXPECT_TRUE(takeNews(descriptor));
+	EXPECT_EQ(2U, changes.size());
+	EXPECT_EQ("ok\n", ask(*context->ctl, "destroy"));
+	EXPECT_TRUE(takeNews(descriptor));
+	EXPECT_EQ(3U, changes.size());
+}
+
+
+TEST_F(TestNews, tellsNothingThatNobodyWatches) {
+	for (auto const* const name : {"ctl", "submit", "events"}) {
+		EXPECT_EQ(EOPNOTSUPP, errorOf(watch(Queue0 + name))) << name;
+	}
+	EXPECT_EQ(EOPNOTSUPP, errorOf(watch("stats")));
+	EXPECT_EQ("ok 1\n", ask(*context->ctl, "queue"));
+	EXPECT_EQ("ok 2\n", ask(*context->ctl, "queue"));
+
+	auto first	= watch(Queue0 + "fence");
+	auto again	= watch(Queue0 + "fence");
+	auto second = watch("ctx/1/queue/1/fence");
+	auto third	= watch("ctx/1/queue/2/fence");
+	ASSERT_TRUE(first && again && second && third);
+	auto const descriptor = (*first).descriptor();
+	{ auto const gone = first.moveResult(); }
+	EXPECT_EQ(0, submit(context->submit, makeBatch(1, "sleep_ms", {command::SetScalar{0, asBytes(0)}})));
+	EXPECT_TRUE(takeNews(descriptor));
+	EXPECT_EQ(1U, changes.size()) << "Somebody else still watches it";
+	{ auto const gone = again.moveResult(); }
+	EXPECT_EQ(0, submit(context->submit, makeBatch(2, "sleep_ms", {command::SetScalar{0, asBytes(0)}})));
+	EXPECT_EQ(0, sync(context->submit));
+	EXPECT_FALSE(takeNews(descriptor, 20ms));
+	EXPECT_EQ(1U, changes.size());
+
+	EXPECT_EQ("ok\n", ask(*context->ctl, "free-queue 2"));
+	EXPECT_TRUE(takeNews(descriptor)) << "It is gone";
+	EXPECT_EQ(2U, changes.size());
+}
+
+
+/// Whoever takes the news and then looks must not miss a batch.
+TEST_F(TestNews, missesNoFence) {
+	auto watched = watch(Queue0 + "fence");
+	ASSERT_TRUE(watched);
+	auto fence = open(Queue0 + "fence");
+	ASSERT_TRUE(fence);
+	for (auto number = 1; number <= 3000; ++number) {
+		ASSERT_EQ(0, submit(context->submit, makeBatch(number, "sleep_ms", {command::SetScalar{0, asBytes(0)}})));
+		auto const wanted = std::to_string(number) + "\n";
+		while (readAll(*fence).first != wanted) {
+			ASSERT_TRUE(takeNews((*watched).descriptor())) << number;
+		}
+	}
+}
+
+
+TEST_F(TestSubmit, countsWhatIsDone) {
+	beginHonest({.command = 300ms});
+	mount({.vramLimit = 1000});
+	auto const empty = std::string{"active-contexts: 0\n"
+								   "vram-allocated-bytes: 0\n"
+								   "vram-limit-bytes: 1000\n"
+								   "buffers-live: 0\n"
+								   "programs-live: 0\n"
+								   "queues-live: 0\n"};
+	EXPECT_EQ(empty + "dispatches-total: 0\n"
+					  "bytes-htod-total: 0\n"
+					  "bytes-dtoh-total: 0\n"
+					  "timeouts-total: 0\n"
+					  "contexts-lost-total: 0\n"
+					  "workers-stuck: 0\n",
+			  textOf("stats"));
+
+	auto context = openQueue();
+	ASSERT_TRUE(context);
+	EXPECT_EQ("ok 1\n", ask(*context->ctl, "alloc 100"));
+	EXPECT_EQ("ok 2\n", ask(*context->ctl, "alloc 200"));
+	EXPECT_EQ("ok 1\n", ask(*context->ctl, "prog"));
+	EXPECT_EQ("ok 1\n", ask(*context->ctl, "queue"));
+	EXPECT_EQ(0, store<uint32>(*context, 1, {1, 2, 3}));
+	load<uint32>(*context, 2, 10);
+	auto batch = makeBatch(1, "sleep_ms", {command::SetScalar{0, asBytes(0)}});
+	batch.add(command::Dispatch{1, false, {}, {1, 0, 0}, {}}).add(command::Write{1, 0, asBytes(7)});
+	EXPECT_EQ(0, submit(context->submit, batch));
+	EXPECT_EQ("ok 2\n", ask(*context->queue, "dispatch 0 sleep_ms 1 --args u32:0\n"));
+	EXPECT_EQ(0, sync(context->submit));
+	EXPECT_EQ("active-contexts: 1\n"
+			  "vram-allocated-bytes: 300\n"
+			  "vram-limit-bytes: 1000\n"
+			  "buffers-live: 2\n"
+			  "programs-live: 1\n"
+			  "queues-live: 2\n"
+			  "dispatches-total: 3\n"
+			  "bytes-htod-total: 16\n"
+			  "bytes-dtoh-total: 40\n"
+			  "timeouts-total: 0\n"
+			  "contexts-lost-total: 0\n"
+			  "workers-stuck: 0\n",
+			  textOf("stats"));
+
+	auto other = openQueue();
+	ASSERT_TRUE(other);
+	EXPECT_EQ("ok 3\n", ask(*context->queue, "dispatch 0 hang 1\n"));
+	EXPECT_EQ("ok 1\n", ask(*other->queue, "dispatch 0 crash 1\n"));
+	EXPECT_EQ(EIO, sync(context->submit));
+	EXPECT_EQ(EIO, sync(other->submit));
+	auto const isOver = [&]() {
+		return textOf("stats") == empty + "dispatches-total: 5\n"
+										  "bytes-htod-total: 16\n"
+										  "bytes-dtoh-total: 40\n"
+										  "timeouts-total: 1\n"
+										  "contexts-lost-total: 2\n"
+										  "workers-stuck: 0\n";
+	};
+	EXPECT_TRUE(becomesTrue(isOver)) << textOf("stats");
+	context.reset();
+	other.reset();
+	EXPECT_TRUE(isOver()) << "To close them is no loss";
+}
+
+
+TEST_F(TestSubmit, limitsTheMemoryOfAContext) {
+	beginHonest();
+	mount({.vramLimit = 1000, .vramPerContext = 600});
+	EXPECT_NE(std::string::npos, textOf("info").find("vram-limit-bytes: 1000\nvram-per-context-bytes: 600\n"
+													 "max-alloc-bytes: 600\n"));
+	auto first	= openQueue();
+	auto second = openQueue();
+	ASSERT_TRUE(first && second);
+	EXPECT_EQ("error ENOMEM vram-per-context-mib\n", ask(*first->ctl, "alloc 601"));
+	EXPECT_EQ("ok 1\n", ask(*first->ctl, "alloc 400"));
+	EXPECT_EQ("error ENOMEM vram-per-context-mib\n", ask(*first->ctl, "alloc 201"));
+	EXPECT_EQ("ok 2\n", ask(*first->ctl, "alloc 200"));
+	EXPECT_EQ("error ENOMEM vram-mib\n", ask(*second->ctl, "alloc 401")) << "This is left for all";
+	EXPECT_EQ("ok\n", ask(*first->ctl, "free 1"));
+	EXPECT_EQ("ok 1\n", ask(*second->ctl, "alloc 600"));
+	EXPECT_EQ("ok 3\n", ask(*first->ctl, "alloc 200"));
+}
