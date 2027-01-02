@@ -307,6 +307,11 @@ gpud::parseCommand(StringView text) noexcept {
 		}
 		return Ok(Command{.kind = Command::Kind::Destroy});
 	}
+	for (auto const planned : {"prog", "free-prog", "queue", "free-queue"}) {
+		if (name.equals(planned)) {
+			return makeError(SystemErrors::OPNOTSUPP, "programs and more queues are not supported yet");
+		}
+	}
 
 	return refuse("there is no such command");
 }

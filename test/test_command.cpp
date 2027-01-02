@@ -170,9 +170,6 @@ TEST(TestCommand, refusesAllElse) {
 								   "alloc 1\nfree 1\n",
 								   "destroy\r\n",
 								   "destroy\v",
-								   "prog\n",
-								   "queue\n",
-								   "free-prog 1",
 								   "destroy;",
 								   "alloc\xC2\xA0"
 								   "1"}) {
@@ -191,6 +188,17 @@ TEST(TestCommand, saysWhy) {
 	EXPECT_EQ("there is no such command", reasonOf("alocate 1\n"));
 	EXPECT_EQ("it has to be: alloc <bytes> [rw|ro|wo]", reasonOf("alloc 1k\n"));
 	EXPECT_EQ("it has to be: free <buffer>", reasonOf("free\n"));
+}
+
+
+/// So a client can tell a daemon that is too old from a mistake of its own.
+TEST(TestCommand, knowsWhatIsPlanned) {
+	for (auto const* const text : {"prog\n", "free-prog 1\n", "queue\n", "queue in-order\n", "free-queue 1\n"}) {
+		auto const result = parseCommand(StringView{text});
+		ASSERT_FALSE(result) << text;
+		EXPECT_EQ(EOPNOTSUPP, result.getError().value()) << text;
+	}
+	EXPECT_EQ("there is no such command", reasonOf("program\n"));
 }
 
 

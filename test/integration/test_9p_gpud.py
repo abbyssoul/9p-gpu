@@ -1213,6 +1213,66 @@ class QueueTest(WorkerTest):
             client.fsync(5)
         self.stop(daemon)
 
+    def can_take_all(self, client):
+        """Two contexts, and 8 MiB."""
+        opened = []
+        try:
+            for fid in (1, 2):
+                opened.append(fid)  # Also if it is refused: then only its walk has worked
+                client.open(fid, "clone", flags=os.O_RDWR)
+            number = client.read(2).decode("utf-8").strip()
+            opened.append(3)
+            client.open(3, "ctx", number, "ctl", flags=os.O_RDWR)
+            return client.command(3, f"alloc {8 << 20}") == "ok 1\n"
+        except RemoteError as error:
+            self.assertEqual(errno.ENOSPC, error.code)
+            return False
+        finally:
+            for fid in opened:
+                client.clunk(fid)
+
+    def test_clients_that_leave_during_a_hang(self):
+        """All that they had can be used again at once, and not only once the kernel has had its time."""
+        daemon = self.start("max-contexts: 2\nvram-mib: 8\nkernel-timeout-ms: 60000\n")
+        for seed in range(10):
+            users = [self.share() for _ in range(2)]
+            try:
+                for user in users:
+                    self.open_queue(user)
+                    self.assertEqual("ok 1\n", user.command(2, f"alloc {4 << 20}"))
+                    user.command(4, "dispatch 0 hang 1\n")
+                    self.begin_fsync(user)
+                time.sleep(random.Random(seed).uniform(0, 0.005))
+                with self.share() as client:
+                    self.fails(errno.ENOSPC, client.open, 1, "clone")
+            finally:
+                for user in users:
+                    user.connection.close()
+            begin = time.monotonic()
+            with self.share() as client:
+                self.becomes(True, lambda client=client: self.can_take_all(client), "all places and memory are free")
+                self.assertLess(time.monotonic() - begin, 5)
+            self.becomes([], lambda: self.children(daemon), "workers")
+        self.stop(daemon)
+
+    def test_sigterm_during_crash(self):
+        for seed in range(20):
+            with self.subTest(seed=seed):
+                daemon = self.start()
+                clients = [self.share() for _ in range(3)]
+                try:
+                    for client in clients:
+                        self.open_queue(client)
+                    text = b"dispatch 0 crash 1\n"
+                    for client in clients:
+                        client.send_frame(TWRITE, struct.pack("<IQI", 4, 0, len(text)) + text)
+                        self.begin_fsync(client)
+                    time.sleep(random.Random(seed).uniform(0, 0.004))
+                    self.stop(daemon)
+                finally:
+                    for client in clients:
+                        client.connection.close()
+
     def test_sigterm_while_they_wait(self):
         for what in ("dispatch 0 hang 1\n", self.SLEEP % 100, self.SLEEP % 1):
             with self.subTest(what=what):

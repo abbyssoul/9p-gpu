@@ -52,7 +52,7 @@ struct Command {
 /**
  * Parse what was written at once: one command, with or without a newline. Nothing is ignored: if there is more than one
  * command, or a word too many, it is an error.
- * @return INVAL otherwise. Its tag says why, in words for people.
+ * @return INVAL otherwise, or OPNOTSUPP for what is planned. Its tag says why, in words for people.
  */
 auto parseCommand(Solace::StringView text) noexcept -> Result<Command>;
 

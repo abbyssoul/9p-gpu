@@ -48,12 +48,13 @@ class MountTest(gpud.WorkerTest):
         self.addCleanup(self.ends_well)
         self.mount()
 
-    def mount(self, name="gpu0"):
+    def mount(self, name="gpu0", at=None):
+        at = at or self.mount_point
         options = (f"trans=unix,version=9p2000.L,uname={gpud.USER.pw_name},aname={name},access=any,cache=none,"
                    "msize=1048576")
-        subprocess.run(["mount", "-i", "-t", "9p", self.socket_path, self.mount_point, "-o", options], check=True,
+        subprocess.run(["mount", "-i", "-t", "9p", self.socket_path, at, "-o", options], check=True,
                        timeout=gpud.DEADLINE)
-        self.addCleanup(self.unmount)
+        self.addCleanup(self.unmount, at)
 
     def ends_well(self):
         """Whatever the test did, no context is left without the mount, and a sanitizer found nothing."""
@@ -62,9 +63,10 @@ class MountTest(gpud.WorkerTest):
             self.stop(self.daemon)
         self.assertEqual(0, self.daemon.returncode, self._read_log(self.daemon))
 
-    def unmount(self):
-        if os.path.ismount(self.mount_point):
-            subprocess.run(["umount", self.mount_point], check=True, timeout=gpud.DEADLINE)
+    @staticmethod
+    def unmount(at):
+        if os.path.ismount(at):
+            subprocess.run(["umount", at], check=True, timeout=gpud.DEADLINE)
 
     def run_as_user(self, command, **options):
         return subprocess.run(command, cwd=self.mount_point, capture_output=True, text=True, timeout=gpud.DEADLINE,
@@ -109,7 +111,7 @@ class MountTest(gpud.WorkerTest):
         self.nothing_is_left()
 
     def test_all_shares_in_one_mount(self):
-        self.unmount()
+        self.unmount(self.mount_point)
         self.mount("")
         self.assertEqual("gpu0\n", self.shell("ls"))
         self.assertEqual("1\n", self.shell("cat gpu0/clone"))
@@ -389,8 +391,22 @@ fails(lambda: os.pread(g, 10, 0), errno.ECANCELED)
         reader.wait(SOON)
         self.nothing_is_left()
 
+    def walkthrough(self):
+        """The one that people copy, from docs/filesystem-spec.md. Only its mount is another, and nothing is compiled."""
+        document = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../docs/filesystem-spec.md")
+        with open(document, encoding="utf-8") as f:
+            script = f.read().split("\n## 5. End-to-End Shell Walkthrough\n")[1].split("```bash\n")[1].split("```")[0]
+        paragraphs = script.split("\n\n")
+        for what, instead in (("sudo mount ", ""), ("ask 'prog'", "pid=0")):
+            found = [i for i, text in enumerate(paragraphs) if what in text]
+            self.assertEqual(1, len(found), f"paragraphs with {what}")
+            paragraphs[found[0]] = instead
+        script = "\n\n".join(paragraphs)
+        self.assertIn("/mnt/gpu0", script)
+        return script.replace("/mnt/gpu0", self.mount_point)
+
     def test_walkthrough(self):
-        """That of docs/filesystem-spec.md, without what it compiles."""
+        """In all shells that are there, with "set -e", so that no error is overlooked."""
         directory = os.path.join(self.directory, "data")
         os.mkdir(directory)
         os.chmod(directory, 0o777)
@@ -399,25 +415,16 @@ fails(lambda: os.pread(g, 10, 0), errno.ECANCELED)
             with open(os.path.join(directory, name), "wb") as f:
                 f.write(values.tobytes())
             os.chmod(os.path.join(directory, name), 0o644)
-        for shell in ("bash", "dash"):
+        for shell in ("bash", "dash", "zsh", "busybox sh"):
+            if shell == "zsh" and not shutil.which(shell):
+                continue
             with self.subTest(shell=shell):
-                self.shell(f"""
-                    mnt=$PWD; cd {directory}; rm -f c.bin
-                    exec 3< "$mnt/clone"; read -r cid <&3; ctx="$mnt/ctx/$cid"
-                    exec 4<> "$ctx/ctl"
-                    ask() {{ printf '%s\\n' "$1" >&4; read -r is value <&4; [ "$is" = ok ] || {{ echo "$1: $value" >&2; exit 1; }}; }}
-                    ask 'alloc 4194304'; buf_a=$value
-                    ask 'alloc 4194304'; buf_b=$value
-                    ask 'alloc 4194304'; buf_c=$value
-                    cp a.bin "$ctx/mem/$buf_a"
-                    cp b.bin "$ctx/mem/$buf_b"
-                    printf 'dispatch 0 vec_add 1048576 --args buf:%s buf:%s buf:%s\\n' "$buf_a" "$buf_b" "$buf_c" > "$ctx/queue/0/ctl"
-                    dd if=/dev/null of="$ctx/queue/0/submit" conv=notrunc,fsync status=none || cat "$ctx/status"
-                    cp "$ctx/mem/$buf_c" c.bin
-                    exec 4>&-
-                    exec 3<&-""", shell)
+                res = subprocess.run([*shell.split(), "-c", "set -e\n" + self.walkthrough()], cwd=directory, text=True,
+                                     capture_output=True, timeout=gpud.DEADLINE, check=False, **gpud.as_user())
+                self.assertEqual((0, "", self.text("info")), (res.returncode, res.stderr, res.stdout))
                 with open(os.path.join(directory, "c.bin"), "rb") as f:
                     self.assertTrue(array.array("f", (x + y for x, y in zip(a, b))).tobytes() == f.read())
+                os.remove(os.path.join(directory, "c.bin"))
         self.nothing_is_left()
 
     def test_ways_to_wait(self):
@@ -594,6 +601,77 @@ for what, expected in (("destroy", errno.ECANCELED), ("crash", errno.EIO), ("han
 """)
         self.assertEqual((0, ""), (res.returncode, res.stderr))
         self.nothing_is_left()
+
+    def hang(self):
+        """@return A program with a context, and one that waits for a kernel there that never ends."""
+        holder = self.background(["bash", "-c", "exec 3<clone; read c <&3; echo $c; read"])
+        number = holder.stdout.readline().strip()
+        self.shell(f"echo 'dispatch 0 hang 1' > ctx/{number}/queue/0/ctl")
+        waiting = self.background(["dd", "if=/dev/null", f"of=ctx/{number}/queue/0/submit", "conv=notrunc,fsync"])
+        time.sleep(0.2)
+        self.assertIsNone(waiting.poll())
+        return holder, waiting
+
+    def test_holder_killed_during_a_hang(self):
+        """Its context ends at once, and not only once the kernel has had its time."""
+        holder, waiting = self.hang()
+        begin = time.monotonic()
+        holder.kill()
+        self.nothing_is_left()
+        self.assertEqual(1, waiting.wait(gpud.DEADLINE))
+        self.assertLess(time.monotonic() - begin, SOON)
+
+    def test_sigterm_during_a_hang(self):
+        holder, waiting = self.hang()
+        begin = time.monotonic()
+        self.stop(self.daemon)
+        self.assertEqual(1, waiting.wait(gpud.DEADLINE))
+        self.assertLess(time.monotonic() - begin, SOON)
+        holder.communicate("\n", timeout=gpud.DEADLINE)
+        subprocess.run(["umount", self.mount_point], check=True, timeout=gpud.DEADLINE)
+
+    def test_others_compute_during_hangs_and_crashes(self):
+        """Another mount gets each result, and the right one."""
+        second = os.path.join(self.directory, "second")
+        os.mkdir(second)
+        self.mount(at=second)
+        others = self.background(["bash", "-c", f"""
+            cd {second}; exec 3<clone; read c <&3; exec 4<>ctx/$c/ctl; echo 'alloc 4096' >&4; read x <&4
+            [ "$x" = 'ok 1' ] || exit 2
+            for i in $(seq 300); do
+                echo "dispatch 0 fill 1024 --args buf:1 u32:$i" > ctx/$c/queue/0/ctl
+                dd if=/dev/null of=ctx/$c/queue/0/submit conv=notrunc,fsync status=none || exit 3
+                [ $(od -An -tu4 -N4 -j4092 ctx/$c/mem/1) = $i ] || exit 4
+            done"""])
+        faults = 0
+        while others.poll() is None:
+            for kernel in ("hang", "crash"):
+                holder = self.background(["bash", "-c", "exec 3<clone; read c <&3; echo $c; read"])
+                number = holder.stdout.readline().strip()
+                self.run_as_user(["bash", "-c", f"echo 'dispatch 0 {kernel} 1' > ctx/{number}/queue/0/ctl"])
+                time.sleep(0.03)
+                holder.kill()
+                holder.wait()
+                faults += 1
+        self.assertEqual((0, ""), (others.returncode, others.stderr.read()))
+        self.assertGreater(faults, 10, "this tested little")
+        self.nothing_is_left()
+
+    def test_forced_umount(self):
+        """Linux gives up the connection, but does not close it. So contexts stay until a real umount."""
+        programs = self.hang()
+        res = subprocess.run(["umount", "-f", self.mount_point], check=False, capture_output=True, timeout=gpud.DEADLINE)
+        self.assertNotEqual(0, res.returncode)
+        res = subprocess.run(["cat", os.path.join(self.mount_point, "version")], check=False, capture_output=True,
+                             timeout=gpud.DEADLINE)
+        self.assertEqual(1, res.returncode, "this got better: correct the documents")
+        for program in programs:
+            program.kill()
+            program.wait(gpud.DEADLINE)
+        time.sleep(0.5)
+        self.assertEqual(1, len(self.children(self.daemon)), "this got better: correct the documents")
+        subprocess.run(["umount", self.mount_point], check=True, timeout=gpud.DEADLINE)
+        self.becomes([], lambda: self.children(self.daemon), "workers")
 
     def test_refuses_everything_else(self):
         for command in (["mkdir", "x"], ["touch", "x"], ["rm", "-f", "version"], ["mv", "info", "x"],

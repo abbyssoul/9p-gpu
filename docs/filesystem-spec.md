@@ -194,7 +194,7 @@ bytes, Linux believes that the file is that long, and a `read` can fail with `EN
 #### Supported `ctl` commands (newline-terminated UTF-8)
 
 Spaces or tabs separate the words, and numbers are decimal, without a sign. All else gives `EINVAL`, also a second line or a word too many: nothing is
-ignored.
+ignored. What a daemon does not have yet, such as `prog` in Phase 1, gives `EOPNOTSUPP`.
 
 | Command | Effect | Reply | Error cases |
 | --- | --- | --- | --- |
@@ -557,3 +557,7 @@ program. So:
   next `write` works again. Without it, the next call for that file fails with `EIO`, also if it is a `read`.
 
 Clients with a connection of their own get every error at once.
+
+**Do not use `umount -f`** while programs use the mount. It says "target is busy", but Linux has given up the connection: everything in the mount fails
+with "Input/output error", and contexts stay until a real `umount`, as it does not tell the daemon anything any more. End the programs first, and then
+use `umount`.

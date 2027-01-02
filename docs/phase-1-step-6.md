@@ -100,8 +100,8 @@ The [plan](phase-1-plan.md) and the documents of its steps stay as they are, as 
 
 ## Order of work
 
-1. **Commands and the daemon:** decision 4, and the missing scenarios 1 and 5.
-2. **The mount:** decision 2, the missing scenarios 2, 3, and 4, and the one with `umount -f`.
+1. **Commands and the daemon** *(done)*: decision 4, and the missing scenarios 1 and 5.
+2. **The mount** *(done)*: decision 2, the missing scenarios 2, 3, and 4, and the one with `umount -f`.
 3. **CI:** decision 3. This needs pushes to try it.
 4. **The documents:** decisions 1 and 5, and the table above. Then Phase 1 is done.
 
