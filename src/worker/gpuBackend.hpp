@@ -30,6 +30,8 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
+#include <string_view>
 
 
 namespace gpud::worker {
@@ -46,6 +48,13 @@ public:
 
 	/// Run it, and return when it is done. That can take for ever.
 	virtual Solace::Result<void, Solace::Error> run() = 0;
+};
+
+/// What came of a build.
+struct BuildResult {
+	bool		isBuilt{false};
+	std::string log{};  //!< For people, also if it went well
+	std::string kernels{};  //!< Their names, with spaces between them
 };
 
 /// A GPU, for one context. It can block, and need not be able to cancel anything: the process is killed instead.
@@ -66,7 +75,20 @@ public:
 	virtual Result write(BufferId buffer, std::uint64_t offset, Solace::MemoryView data)	   = 0;
 	virtual Result read(BufferId buffer, std::uint64_t offset, Solace::MutableMemoryView dest) = 0;
 
-	/// Check a command, and keep what it needs: buffers of it stay until it is destroyed, even if they are freed.
+	using ProgramId = std::uint64_t;
+
+	/**
+	 * Build a program, in place of what it was before. This is called on a thread of its own, one after the other,
+	 * while others call the rest: programs need a lock. @return An error only if the compiler could not do its work.
+	 */
+	virtual Solace::Result<BuildResult, Solace::Error> build(ProgramId program, BuildFormat format,
+															 std::string_view source, std::string_view options) = 0;
+
+	/// It need not have been built. It is not being built.
+	virtual void freeProgram(ProgramId program) = 0;
+
+	/// Check a command, and keep what it needs: buffers and programs of it stay until it is destroyed, even if they are
+	/// freed.
 	virtual Solace::Result<std::unique_ptr<GpuCommand>, Solace::Error> prepare(KernelRun const& kernel) = 0;
 };
 

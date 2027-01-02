@@ -36,13 +36,15 @@ struct Command {
 		Allocate,  //!< "alloc <bytes> [rw|ro|wo]"
 		Free,  //!< "free <buffer>"
 		Destroy,  //!< "destroy"
+		MakeProgram,  //!< "prog"
+		FreeProgram,  //!< "free-prog <program>"
 	};
 
 	/// Most bytes of a command, with its newline.
 	static constexpr size_t MaxSize = 256;
 
 	Kind		   kind{Kind::Destroy};
-	Solace::uint64 number{0};  //!< Bytes to allocate, or the buffer to free: any number, as the context checks it
+	Solace::uint64 number{0};  //!< Bytes to allocate, or what to free: any number, as the context checks it
 	BufferAccess   access{BufferAccess::ReadWrite};
 
 	friend bool operator== (Command const&, Command const&) noexcept = default;
@@ -78,6 +80,20 @@ struct QueueCommand {
  * @return INVAL, or OPNOTSUPP for what is planned. The tag says why, in words for people.
  */
 auto parseQueueCommand(Solace::StringView text) noexcept -> Result<QueueCommand>;
+
+
+/// How to build a program: "format=<opencl-c|spirv> [options=<the rest of the line>]".
+struct BuildCommand {
+	/// Most bytes, with the newline. Options can have 2048 of them.
+	static constexpr size_t MaxSize = 2048;
+
+	BuildFormat		   format{BuildFormat::OpenClC};
+	Solace::StringView options{};  //!< A view of the text that was parsed
+};
+
+
+/// The same for "build" of a program.
+auto parseBuildCommand(Solace::StringView text) noexcept -> Result<BuildCommand>;
 
 }  // End of namespace gpud
 #endif  // GPUD_COMMAND_HPP

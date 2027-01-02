@@ -24,6 +24,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <set>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
@@ -128,6 +130,60 @@ isAllowed(BufferAccess access, char use) noexcept {
 	return access == BufferAccess::ReadWrite || (access == BufferAccess::ReadOnly && use == 'r') ||
 		   (access == BufferAccess::WriteOnly && use == 'w');
 }
+
+/// The same text, with spaces for comments.
+std::string
+withoutComments(std::string_view source) {
+	auto text = std::string{source};
+	for (size_t i = 0; i + 1 < text.size(); ++i) {
+		if (text[i] != '/' || (text[i + 1] != '/' && text[i + 1] != '*')) {
+			continue;
+		}
+		auto const isLine = text[i + 1] == '/';
+		auto const found  = text.find(isLine ? "\n" : "*/", i + 2);
+		auto const end	  = found == std::string::npos ? text.size() : found + (isLine ? 0 : 2);
+		std::fill(text.begin() + static_cast<std::ptrdiff_t>(i), text.begin() + static_cast<std::ptrdiff_t>(end), ' ');
+		i = end - 1;
+	}
+
+	return text;
+}
+
+constexpr bool
+isInWord(char c) noexcept {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+/// Takes names, and all else one by one.
+std::string_view
+nextToken(std::string_view& text) noexcept {
+	auto const begin = std::ranges::find_if(text, [](char c) noexcept { return c > ' '; });
+	auto	   end	 = std::find_if_not(begin, text.end(), isInWord);
+	if (end == begin && begin != text.end()) {
+		++end;
+	}
+	auto const token = std::string_view{begin, end};
+	text			 = std::string_view{end, text.end()};
+
+	return token;
+}
+
+/// Names after "kernel void", which have a '(' behind them.
+std::vector<std::string_view>
+findKernels(std::string_view text) {
+	auto found	= std::vector<std::string_view>{};
+	auto tokens = std::array<std::string_view, 4>{};
+	do {
+		std::ranges::rotate(tokens, tokens.begin() + 1);
+		tokens.back() = nextToken(text);
+		if ((tokens[0] == "kernel" || tokens[0] == "__kernel") && tokens[1] == "void" && tokens[3] == "(") {
+			found.push_back(tokens[2]);
+		}
+	} while (!tokens.back().empty());
+
+	return found;
+}
+
 
 class MockCommand final : public GpuCommand {
 public:
@@ -237,11 +293,74 @@ MockBackend::read(BufferId buffer, uint64 offset, MutableMemoryView dest) {
 }
 
 
+Solace::Result<BuildResult, Error>
+MockBackend::build(ProgramId program, BuildFormat format, std::string_view source, std::string_view options) {
+	auto const has = [&](std::string_view option) noexcept { return options.find(option) != std::string_view::npos; };
+	if (has("-mock-hang")) {
+		hang({});
+	}
+	if (has("-mock-sleep")) {
+		std::this_thread::sleep_for(std::chrono::milliseconds{500});
+	}
+
+	auto result = BuildResult{.isBuilt = true};
+	auto fail	= [&](std::string const& reason) {
+		result.isBuilt = false;
+		result.log += "error: " + reason + '\n';
+	};
+	auto kernels = std::set<std::string, std::less<>>{};
+	if (format != BuildFormat::OpenClC) {
+		fail("the mock only takes OpenCL C");
+	} else {
+		auto const text = withoutComments(source);
+		if (auto const error = text.find("#error"); error != std::string::npos) {
+			fail(text.substr(error, std::min(text.find('\n', error), text.size()) - error));
+		}
+		for (auto const name : findKernels(text)) {
+			auto const found = std::ranges::find(Kernels, name, &MockKernel::name);
+			if (found == Kernels.end()) {
+				fail("the mock has no kernel '" + std::string{name} + "'");
+			} else if (kernels.emplace(name).second) {
+				result.log +=
+					"kernel " + std::string{name} + ": " + std::to_string(found->arguments.size()) + " arguments\n";
+				result.kernels += (result.kernels.empty() ? "" : " ") + std::string{name};
+			}
+		}
+		if (result.isBuilt && kernels.empty()) {
+			fail("there is no kernel");
+		}
+	}
+
+	auto const lock = std::lock_guard{_programsMutex};
+	if (result.isBuilt) {
+		_programs.insert_or_assign(program, mv(kernels));
+	} else {
+		result.kernels.clear();
+		_programs.erase(program);
+	}
+
+	return Ok(mv(result));
+}
+
+
+void
+MockBackend::freeProgram(ProgramId program) {
+	auto const lock = std::lock_guard{_programsMutex};
+	_programs.erase(program);
+}
+
+
 Solace::Result<std::unique_ptr<GpuCommand>, Error>
 MockBackend::prepare(KernelRun const& kernel) {
-	auto const name	 = std::string_view{kernel.name.data(), kernel.nameSize};
-	auto const found = std::ranges::find(Kernels, name, &MockKernel::name);
-	if (kernel.program != 0 || found == Kernels.end()) {
+	auto const name	   = std::string_view{kernel.name.data(), kernel.nameSize};
+	auto const found   = std::ranges::find(Kernels, name, &MockKernel::name);
+	auto	   isKnown = found != Kernels.end();
+	if (kernel.program != 0) {
+		auto const lock	   = std::lock_guard{_programsMutex};
+		auto const program = _programs.find(kernel.program);
+		isKnown			   = isKnown && program != _programs.end() && program->second.contains(name);
+	}
+	if (!isKnown) {
 		return makeError(GenericError::NOENT, "mock:kernel");
 	}
 

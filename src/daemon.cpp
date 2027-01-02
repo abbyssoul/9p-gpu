@@ -132,7 +132,9 @@ Supervisor::Limits
 limitsFor(Config const& config) noexcept {
 	auto const command = std::chrono::milliseconds{config.kernelTimeoutMs};
 
-	return {.request = command + std::chrono::seconds{10}, .command = command};
+	return {.request = command + std::chrono::seconds{10},
+			.command = command,
+			.build	 = std::chrono::milliseconds{config.buildTimeoutMs}};
 }
 
 }  // anonymous namespace
@@ -285,6 +287,7 @@ Daemon::share(Config const& config, Share const& share) {
 								  .vramLimit   = limit,
 								  .maxContexts = config.maxContexts,
 								  .maxBuffers  = config.maxBuffers,
+								  .maxPrograms = config.maxPrograms,
 								  .sharedBytes = config.stagingMiB * MiB,
 								  .owner	   = _user.ids,
 							  })

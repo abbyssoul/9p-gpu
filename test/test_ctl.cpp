@@ -116,7 +116,7 @@ TEST_F(TestCtl, tellsWhatFailed) {
 	expectError("free 2\n", ENOENT, "ENOENT there is no such buffer");
 	expectError("free 0\n", ENOENT, "ENOENT there is no such buffer");
 	expectError("queues\n", EINVAL, "EINVAL there is no such command");
-	expectError("queue\n", EOPNOTSUPP, "EOPNOTSUPP programs and more queues are not supported yet");
+	expectError("queue\n", EOPNOTSUPP, "EOPNOTSUPP more queues are not supported yet");
 	expectError("free 1\nfree 1\n", EINVAL, "EINVAL only one command can be written at once");
 	expectError(std::string(100'000, 'x'), EINVAL, "EINVAL the command is too long");
 

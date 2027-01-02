@@ -27,9 +27,13 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
+#include <string>
+#include <string_view>
 
 
 namespace gpud::worker {
@@ -94,6 +98,14 @@ public:
 	Result write(BufferId buffer, std::uint64_t offset, Solace::MemoryView data) override;
 	Result read(BufferId buffer, std::uint64_t offset, Solace::MutableMemoryView dest) override;
 
+	/**
+	 * It compiles nothing: it only looks for kernels, and accepts those that it has itself. "#error" fails as usual.
+	 * Two options are for tests: "-mock-sleep" takes half a second, and "-mock-hang" never ends.
+	 */
+	Solace::Result<BuildResult, Solace::Error> build(ProgramId program, BuildFormat format, std::string_view source,
+													 std::string_view options) override;
+	void									   freeProgram(ProgramId program) override;
+
 	Solace::Result<std::unique_ptr<GpuCommand>, Solace::Error> prepare(KernelRun const& kernel) override;
 
 private:
@@ -103,6 +115,9 @@ private:
 	MockGpu											_gpu;
 	std::atomic<std::uint64_t>						_usedBytes{0};
 	std::map<BufferId, std::shared_ptr<MockBuffer>> _buffers;
+
+	std::mutex												_programsMutex;
+	std::map<ProgramId, std::set<std::string, std::less<>>> _programs;  //!< Names of their kernels
 };
 
 }  // End of namespace gpud::worker

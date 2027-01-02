@@ -124,6 +124,8 @@ ended.
 - The worker answers control messages on a thread that never calls the driver. When the socket closes, that thread calls
   `_exit`, so workers do not outlive a daemon that crashed. `PR_SET_PDEATHSIG` is not used: it is sent when the *thread* ends
   that started the worker.
+- **Sources of programs are in the worker too,** and it builds on a thread of its own, so that transfers and commands go on. The log and the names of the
+  kernels come back in a place of the shared memory that is only for builds.
 - The worker reports each completed command. The supervisor uses that as the sign of progress.
 
 ### 3.4 End
@@ -154,7 +156,7 @@ it](#lifetime).
 | Limit | Applies to | When it is exceeded |
 | --- | --- | --- |
 | `kernel-timeout-ms` | Each command of a queue, from when it could start | The worker is killed, and the context is `lost` |
-| `build-timeout-ms` | Each build | The same |
+| `build-timeout-ms` | Each build, from when it could start | The same |
 | `kernel-timeout-ms` + 10 s | Each allocation and transfer | The same |
 | 10 s | Start of a worker | The same |
 

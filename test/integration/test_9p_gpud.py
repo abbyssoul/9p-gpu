@@ -1026,6 +1026,54 @@ class QueueTest(WorkerTest):
             client.fsync(5)
         self.stop(daemon)
 
+    def test_programs(self):
+        daemon = self.start("build-timeout-ms: 1000\nmax-programs-per-context: 2\n")
+        with self.share() as client, self.share() as other:
+            number = self.open_queue(client)
+            self.assertEqual("ok 1\n", client.command(2, "prog"))
+            self.assertEqual("ok 2\n", client.command(2, "prog"))
+            self.assertEqual("error ENOSPC max-programs-per-context\n", client.command(2, "prog"))
+            self.assertEqual(["build", "log", "source"], self.list_of(client, "ctx", number, "prog", "1"))
+            client.open(6, "ctx", number, "prog", "1", "source", flags=os.O_WRONLY | os.O_TRUNC)
+            client.write(6, b"kernel void fill(global uint* to, uint value) { to[get_global_id(0)] = value; }")
+            client.open(7, "ctx", number, "prog", "1", "build", flags=os.O_RDWR)
+            self.assertEqual("state: unbuilt\n", client.read(7).decode("utf-8"))
+
+            # Others do not wait for the compiler
+            text = b"format=opencl-c options=-mock-sleep\n"
+            tag = client.send_frame(TWRITE, struct.pack("<IQI", 7, 0, len(text)) + text)
+            begin = time.monotonic()
+            self.becomes("state: building\n", lambda: other.read_text("ctx", number, "prog", "1", "build"), "state")
+            self.open_queue(other)
+            self.assertLess(time.monotonic() - begin, 0.4)
+            self.assertEqual((TWRITE + 1, tag), client.recv_frame()[:2])
+            self.assertEqual("ok\n", client.read(7).decode("utf-8"))
+            self.assertEqual("kernel fill: 2 arguments\n", client.read_text("ctx", number, "prog", "1", "log"))
+            self.assertEqual("ok 1\n", client.command(2, "alloc 4"))
+            self.assertEqual("ok 1\n", client.command(4, "dispatch 1 fill 1 --args buf:1 u32:7\n"))
+            client.fsync(5)
+            client.open(9, "ctx", number, "mem", "1", flags=os.O_RDONLY)
+            self.assertEqual(struct.pack("<I", 7), client.read(9))
+
+            begin = time.monotonic()
+            self.assertEqual("error EIO build-timeout\n", client.command(7, "format=opencl-c options=-mock-hang\n"))
+            self.assertGreaterEqual(time.monotonic() - begin, 1)
+            self.assertIn("lost-reason: build-timeout\n", client.read_text("ctx", number, "status"))
+            self.fails(errno.EIO, client.fsync, 5)
+        self.stop(daemon)
+
+    def test_sigterm_during_a_build(self):
+        daemon = self.start()
+        with self.share() as client:
+            number = self.open_queue(client)
+            client.command(2, "prog")
+            client.open(7, "ctx", number, "prog", "1", "build", flags=os.O_RDWR)
+            text = b"format=opencl-c options=-mock-hang"
+            client.send_frame(TWRITE, struct.pack("<IQI", 7, 0, len(text)) + text)
+            time.sleep(0.05)
+            self.assertEqual("state: building\n", client.read_text("ctx", number, "prog", "1", "build"))
+            self.stop(daemon)
+
     def test_dispatch_and_fsync_sent_together(self):
         daemon = self.start()
         with self.share() as client:

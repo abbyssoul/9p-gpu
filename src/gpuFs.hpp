@@ -51,6 +51,7 @@ public:
 		Solace::uint64 vramLimit{0};  //!< For the buffers of all contexts
 		Solace::uint32 maxContexts{16};
 		Solace::uint32 maxBuffers{256};  //!< Of each context
+		Solace::uint32 maxPrograms{64};  //!< The same
 		Solace::uint64 sharedBytes{worker::PlaceSize};  //!< Of each context
 		kasofs::User   owner{0, 0};
 		Solace::uint32 lastContext{NodeId::MaxContext};  //!< After it, no more can be made, as files have such numbers

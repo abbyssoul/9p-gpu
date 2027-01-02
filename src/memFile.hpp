@@ -55,5 +55,25 @@ private:
 	BufferId const				 _buffer;
 };
 
+
+/// An open "prog/<pid>/source": the worker has its bytes too. All that is said of MemFile holds.
+class SourceFile final : public kasofs::SharedContent {
+public:
+	SourceFile(std::weak_ptr<Context> context, ProgramId program) noexcept
+		: _context{Solace::mv(context)}
+		, _program{program} {}
+
+	auto read(size_type offset, Solace::MutableMemoryView dest) -> Result<size_type> override;
+	auto write(size_type offset, Solace::MemoryView src) -> Result<size_type> override;
+	auto sync() -> Result<void> override;
+
+	/// Make it empty. This does not wait, so the thread of the server can do it.
+	auto clear() noexcept -> Result<void>;
+
+private:
+	std::weak_ptr<Context> const _context;
+	ProgramId const				 _program;
+};
+
 }  // End of namespace gpud
 #endif  // GPUD_MEMFILE_HPP

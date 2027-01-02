@@ -48,6 +48,12 @@ public:
 	/// The same as read.
 	size_type takeReply(Solace::MutableMemoryView dest) noexcept;
 
+	/// Whether there was a command.
+	bool hasReplied() noexcept {
+		auto const lock = std::lock_guard{_mutex};
+		return _size > 0;
+	}
+
 protected:
 	/// @param isReadable Whether somebody can read replies.
 	explicit ReplyFile(bool isReadable) noexcept

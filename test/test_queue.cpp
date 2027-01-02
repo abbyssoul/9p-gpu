@@ -131,7 +131,7 @@ TEST_F(TestQueue, hasItsFiles) {
 	mount();
 	auto const context = clone();
 	ASSERT_TRUE(context);
-	EXPECT_EQ((Names{"ctl", "status", "mem", "queue"}), list("ctx/1"));
+	EXPECT_EQ((Names{"ctl", "status", "mem", "prog", "queue"}), list("ctx/1"));
 	EXPECT_EQ(Names{"0"}, list("ctx/1/queue"));
 	EXPECT_EQ(Names{"0"}, listOneByOne("ctx/1/queue"));
 	EXPECT_EQ((Names{"ctl", "submit"}), list("ctx/1/queue/0"));

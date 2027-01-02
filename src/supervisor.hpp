@@ -56,6 +56,7 @@ public:
 		std::chrono::milliseconds start{10000};  //!< Until a worker is ready
 		std::chrono::milliseconds request{20000};  //!< For each answer. A kernel of somebody else can hold it up
 		std::chrono::milliseconds command{10000};  //!< For each command, from when it could begin
+		std::chrono::milliseconds build{60000};  //!< For each build, from when it could begin
 		std::chrono::milliseconds reap{5000};  //!< Until one that was killed counts as stuck, and for the end of this
 	};
 

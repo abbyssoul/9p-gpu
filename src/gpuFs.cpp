@@ -15,6 +15,7 @@
  */
 #include "gpuFs.hpp"
 
+#include "buildFile.hpp"
 #include "context.hpp"
 #include "contextWaits.hpp"
 #include "ctlFile.hpp"
@@ -65,10 +66,12 @@ attributesOf(gpud::NodeKind kind) noexcept {
 	if (kind == ShareRoot) {
 		return {kasofs::NodeKind::Directory, 0555};
 	}
-	if (kind == CtxDir || kind == CtxRoot || kind == MemDir || kind == QueueDir || kind == QueueRoot) {
+	if (kind == CtxDir || kind == CtxRoot || kind == MemDir || kind == ProgDir || kind == ProgRoot ||
+		kind == QueueDir || kind == QueueRoot) {
 		return {kasofs::NodeKind::Directory, 0550};
 	}
-	if (kind == Clone || kind == CtxCtl || kind == MemBuf || kind == QueueCtl) {
+	if (kind == Clone || kind == CtxCtl || kind == MemBuf || kind == ProgSource || kind == ProgBuild ||
+		kind == QueueCtl) {
 		return {kasofs::NodeKind::File, 0660};
 	}
 	if (kind == QueueSubmit) {
@@ -92,11 +95,20 @@ constexpr NamedKind ShareEntries[] = {
 };
 
 constexpr NamedKind ContextEntries[] = {
-	{"ctl", gpud::NodeKind::CtxCtl},
-	{"status", gpud::NodeKind::CtxStatus},
-	{"mem", gpud::NodeKind::MemDir},
-	{"queue", gpud::NodeKind::QueueDir},
+	{"ctl", gpud::NodeKind::CtxCtl},   {"status", gpud::NodeKind::CtxStatus}, {"mem", gpud::NodeKind::MemDir},
+	{"prog", gpud::NodeKind::ProgDir}, {"queue", gpud::NodeKind::QueueDir},
 };
+
+constexpr NamedKind ProgramEntries[] = {
+	{"source", gpud::NodeKind::ProgSource},
+	{"build", gpud::NodeKind::ProgBuild},
+	{"log", gpud::NodeKind::ProgLog},
+};
+
+constexpr bool
+isOfProgram(gpud::NodeKind kind) noexcept {
+	return kind >= gpud::NodeKind::ProgRoot && kind <= gpud::NodeKind::ProgLog;
+}
 
 /// There is one queue, with the number 0. It is there from the start.
 constexpr NamedKind Queues[] = {
@@ -156,12 +168,13 @@ notSupported(StringLiteral tag) noexcept {
 
 /// An open file.
 struct OpenFile {
-	gpud::NodeId			   id;
-	std::shared_ptr<Context>   context{};  //!< If it keeps one alive
-	std::string				   text{};  //!< As of when it was opened
-	std::shared_ptr<ReplyFile> ctl{};  //!< If it is one, of a context or queue: this has its replies
-	std::shared_ptr<MemFile>   mem{};  //!< If it is a buffer
-	std::weak_ptr<Context>	   queue{};  //!< If it is a file of its queue
+	gpud::NodeId				id;
+	std::shared_ptr<Context>	context{};  //!< If it keeps one alive
+	std::string					text{};  //!< As of when it was opened
+	std::shared_ptr<ReplyFile>	ctl{};  //!< If it is one, of a context or queue: this has its replies
+	std::shared_ptr<MemFile>	mem{};  //!< If it is a buffer
+	std::shared_ptr<SourceFile> source{};  //!< If it is one of a program
+	std::weak_ptr<Context>		queue{};  //!< If it is a file of its queue
 
 	/// Whether it keeps the context alive.
 	bool isLease() const noexcept { return id.kind == gpud::NodeKind::Clone || id.kind == gpud::NodeKind::CtxCtl; }
@@ -214,6 +227,10 @@ struct GpuFS::Tables final {
 			auto const size = context ? context->gpu().bufferSize(id.item) : Optional<uint64>{};
 			node.nLinks		= size ? 1 : 0;
 			node.dataSize	= size ? *size : 0;
+		} else if (isOfProgram(id.kind)) {
+			auto const program = context ? context->gpu().programInfo(id.item) : Optional<GpuContext::ProgramInfo>{};
+			node.nLinks		   = program ? 1 : 0;
+			node.dataSize	   = program && id.kind == gpud::NodeKind::ProgSource ? (*program).sourceSize : 0;
 		}
 
 		return node;
@@ -275,6 +292,7 @@ public:
 												 .backend	  = settings.backend.c_str(),
 												 .device	  = settings.device,
 												 .maxBuffers  = settings.maxBuffers,
+												 .maxPrograms = settings.maxPrograms,
 												 .sharedBytes = settings.sharedBytes,
 											 },
 											 _tables->readyWaits, mv(_place), mv(_lease));
@@ -386,13 +404,15 @@ GpuFS::lookup(INode const& dir, StringView name) {
 		auto const entry =
 			std::ranges::find_if(entries, [&](auto const& item) noexcept { return name.equals(item.name); });
 		if (entry != std::end(entries)) {
-			found = NodeId{.kind = entry->kind, .context = inDir.context};
+			found = NodeId{.kind = entry->kind, .context = inDir.context, .item = inDir.item};
 		}
 	};
 	if (inDir.kind == gpud::NodeKind::ShareRoot) {
 		findIn(ShareEntries);
 	} else if (inDir.kind == gpud::NodeKind::CtxRoot) {
 		findIn(ContextEntries);
+	} else if (inDir.kind == gpud::NodeKind::ProgRoot) {
+		findIn(ProgramEntries);
 	} else if (inDir.kind == gpud::NodeKind::QueueDir) {
 		findIn(Queues);
 	} else if (inDir.kind == gpud::NodeKind::QueueRoot) {
@@ -401,9 +421,10 @@ GpuFS::lookup(INode const& dir, StringView name) {
 		if (auto const number = parseNumber(name); number && *number <= NodeId::MaxContext) {
 			found = NodeId{.kind = gpud::NodeKind::CtxRoot, .context = *number};
 		}
-	} else if (inDir.kind == gpud::NodeKind::MemDir) {
+	} else if (inDir.kind == gpud::NodeKind::MemDir || inDir.kind == gpud::NodeKind::ProgDir) {
 		if (auto const number = parseNumber(name); number && *number <= NodeId::MaxItem) {
-			found = NodeId{.kind = gpud::NodeKind::MemBuf, .context = inDir.context, .item = *number};
+			auto const kind = inDir.kind == gpud::NodeKind::MemDir ? gpud::NodeKind::MemBuf : gpud::NodeKind::ProgRoot;
+			found			= NodeId{.kind = kind, .context = inDir.context, .item = *number};
 		}
 	} else {
 		return makeError(GenericError::NOTDIR, "lookup");
@@ -419,7 +440,7 @@ GpuFS::lookup(INode const& dir, StringView name) {
 }
 
 
-/// Offsets in "ctx" and "mem" are numbers of contexts and buffers, so that they stay valid when others come and go.
+/// Offsets in "ctx", "mem" and "prog" are numbers of what is in them, so that they stay valid when others come and go.
 gpud::Result<void>
 GpuFS::readDirectory(INode const& dir, uint64 offset, kasofs::EntryDetail, EntryVisitor const& visitor) {
 	auto const maybeDir = NodeId::fromFileId(dir.fileId);
@@ -431,7 +452,9 @@ GpuFS::readDirectory(INode const& dir, uint64 offset, kasofs::EntryDetail, Entry
 	auto const list	 = [&](auto const& entries) {
 		for (auto i = offset; i < std::size(entries); ++i) {
 			auto const& entry = entries[i];
-			if (!visitor(entry.name, _tables->describe({.kind = entry.kind, .context = inDir.context}), i + 1)) {
+			if (!visitor(entry.name,
+						 _tables->describe({.kind = entry.kind, .context = inDir.context, .item = inDir.item}),
+						 i + 1)) {
 				return;
 			}
 		}
@@ -439,7 +462,7 @@ GpuFS::readDirectory(INode const& dir, uint64 offset, kasofs::EntryDetail, Entry
 	if (inDir.kind == gpud::NodeKind::ShareRoot) {
 		list(ShareEntries);
 	} else if (inDir.kind == gpud::NodeKind::CtxRoot || inDir.kind == gpud::NodeKind::QueueDir ||
-			   inDir.kind == gpud::NodeKind::QueueRoot) {
+			   inDir.kind == gpud::NodeKind::QueueRoot || inDir.kind == gpud::NodeKind::ProgRoot) {
 		if (!_tables->find(inDir.context)) {
 			return makeError(GenericError::NOENT, "readDirectory");
 		}
@@ -447,6 +470,8 @@ GpuFS::readDirectory(INode const& dir, uint64 offset, kasofs::EntryDetail, Entry
 			list(ContextEntries);
 		} else if (inDir.kind == gpud::NodeKind::QueueDir) {
 			list(Queues);
+		} else if (inDir.kind == gpud::NodeKind::ProgRoot) {
+			list(ProgramEntries);
 		} else {
 			list(QueueEntries);
 		}
@@ -476,6 +501,20 @@ GpuFS::readDirectory(INode const& dir, uint64 offset, kasofs::EntryDetail, Entry
 			auto const node =
 				_tables->describe({.kind = gpud::NodeKind::MemBuf, .context = inDir.context, .item = number});
 			if (node.nLinks > 0 && !visitor(NumberName{number}.view(), node, number)) {  // It can just have been freed
+				break;
+			}
+		}
+	} else if (inDir.kind == gpud::NodeKind::ProgDir) {
+		auto const context = _tables->find(inDir.context);
+		if (!context) {
+			return makeError(GenericError::NOENT, "readDirectory");
+		}
+		for (auto program = context->gpu().nextProgram(offset); program;
+			 program	  = context->gpu().nextProgram((*program).id)) {
+			auto const number = static_cast<uint32>((*program).id);
+			auto const node =
+				_tables->describe({.kind = gpud::NodeKind::ProgRoot, .context = inDir.context, .item = number});
+			if (node.nLinks > 0 && !visitor(NumberName{number}.view(), node, number)) {
 				break;
 			}
 		}
@@ -561,6 +600,18 @@ GpuFS::open(INode& node, Permissions op) {
 			file.context = context;
 		} else if (id.kind == gpud::NodeKind::MemBuf) {
 			file.mem = std::make_shared<MemFile>(context, id.item);
+		} else if (isOfProgram(id.kind)) {
+			if (!context->gpu().programInfo(id.item)) {
+				return makeError(GenericError::NOENT, "open");
+			}
+			if (id.kind == gpud::NodeKind::ProgSource) {
+				file.source = std::make_shared<SourceFile>(context, id.item);
+			} else if (id.kind == gpud::NodeKind::ProgBuild) {
+				file.ctl  = std::make_shared<BuildFile>(context, id.item, op.isReadable());
+				file.text = context->gpu().describeBuild(id.item);
+			} else if (id.kind == gpud::NodeKind::ProgLog) {
+				file.text = context->gpu().buildLog(id.item);
+			}
 		} else if (id.kind == gpud::NodeKind::QueueCtl) {
 			file.ctl   = std::make_shared<QueueFile>(context, op.isReadable());
 			file.queue = context;
@@ -611,10 +662,10 @@ GpuFS::readAtOnce(OpenFID fid, size_type offset, MutableMemoryView dest) {
 	if (file->isDirectory()) {
 		return makeError(GenericError::ISDIR, "read");
 	}
-	if (file->mem) {  // It takes a thread, and waits for the worker
+	if (file->mem || file->source) {  // It takes a thread, and waits for the worker
 		return Ok(Optional<size_type>{});
 	}
-	if (file->ctl) {
+	if (file->ctl && (file->id.kind != gpud::NodeKind::ProgBuild || file->ctl->hasReplied())) {
 		return Ok(Optional<size_type>{file->ctl->takeReply(dest)});
 	}
 
@@ -644,7 +695,8 @@ GpuFS::read(OpenFID fid, INode&, size_type offset, MutableMemoryView dest) {
 }
 
 
-/// Only commands and buffers need another thread. All else is read at once, and can not be written, also "submit".
+/// Only commands, buffers and sources need another thread. All else is read at once, and can not be written, also
+/// "submit".
 gpud::Result<std::shared_ptr<kasofs::SharedContent>>
 GpuFS::share(OpenFID fid) {
 	auto const* const file = _tables->fileOf(fid);
@@ -652,8 +704,12 @@ GpuFS::share(OpenFID fid) {
 		return makeError(GenericError::BADF, "share");
 	}
 
-	return Ok(file->mem ? std::shared_ptr<kasofs::SharedContent>{file->mem}
-						: std::shared_ptr<kasofs::SharedContent>{file->ctl});
+	if (file->mem) {
+		return Ok(std::shared_ptr<kasofs::SharedContent>{file->mem});
+	}
+
+	return Ok(file->source ? std::shared_ptr<kasofs::SharedContent>{file->source}
+						   : std::shared_ptr<kasofs::SharedContent>{file->ctl});
 }
 
 
@@ -671,7 +727,7 @@ GpuFS::seek(OpenFID, INode&, size_type offset, SeekDirection) {
 
 
 /// Programs make a file empty before they write it. For a buffer that means nothing, as for a disk: it keeps its
-/// content.
+/// content. A source is empty then.
 gpud::Result<void>
 GpuFS::truncate(OpenFID fid, INode&, size_type size) {
 	auto const* const file = _tables->fileOf(fid);
@@ -682,7 +738,7 @@ GpuFS::truncate(OpenFID fid, INode&, size_type size) {
 		return notSupported("truncate");
 	}
 
-	return Ok();
+	return file->source ? file->source->clear() : Ok();
 }
 
 

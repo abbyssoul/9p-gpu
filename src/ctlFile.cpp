@@ -23,19 +23,25 @@ using namespace Solace;
 using namespace gpud;
 
 
-gpud::Result<BufferId>
+gpud::Result<uint64>
 CtlFile::perform(Command const& command) {
 	if (command.kind == Command::Kind::Allocate) {
 		return _context->gpu().allocate(command.number, command.access);
 	}
 	if (command.kind == Command::Kind::Free) {
-		return _context->gpu().free(command.number).then([]() { return BufferId{0}; });
+		return _context->gpu().free(command.number).then([]() { return uint64{0}; });
+	}
+	if (command.kind == Command::Kind::MakeProgram) {
+		return _context->gpu().makeProgram();
+	}
+	if (command.kind == Command::Kind::FreeProgram) {
+		return _context->gpu().freeProgram(command.number).then([]() { return uint64{0}; });
 	}
 	if (!_context->destroy()) {
 		return errorFor(EndReason::Closed);
 	}
 
-	return Ok(BufferId{0});
+	return Ok(uint64{0});
 }
 
 
@@ -49,8 +55,8 @@ CtlFile::write(size_type, MemoryView src) {
 		_context->noteError(done.getError());
 		return refuse(done.moveError(), src.size());
 	}
-	if (auto const buffer = *done; buffer != 0) {
-		reply("ok {}\n", buffer);
+	if (auto const number = *done; number != 0) {
+		reply("ok {}\n", number);
 	} else {
 		reply("ok\n");
 	}

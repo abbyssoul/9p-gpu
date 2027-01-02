@@ -31,6 +31,7 @@
 #include <solace/memoryView.hpp>
 #include <solace/mutableMemoryView.hpp>
 #include <solace/optional.hpp>
+#include <solace/stringView.hpp>
 #include <solace/types.hpp>
 
 #include <array>
@@ -39,6 +40,7 @@
 #include <memory>
 #include <mutex>
 #include <semaphore>
+#include <string>
 #include <vector>
 
 
@@ -60,6 +62,7 @@ enum class EndReason : Solace::byte {
 	WorkerTimeout,
 	WorkerExit,
 	Protocol,
+	BuildTimeout,
 };
 
 /// Name of a reason, as in the file "status".
@@ -76,6 +79,13 @@ auto nameOf(Solace::Error const& error) noexcept -> Solace::StringLiteral;
 /// Number of a buffer in its context, from 1. It is not used again.
 using BufferId	   = Solace::uint64;
 using BufferAccess = worker::BufferAccess;
+
+
+/// Number of a program in its context, from 1. It is not used again. 0 stands for the kernels of the backend.
+using ProgramId	  = Solace::uint64;
+using BuildFormat = worker::BuildFormat;
+
+enum class BuildState : Solace::byte { Unbuilt, Building, Ready, Failed };
 
 
 using KernelRun		 = worker::KernelRun;
@@ -134,10 +144,17 @@ public:
 		char const*	   backend{nullptr};  //!< It has to stay valid until the context was started
 		Solace::uint16 device{0};
 		Solace::uint32 maxBuffers{256};
-		Solace::uint64 sharedBytes{worker::PlaceSize};  //!< Size of the shared memory: a multiple of worker::PlaceSize
+		Solace::uint32 maxPrograms{64};
+		Solace::uint64 sharedBytes{
+			worker::PlaceSize};  //!< Size of the shared memory: a multiple of worker::PlaceSize. Builds get one more
 		std::shared_ptr<ContextObserver> observer{};  //!< Empty if nobody wants to know
-		BufferId lastBuffer{NodeId::MaxItem};  //!< After it, no more can be made, as files have such numbers
+		BufferId  lastBuffer{NodeId::MaxItem};  //!< After it, no more can be made, as files have such numbers
+		ProgramId lastProgram{NodeId::MaxItem};  //!< The same
 	};
+
+	/// Most bytes of the source of a program, and of all programs together. The worker has them.
+	static constexpr auto MaxSource	 = Solace::uint64{16 * 1024 * 1024};
+	static constexpr auto MaxSources = 4 * MaxSource;
 
 	GpuContext(PassKey, class Supervisor& supervisor, Settings const& settings, ShareQuota::Charge&& charge,
 			   Descriptor&& socket, Descriptor&& workerSocket, SharedMemory&& memory);
@@ -180,7 +197,44 @@ public:
 	 * @return Number of the command: 1 for the first one that was accepted, and one more for each after it.
 	 */
 	auto run(KernelRun const& kernel, Solace::uint64 tag) -> Result<Solace::uint64>;
+
+	/// Forget a program. Commands that were accepted before can still use it. It fails with BUSY while it is built.
+	auto freeProgram(ProgramId program) -> Result<void>;
+
+	/// The same as for a buffer, but the source grows. Afterwards the program has to be built again. It fails with BUSY
+	/// while it is built.
+	auto writeSource(ProgramId program, Solace::uint64 offset, Solace::MemoryView data) -> Result<Solace::uint64>;
+	auto readSource(ProgramId program, Solace::uint64 offset, Solace::MutableMemoryView dest) -> Result<Solace::uint64>;
+
+	/**
+	 * Build a program, and wait for that. Transfers and commands go on meanwhile.
+	 * @return INVAL if the compiler has refused the source. Then, and if all went well, there is a log.
+	 */
+	auto build(ProgramId program, BuildFormat format, Solace::StringView options) -> Result<void>;
 	///@}
+
+	/// Make a program without a source. This does not need the worker.
+	auto makeProgram() -> Result<ProgramId>;
+
+	/// Make the source empty. This does not wait either: the worker learns of it with the next request.
+	auto emptySource(ProgramId program) noexcept -> Result<void>;
+
+	struct ProgramInfo {
+		ProgramId	   id{0};
+		BuildState	   state{BuildState::Unbuilt};
+		Solace::uint64 sourceSize{0};
+	};
+
+	auto programInfo(ProgramId program) const noexcept -> Solace::Optional<ProgramInfo>;
+
+	/// The same as nextBuffer.
+	auto nextProgram(ProgramId after) const noexcept -> Solace::Optional<ProgramInfo>;
+
+	Solace::uint32 programCount() const noexcept;
+
+	/// Text of the files "build" and "log" of a program. Empty if there is no such one.
+	std::string describeBuild(ProgramId program) const;
+	std::string buildLog(ProgramId program) const;
 
 	/// @return Number of the last command that was accepted, or 0. It never gets less, also if the context ends.
 	Solace::uint64 lastCommand() const noexcept;
@@ -234,6 +288,16 @@ private:
 		Solace::uint64 lastUse{0};  //!< How many commands have to finish until none uses it
 	};
 
+	struct Program {
+		ProgramId	   id{0};
+		BuildState	   state{BuildState::Unbuilt};
+		BuildFormat	   format{BuildFormat::OpenClC};  //!< Of the last build
+		Solace::uint64 sourceSize{0};
+		Solace::uint64 emptied{0};  //!< How often its source was
+		std::string	   log{};
+		std::string	   kernels{};
+	};
+
 	/// A command that the worker has accepted. They finish in this order.
 	struct Command {
 		Solace::uint64 request{0};  //!< Number of the request for it
@@ -264,6 +328,7 @@ private:
 		Solace::uint64		  number{0};
 		Clock::time_point	  sentAt{};
 		Submission*			  submission{nullptr};  //!< If it is to run a command
+		bool				  isBuild{false};  //!< It has a limit of its own
 		std::binary_semaphore isOver{0};
 	};
 
@@ -272,6 +337,9 @@ private:
 	static constexpr size_t NoPlace		= ~size_t{0};
 
 	class Exchange;
+
+	/// The last place of the shared memory is for builds. They can take long, and others would wait for it.
+	size_t buildPlace() const noexcept { return _memory.size() / worker::PlaceSize - 1; }
 
 	// For the supervisor
 	bool answer(Solace::uint64 number, Solace::int32 status) noexcept;
@@ -285,19 +353,29 @@ private:
 
 		Clock::time_point requestSince{Never};
 		Clock::time_point commandSince{Never};
+		Clock::time_point buildSince{Never};
 	};
 	Waiting waiting() const noexcept;
 
 	// With the mutex
 	auto find(BufferId buffer) noexcept -> Buffer*;  //!< In any state. Nullptr if there is none
 	auto findUsable(BufferId buffer) const noexcept -> Buffer const*;
+	auto findProgram(ProgramId program) noexcept -> Program*;
+	auto findProgram(ProgramId program) const noexcept -> Program const*;
 	void accept(Solace::uint64 request, Submission& submission) noexcept;
 	void removeUnused() noexcept;
 
 	/// Errors that an operation has before it asks the worker. With the mutex.
 	auto checkActive() const noexcept -> Result<void>;
 	bool hasBuffersOf(KernelRun const& kernel) const noexcept;
-	auto usableSize(BufferId buffer, Solace::StringLiteral tag) const noexcept -> Result<Solace::uint64>;
+	auto checkProgram(ProgramId program) const noexcept -> Result<void>;
+
+	/// To change a program. With the mutex.
+	auto findToChange(ProgramId program) noexcept -> Result<Program*>;
+
+	/// What the worker has said of a build, if it is possible.
+	static auto parseReport(Solace::byte const* place) -> Solace::Optional<worker::BuildReport>;
+	auto		usableSize(BufferId buffer, Solace::StringLiteral tag) const noexcept -> Result<Solace::uint64>;
 
 	class Supervisor&  _supervisor;
 	Settings const	   _settings;
@@ -318,6 +396,11 @@ private:
 	std::vector<Buffer> _buffers{};  //!< By number. It has room for all from the start
 	Solace::uint32		_bufferCount{0};  //!< Also those that are being made or freed
 	BufferId			_lastBuffer{0};
+
+	std::vector<Program> _programs{};  //!< By number
+	ProgramId			 _lastProgram{0};
+	Solace::uint64		 _sourceBytes{0};  //!< Of all programs
+	bool				 _isBuilding{false};  //!< Somebody has the place for that. There is one build at a time
 
 	std::array<Command, MaxCommands> _commands{};  //!< A ring, of those that were accepted
 	size_t							 _firstCommand{0};

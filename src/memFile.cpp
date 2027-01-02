@@ -39,3 +39,33 @@ gpud::Result<void>
 MemFile::sync() {
 	return Ok();
 }
+
+
+gpud::Result<SourceFile::size_type>
+SourceFile::read(size_type offset, MutableMemoryView dest) {
+	auto const context = _context.lock();
+
+	return context ? context->gpu().readSource(_program, offset, dest) : errorFor(EndReason::Closed);
+}
+
+
+gpud::Result<SourceFile::size_type>
+SourceFile::write(size_type offset, MemoryView src) {
+	auto const context = _context.lock();
+
+	return context ? context->gpu().writeSource(_program, offset, src) : errorFor(EndReason::Closed);
+}
+
+
+gpud::Result<void>
+SourceFile::sync() {
+	return Ok();
+}
+
+
+gpud::Result<void>
+SourceFile::clear() noexcept {
+	auto const context = _context.lock();
+
+	return context ? context->gpu().emptySource(_program) : errorFor(EndReason::Closed);
+}

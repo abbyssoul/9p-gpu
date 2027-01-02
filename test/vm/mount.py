@@ -36,6 +36,11 @@ import test_9p_gpud as gpud  # noqa: E402  pylint: disable=wrong-import-position
 
 SOON = 0.5  # Seconds. Far less than the 1 s that a slow worker takes
 KERNEL_TIMEOUT = 2000
+VEC_ADD = """
+kernel void vec_add(global const float* a, global const float* b, global float* c) {
+    c[get_global_id(0)] = a[get_global_id(0)] + b[get_global_id(0)];
+}
+"""
 
 
 class MountTest(gpud.WorkerTest):
@@ -107,7 +112,7 @@ class MountTest(gpud.WorkerTest):
         self.assertEqual("clone\nctx\ninfo\nversion\n", self.shell("ls"))
         self.assertEqual("9p-gpu 1\n", self.shell("cat version"))
         self.assertIn("backend: mock\n", self.shell("cat info"))
-        self.assertEqual("1\nctl\nmem\nqueue\nstatus\n", self.shell("exec 3<clone; read c <&3; ls ctx; ls ctx/$c"))
+        self.assertEqual("1\nctl\nmem\nprog\nqueue\nstatus\n", self.shell("exec 3<clone; read c <&3; ls ctx; ls ctx/$c"))
         self.nothing_is_left()
 
     def test_all_shares_in_one_mount(self):
@@ -392,15 +397,14 @@ fails(lambda: os.pread(g, 10, 0), errno.ECANCELED)
         self.nothing_is_left()
 
     def walkthrough(self):
-        """The one that people copy, from docs/filesystem-spec.md. Only its mount is another, and nothing is compiled."""
+        """The one that people copy, from docs/filesystem-spec.md. Only its mount is another."""
         document = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../docs/filesystem-spec.md")
         with open(document, encoding="utf-8") as f:
             script = f.read().split("\n## 5. End-to-End Shell Walkthrough\n")[1].split("```bash\n")[1].split("```")[0]
         paragraphs = script.split("\n\n")
-        for what, instead in (("sudo mount ", ""), ("ask 'prog'", "pid=0")):
-            found = [i for i, text in enumerate(paragraphs) if what in text]
-            self.assertEqual(1, len(found), f"paragraphs with {what}")
-            paragraphs[found[0]] = instead
+        found = [i for i, text in enumerate(paragraphs) if "sudo mount " in text]
+        self.assertEqual(1, len(found), "paragraphs with a mount")
+        paragraphs[found[0]] = ""
         script = "\n\n".join(paragraphs)
         self.assertIn("/mnt/gpu0", script)
         return script.replace("/mnt/gpu0", self.mount_point)
@@ -415,6 +419,8 @@ fails(lambda: os.pread(g, 10, 0), errno.ECANCELED)
             with open(os.path.join(directory, name), "wb") as f:
                 f.write(values.tobytes())
             os.chmod(os.path.join(directory, name), 0o644)
+        with open(os.path.join(directory, "vec_add.cl"), "w", encoding="utf-8") as f:
+            f.write(VEC_ADD)
         for shell in ("bash", "dash", "zsh", "busybox sh"):
             if shell == "zsh" and not shutil.which(shell):
                 continue
@@ -425,6 +431,20 @@ fails(lambda: os.pread(g, 10, 0), errno.ECANCELED)
                 with open(os.path.join(directory, "c.bin"), "rb") as f:
                     self.assertTrue(array.array("f", (x + y for x, y in zip(a, b))).tobytes() == f.read())
                 os.remove(os.path.join(directory, "c.bin"))
+        self.nothing_is_left()
+
+    def test_programs(self):
+        """Shells see that a build has failed, and can read why. An editor can change a source."""
+        self.assertEqual("error: the mock has no kernel 'vec_sub'\nstate: failed\n" + VEC_ADD.replace("add", "sub") +
+                         "source build log\nstate: ready\nformat: opencl-c\nkernels: vec_add\n", self.shell(f"""
+            exec 3<clone; read c <&3; exec 4<>ctx/$c/ctl; echo prog >&4; read ok p <&4; cd ctx/$c/prog/$p
+            echo '{VEC_ADD.replace("add", "sub").strip()}' > source
+            {{ echo 'format=opencl-c' > build; }} 2>/dev/null && echo 'This had to fail'
+            cat log build; echo; cat source
+            ls -U | tr '\\n' ' ' | sed 's/ $/\\n/'
+            text=$(sed 's/sub/add/' source); echo "$text" > source
+            echo 'format=opencl-c' > build
+            cat build"""))
         self.nothing_is_left()
 
     def test_ways_to_wait(self):

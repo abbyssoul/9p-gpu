@@ -42,8 +42,8 @@ public:
 	auto write(size_type offset, Solace::MemoryView src) -> Result<size_type> override;
 
 private:
-	/// @return Number of the buffer that was made, or 0.
-	auto perform(Command const& command) -> Result<BufferId>;
+	/// @return Number of the buffer or program that was made, or 0.
+	auto perform(Command const& command) -> Result<Solace::uint64>;
 
 	std::shared_ptr<Context> const _context;
 };

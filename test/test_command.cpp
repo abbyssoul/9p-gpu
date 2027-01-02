@@ -193,12 +193,37 @@ TEST(TestCommand, saysWhy) {
 
 /// So a client can tell a daemon that is too old from a mistake of its own.
 TEST(TestCommand, knowsWhatIsPlanned) {
-	for (auto const* const text : {"prog\n", "free-prog 1\n", "queue\n", "queue in-order\n", "free-queue 1\n"}) {
+	for (auto const* const text : {"queue\n", "queue in-order\n", "free-queue 1\n"}) {
 		auto const result = parseCommand(StringView{text});
 		ASSERT_FALSE(result) << text;
 		EXPECT_EQ(EOPNOTSUPP, result.getError().value()) << text;
 	}
 	EXPECT_EQ("there is no such command", reasonOf("program\n"));
+}
+
+
+TEST(TestCommand, parsesPrograms) {
+	EXPECT_EQ((Command{Kind::MakeProgram}), parse("prog\n"));
+	EXPECT_EQ((Command{Kind::MakeProgram}), parse(" prog "));
+	EXPECT_EQ((Command{Kind::FreeProgram, 12}), parse("free-prog 12\n"));
+	for (auto const* const text : {"prog 1", "free-prog", "free-prog x", "free-prog 1 2", "free-prog -1"}) {
+		EXPECT_FALSE(parse(text)) << text;
+	}
+}
+
+
+TEST(TestBuildCommand, parses) {
+	auto const same = [](std::string_view text, BuildFormat format, std::string_view options) {
+		auto const result = parseBuildCommand(StringView{text.data(), static_cast<StringView::size_type>(text.size())});
+		return result && (*result).format == format &&
+			   std::string_view{(*result).options.data(), (*result).options.size()} == options;
+	};
+	EXPECT_TRUE(same("format=opencl-c\n", BuildFormat::OpenClC, ""));
+	EXPECT_TRUE(same("format=spirv", BuildFormat::SpirV, ""));
+	EXPECT_TRUE(same(" format=opencl-c  options=-w\n", BuildFormat::OpenClC, "-w"));
+	EXPECT_TRUE(same("format=opencl-c options=-w -D A=\"b c\" \n", BuildFormat::OpenClC, "-w -D A=\"b c\" "));
+	EXPECT_TRUE(same("format=opencl-c options=\n", BuildFormat::OpenClC, ""));
+	EXPECT_FALSE(same({"format=opencl-c options=a\0b", 27}, BuildFormat::OpenClC, "a"));
 }
 
 

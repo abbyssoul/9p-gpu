@@ -163,7 +163,7 @@ jobs:
         run: |
           sudo apt-get update
           version=$(apt-cache depends linux-image-generic | sed -n 's/.*Depends: linux-image-\([0-9].*-generic\)$/\1/p')
-          sudo apt-get install -y --no-install-recommends "linux-image-$version" "linux-modules-extra-$version" \
+          sudo apt-get install -y --no-install-recommends "linux-image-$version" "linux-modules-$version" \
             qemu-system-x86 busybox-static cpio zstd zsh libssl-dev
           sudo install -m 644 "/boot/vmlinuz-$version" build/vmlinuz
           echo "KERNEL_VERSION=$version" >> "$GITHUB_ENV"

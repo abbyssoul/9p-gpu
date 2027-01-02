@@ -7,11 +7,10 @@ exposed by `9p-gpud` via `libapsio` and `libkasofs`.
 
 | Missing | Comes with |
 | --- | --- |
-| `prog/`, and the commands `prog` and `free-prog` | [Phase 2](phase-2-plan.md), step 1 |
-| `tls:` endpoints | Step 2 |
+| `tls:` endpoints | [Phase 2](phase-2-plan.md), step 2 |
 | Lines of `info` about the device, but for its memory. The backend `opencl` | Step 3 |
 | Other queues than `0`, `submit` with binary batches, `fence`, `events`, and `cancel` | Step 7 |
-| `stats`, the lines `programs:` of `status`, and anything about `+changes` | Step 8, `programs:` with step 1 |
+| `stats`, and anything about `+changes` | Step 8 |
 
 ## 1. Protocol Dialect & Mount Model
 
@@ -204,14 +203,14 @@ bytes, Linux believes that the file is that long, and a `read` can fail with `EN
 #### Supported `ctl` commands (newline-terminated UTF-8)
 
 Spaces or tabs separate the words, and numbers are decimal, without a sign. All else gives `EINVAL`, also a second line or a word too many: nothing is
-ignored. What a daemon does not have yet, such as `prog` in Phase 1, gives `EOPNOTSUPP`.
+ignored. What a daemon does not have yet, such as `queue`, gives `EOPNOTSUPP`.
 
 | Command | Effect | Reply | Error cases |
 | --- | --- | --- | --- |
 | `alloc <bytes> [flags]` | Allocates VRAM buffer `<bid>` of `<bytes>`, **filled with zeros** (optional flags: `rw` default, `ro`, `wo`) | `ok <bid>\n` | `EINVAL`, `ENOMEM`, `ENOSPC` |
 | `free <bid>` | Destroys VRAM buffer `<bid>` at once, also if somebody has it open. Commands that were accepted before still use it, and it is charged until they are done | `ok\n` | `ENOENT` |
-| `prog` | Creates a new empty program directory `prog/<pid>/` | `ok <pid>\n` | `ENOSPC` |
-| `free-prog <pid>` | Destroys program `<pid>` | `ok\n` | `ENOENT` |
+| `prog` | Creates a new empty program directory [`prog/<pid>/`](#37-ctxcidprogpid--compute-kernels) | `ok <pid>\n` | `ENOSPC` |
+| `free-prog <pid>` | Destroys program `<pid>`. Commands that were accepted before still use it | `ok\n` | `ENOENT`, or `EBUSY` while it is built |
 | `queue [in-order\|out-of-order]` | Creates a new command queue `queue/<qid>/` (default: `in-order`) | `ok <qid>\n` | `ENOSPC`, `EINVAL` |
 | `free-queue <qid>` | Destroys queue `<qid>` (`0` cannot be freed directly) | `ok\n` | `ENOENT`, `EBUSY` |
 | `destroy` | Ends context `<cid>` at once, whatever leases it has | `ok\n` | `ECANCELED` the second time |
@@ -283,32 +282,26 @@ with these kernels. With other backends, it is unknown: `ENOENT`.
 
 Their work has one dimension. If it goes past the end of a buffer, they are refused with `EINVAL`: a real GPU need not notice that.
 
-1. **`source` (0660):**
-   - Write the complete kernel source (UTF-8 OpenCL C) or binary (SPIR-V module) via one or more `Twrite` calls.
-   - At most 16 MiB, kept in the context's shared memory (`staging-mib`).
-   - Writing to `source` after a successful build resets build state to `unbuilt`.
-2. **`build` (0660):**
-   - Writing a build specification line triggers compilation on `Workers::files` (`SharedContent::write`):
-     ```text
-     format=opencl-c options=-cl-fast-relaxed-math
-     ```
-     or for SPIR-V:
-     ```text
-     format=spirv entry=vec_add
-     ```
+1. **`source` (0660):** OpenCL C as text, or a SPIR-V module.
+   - It is written and read like a file, with offsets. `>` and `O_TRUNC` empty it.
+   - At most 16 MiB, or `EFBIG`. All sources of a context have 64 MiB together, or `ENOMEM`. They are in the worker's memory.
+   - Any change makes the program `unbuilt`. While it is built, `EBUSY`.
+2. **`build` (0660):** one line starts the compiler, and the `Twrite` has its answer when that is done:
+   ```text
+   format=opencl-c options=-cl-fast-relaxed-math -DN=4
+   ```
+   - `format` is `opencl-c` or `spirv`. `options` is optional, and has all the rest of the line, 2,048 bytes at most.
+   - **It fails with `EINVAL`** if the compiler refuses the source. Whoever has opened it for reading too gets a reply instead, `ok` or
+     `error EINVAL …`, as for [`ctl`](#35-ctxcidctl-0660--ctxcidstatus-0444).
+   - A context builds one program at a time, and others wait. Transfers and commands go on meanwhile.
    - A build that takes longer than `build-timeout-ms` ends the context, see [lost contexts](#lost-contexts).
-   - `Twrite` succeeds (`Rwrite`) if compilation succeeds, or fails with `EINVAL` if compilation fails (full compiler
-     output is always saved to `log`).
-   - Reading `build` returns:
+   - Who opens it can read its state first: `unbuilt`, `building`, `failed` or `ready`. Only what is ready has more than that line:
      ```text
      state: ready
      format: opencl-c
      kernels: vec_add saxpy
      ```
-     (or `state: failed` / `state: unbuilt`).
-3. **`log` (0444):**
-   - Contains compiler stdout/stderr diagnostics and, on successful build, kernel reflection metadata (kernel names,
-     argument count, argument types/address spaces when available from the backend).
+3. **`log` (0444):** what the compiler said at the last build, 64 KiB at most. What is longer loses its end.
 
 ### 3.8 `ctx/<cid>/queue/<qid>/` — Command Submission & Synchronization
 

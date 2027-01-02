@@ -102,6 +102,8 @@ TEST(TestConfig, parsesAllSupportedSettings) {
 									"vram-mib: 1024\n"
 									"max-contexts: 8\n"
 									"max-buffers-per-context: 64\n"
+									"max-programs-per-context: 5\n"
+									"build-timeout-ms: 3000\n"
 									"staging-mib: 16\n"
 									"kernel-timeout-ms: 2500\n"
 									"log-level: debug\n"};
@@ -185,7 +187,7 @@ TEST(TestConfig, rejectsUnknownAndUnimplementedSettingsWithLineNumber) {
 			 StringLiteral{"vram-per-context-mib"},
 			 StringLiteral{"max-queues-per-context"},
 			 StringLiteral{"send-threads"},
-			 StringLiteral{"build-timeout-ms"},
+			 StringLiteral{"worker-confinement"},
 			 StringLiteral{"telemetry"},
 			 StringLiteral{"reserve-mib"},
 		 }) {
@@ -293,6 +295,8 @@ TEST(TestConfig, limitsQuotas) {
 	constexpr Quota Quotas[] = {
 		{"vram-mib", 1, 16 * 1024 * 1024, [](Config const& config) { return config.vramMiB ? *config.vramMiB : 0; }},
 		{"max-contexts", 1, 1024, [](Config const& config) { return config.maxContexts; }},
+		{"max-programs-per-context", 1, 1024, [](Config const& config) { return config.maxPrograms; }},
+		{"build-timeout-ms", 100, 3600000, [](Config const& config) { return config.buildTimeoutMs; }},
 		{"max-buffers-per-context", 1, 65536, [](Config const& config) { return config.maxBuffers; }},
 		{"staging-mib", 1, 1024, [](Config const& config) { return config.stagingMiB; }},
 		{"kernel-timeout-ms", 100, 3600000, [](Config const& config) { return config.kernelTimeoutMs; }},

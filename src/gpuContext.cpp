@@ -40,6 +40,7 @@ gpud::nameOf(EndReason reason) noexcept {
 	case EndReason::WorkerTimeout: return "worker-timeout";
 	case EndReason::WorkerExit: return "worker-exit";
 	case EndReason::Protocol: return "protocol";
+	case EndReason::BuildTimeout: return "build-timeout";
 	}
 
 	return "unknown";
@@ -76,13 +77,14 @@ gpud::nameOf(Error const& error) noexcept {
  */
 class GpuContext::Exchange final {
 public:
-	enum class Needs : byte { Nothing, Place };
+	enum class Needs : byte { Nothing, Place, BuildPlace };
 
 	/// Wait until there is room for it.
 	static auto begin(GpuContext& context, Needs needs) -> gpud::Result<Exchange> {
 		auto lock	   = std::unique_lock{context._mutex};
 		auto isAllowed = context.checkActive();
-		while (isAllowed && (context._freeRequests.empty() || (needs == Needs::Place && context._freePlaces.empty()))) {
+		while (isAllowed && (context._freeRequests.empty() || (needs == Needs::Place && context._freePlaces.empty()) ||
+							 (needs == Needs::BuildPlace && context._isBuilding))) {
 			context._hasRoom.wait(lock);
 			isAllowed = context.checkActive();
 		}
@@ -96,6 +98,9 @@ public:
 		if (needs == Needs::Place) {
 			place = context._freePlaces.back();
 			context._freePlaces.pop_back();
+		} else if (needs == Needs::BuildPlace) {
+			place				= context.buildPlace();
+			context._isBuilding = true;
 		}
 		context._requests[index].state = Request::State::Taken;
 
@@ -117,7 +122,9 @@ public:
 			auto const lock					  = std::lock_guard{_context->_mutex};
 			_context->_requests[_index].state = Request::State::Free;
 			_context->_freeRequests.push_back(_index);  // It has room for all
-			if (_place != NoPlace) {
+			if (_place == _context->buildPlace()) {
+				_context->_isBuilding = false;
+			} else if (_place != NoPlace) {
 				_context->_freePlaces.push_back(_place);
 			}
 		}
@@ -142,6 +149,7 @@ public:
 			request.number	   = ++_context->_requestCount * MaxRequests + _index;
 			request.status	   = 0;
 			request.submission = submission;
+			request.isBuild	   = kind == worker::MessageKind::Build;
 			request.sentAt	   = Clock::now();
 			request.state	   = Request::State::Waiting;
 			message.request	   = request.number;
@@ -188,11 +196,12 @@ GpuContext::GpuContext(PassKey, Supervisor& supervisor, Settings const& settings
 	, _charge{mv(charge)} {
 	// Later, nothing is allocated for them
 	_buffers.reserve(settings.maxBuffers);
+	_programs.reserve(settings.maxPrograms);
 	_freeRequests.reserve(MaxRequests);
 	for (auto i = MaxRequests; i > 0; --i) {
 		_freeRequests.push_back(i - 1);
 	}
-	auto const places = _memory.size() / worker::PlaceSize;
+	auto const places = buildPlace();
 	_freePlaces.reserve(places);
 	for (auto i = places; i > 0; --i) {  // The first ones are used most, so the others take no memory
 		_freePlaces.push_back(i - 1);
@@ -509,8 +518,8 @@ GpuContext::run(KernelRun const& kernel, uint64 tag) {
 		if (auto isAllowed = checkActive(); !isAllowed) {
 			return isAllowed.moveError();
 		}
-		if (kernel.program != 0) {  // Until Phase 2, there are only the kernels of the backend
-			return makeError(GenericError::NOENT, "there is no such program");
+		if (auto isReady = checkProgram(kernel.program); !isReady) {
+			return isReady.moveError();
 		}
 		if (!hasBuffersOf(kernel)) {
 			return makeError(GenericError::NOENT, "there is no such buffer");
@@ -534,7 +543,10 @@ GpuContext::run(KernelRun const& kernel, uint64 tag) {
 	--_commandCount;
 	auto const error = accepted.getError().value();  // Only the worker refuses with one of these
 	if (error == ENOENT) {
-		auto const wasFreed = !hasBuffersOf(kernel);  // Since it was looked at above
+		if (auto isReady = checkProgram(kernel.program); !isReady) {  // Since it was looked at above
+			return isReady.moveError();
+		}
+		auto const wasFreed = !hasBuffersOf(kernel);
 		return makeError(GenericError::NOENT, wasFreed ? StringLiteral{"there is no such buffer"}
 													   : StringLiteral{"there is no such kernel"});
 	}
@@ -543,6 +555,328 @@ GpuContext::run(KernelRun const& kernel, uint64 tag) {
 	}
 
 	return accepted.moveError();
+}
+
+
+/////////////////////////////////////////////////////////////
+/// Programs
+/////////////////////////////////////////////////////////////
+
+GpuContext::Program const*
+GpuContext::findProgram(ProgramId program) const noexcept {
+	auto const found = std::ranges::lower_bound(_programs, program, {}, &Program::id);
+
+	return found != _programs.end() && found->id == program ? &*found : nullptr;
+}
+
+
+GpuContext::Program*
+GpuContext::findProgram(ProgramId program) noexcept {
+	return const_cast<Program*>(std::as_const(*this).findProgram(program));
+}
+
+
+/// Whether it can be used for a command now.
+gpud::Result<void>
+GpuContext::checkProgram(ProgramId program) const noexcept {
+	if (program == 0) {  // Only the worker knows if its backend has kernels
+		return Ok();
+	}
+	auto const* const found = findProgram(program);
+	if (!found) {
+		return makeError(GenericError::NOENT, "there is no such program");
+	}
+	if (found->state != BuildState::Ready) {
+		return makeError(GenericError::INVAL, "the program is not built");
+	}
+
+	return Ok();
+}
+
+
+gpud::Result<GpuContext::Program*>
+GpuContext::findToChange(ProgramId program) noexcept {
+	if (auto isAllowed = checkActive(); !isAllowed) {
+		return isAllowed.moveError();
+	}
+	auto* const found = findProgram(program);
+	if (!found) {
+		return makeError(GenericError::NOENT, "there is no such program");
+	}
+	if (found->state == BuildState::Building) {
+		return makeError(GenericError::BUSY, "the program is being built");
+	}
+
+	return Ok(static_cast<Program*>(found));
+}
+
+
+gpud::Result<ProgramId>
+GpuContext::makeProgram() {
+	auto const lock = std::lock_guard{_mutex};
+	if (auto isAllowed = checkActive(); !isAllowed) {
+		return isAllowed.moveError();
+	}
+	if (_programs.size() >= _settings.maxPrograms) {
+		return makeError(GenericError::NOSPC, "max-programs-per-context");
+	}
+	if (_lastProgram >= _settings.lastProgram) {
+		return makeError(GenericError::NOSPC, "no number is left for a program");
+	}
+	_programs.push_back(Program{.id = _lastProgram + 1});
+
+	return Ok(ProgramId{++_lastProgram});
+}
+
+
+gpud::Result<void>
+GpuContext::freeProgram(ProgramId program) {
+	{
+		auto const lock	 = std::lock_guard{_mutex};
+		auto	   found = findToChange(program);
+		if (!found) {
+			return found.moveError();
+		}
+		_sourceBytes -= (*found)->sourceSize;
+		_programs.erase(_programs.begin() + (*found - _programs.data()));
+	}
+
+	auto freed = Exchange::begin(*this, Exchange::Needs::Nothing).then([&](Exchange&& exchange) {
+		return exchange.ask(worker::MessageKind::FreeProgram, {program});
+	});
+	if (!freed) {
+		end(EndReason::Protocol);  // It can not refuse that
+		return errorFor(reason());
+	}
+
+	return Ok();
+}
+
+
+gpud::Result<void>
+GpuContext::emptySource(ProgramId program) noexcept {
+	auto const lock	 = std::lock_guard{_mutex};
+	auto	   found = findToChange(program);
+	if (!found) {
+		return found.moveError();
+	}
+	auto& item = **found;
+	_sourceBytes -= item.sourceSize;
+	item.sourceSize = 0;
+	item.state		= BuildState::Unbuilt;
+	++item.emptied;
+
+	return Ok();
+}
+
+
+gpud::Result<uint64>
+GpuContext::writeSource(ProgramId program, uint64 offset, MemoryView data) {
+	auto emptied = uint64{0};
+	{
+		auto const lock	 = std::lock_guard{_mutex};
+		auto	   found = findToChange(program);
+		if (!found) {
+			return found.moveError();
+		}
+		if (offset > MaxSource || data.size() > MaxSource - offset) {
+			return makeError(GenericError::FBIG, "a source can have 16 MiB");
+		}
+		auto&	   item = **found;
+		auto const size = std::max(item.sourceSize, offset + data.size());
+		if (size - item.sourceSize > MaxSources - _sourceBytes) {
+			return makeError(GenericError::NOMEM, "all sources of a context can have 64 MiB");
+		}
+		_sourceBytes += size - item.sourceSize;
+		item.sourceSize = size;
+		item.state		= BuildState::Unbuilt;
+		emptied			= item.emptied;
+	}
+
+	for (auto done = uint64{0}; done < data.size();) {
+		auto exchange = Exchange::begin(*this, Exchange::Needs::Place);
+		if (!exchange) {
+			return exchange.moveError();
+		}
+
+		auto const count = std::min(data.size() - done, worker::PlaceSize);
+		std::memcpy((*exchange).place(), data.begin() + done, count);
+		auto written = (*exchange).ask(worker::MessageKind::WriteSource,
+									   {program, offset + done, count, (*exchange).placeOffset(), emptied});
+		if (!written) {
+			return written.moveError();
+		}
+		done += count;
+	}
+
+	return Ok(uint64{data.size()});
+}
+
+
+gpud::Result<uint64>
+GpuContext::readSource(ProgramId program, uint64 offset, MutableMemoryView dest) {
+	auto emptied = uint64{0};
+	auto wanted	 = uint64{0};
+	{
+		auto const lock = std::lock_guard{_mutex};
+		if (auto isAllowed = checkActive(); !isAllowed) {
+			return isAllowed.moveError();
+		}
+		auto const* const found = findProgram(program);
+		if (!found) {
+			return makeError(GenericError::NOENT, "there is no such program");
+		}
+		emptied = found->emptied;
+		wanted	= offset < found->sourceSize ? std::min(uint64{dest.size()}, found->sourceSize - offset) : 0;
+	}
+
+	for (auto done = uint64{0}; done < wanted;) {
+		auto exchange = Exchange::begin(*this, Exchange::Needs::Place);
+		if (!exchange) {
+			return exchange.moveError();
+		}
+
+		auto const count = std::min(wanted - done, worker::PlaceSize);
+		auto	   ready = (*exchange).ask(worker::MessageKind::ReadSource,
+										   {program, offset + done, count, (*exchange).placeOffset(), emptied});
+		if (!ready) {
+			return ready.moveError();
+		}
+		std::memcpy(static_cast<byte*>(dest.dataAddress()) + done, (*exchange).place(), count);
+		done += count;
+	}
+
+	return Ok(wanted);
+}
+
+
+/// The worker can change what is there at any time, so it is copied first.
+Optional<worker::BuildReport>
+GpuContext::parseReport(byte const* place) {
+	auto report = worker::BuildReport{};
+	std::memcpy(&report, place, sizeof(report));
+	auto const isPossible = report.isBuilt <= 1 && report.logSize <= worker::BuildReport::MaxLog &&
+							report.kernelsSize <= worker::BuildReport::MaxKernels && report.reserved == 0;
+
+	return isPossible ? Optional<worker::BuildReport>{report} : none;
+}
+
+
+gpud::Result<void>
+GpuContext::build(ProgramId program, BuildFormat format, StringView options) {
+	auto request = worker::BuildRequest{.format = format, .optionsSize = static_cast<uint32>(options.size())};
+	if (options.size() > request.options.size()) {
+		return makeError(GenericError::INVAL, "the options are too long");
+	}
+	std::ranges::copy(options, request.options.begin());
+
+	auto emptied = uint64{0};
+	{
+		auto const lock	 = std::lock_guard{_mutex};
+		auto	   found = findToChange(program);
+		if (!found) {
+			return found.moveError();
+		}
+		(*found)->state	 = BuildState::Building;  // From now on nobody else changes or frees it
+		(*found)->format = format;
+		emptied			 = (*found)->emptied;
+	}
+
+	auto exchange = Exchange::begin(*this, Exchange::Needs::BuildPlace);
+	if (!exchange) {  // The context has ended
+		return exchange.moveError();
+	}
+	std::memcpy((*exchange).place(), &request, sizeof(request));
+	auto log	 = std::string{};
+	auto kernels = std::string{};
+	auto state	 = BuildState::Failed;
+	auto done =
+		(*exchange).ask(worker::MessageKind::Build, {program, 0, sizeof(request), (*exchange).placeOffset(), emptied});
+	if (done) {
+		auto const* const place	 = (*exchange).place();
+		auto const		  report = parseReport(place);
+		if (!report) {
+			end(EndReason::Protocol);
+			return errorFor(reason());
+		}
+		auto const* const text = reinterpret_cast<char const*>(place) + sizeof(worker::BuildReport);
+		try {
+			log.assign(text, (*report).logSize);
+			kernels.assign(text + (*report).logSize, (*report).kernelsSize);
+			std::ranges::replace_if(
+				kernels, [](char c) noexcept { return c < ' ' || c == '\x7F'; }, '?');  // It is in a line of a file
+			state = (*report).isBuilt ? BuildState::Ready : BuildState::Failed;
+		} catch (std::bad_alloc const&) { done = makeError(GenericError::NOMEM, "log"); }
+	}
+
+	auto const lock = std::lock_guard{_mutex};
+	if (auto* const found = findProgram(program)) {
+		found->state   = state;
+		found->log	   = mv(log);
+		found->kernels = mv(kernels);
+	}
+	if (!done) {
+		return done.moveError();
+	}
+	if (state != BuildState::Ready) {
+		return makeError(GenericError::INVAL, "the compiler has refused it, see log");
+	}
+
+	return Ok();
+}
+
+
+Optional<GpuContext::ProgramInfo>
+GpuContext::programInfo(ProgramId program) const noexcept {
+	auto const		  lock	= std::lock_guard{_mutex};
+	auto const* const found = findProgram(program);
+
+	return found ? Optional<ProgramInfo>{ProgramInfo{found->id, found->state, found->sourceSize}} : none;
+}
+
+
+Optional<GpuContext::ProgramInfo>
+GpuContext::nextProgram(ProgramId after) const noexcept {
+	auto const lock	 = std::lock_guard{_mutex};
+	auto const found = std::ranges::upper_bound(_programs, after, {}, &Program::id);
+
+	return found != _programs.end() ? Optional<ProgramInfo>{ProgramInfo{found->id, found->state, found->sourceSize}}
+									: none;
+}
+
+
+uint32
+GpuContext::programCount() const noexcept {
+	auto const lock = std::lock_guard{_mutex};
+	return static_cast<uint32>(_programs.size());
+}
+
+
+std::string
+GpuContext::describeBuild(ProgramId program) const {
+	auto const		  lock	= std::lock_guard{_mutex};
+	auto const* const found = findProgram(program);
+	if (!found) {
+		return {};
+	}
+	switch (found->state) {
+	case BuildState::Unbuilt: return "state: unbuilt\n";
+	case BuildState::Building: return "state: building\n";
+	case BuildState::Failed: return "state: failed\n";
+	case BuildState::Ready: break;
+	}
+
+	return std::string{"state: ready\nformat: "} + (found->format == BuildFormat::SpirV ? "spirv" : "opencl-c") +
+		   "\nkernels: " + found->kernels + '\n';
+}
+
+
+std::string
+GpuContext::buildLog(ProgramId program) const {
+	auto const		  lock	= std::lock_guard{_mutex};
+	auto const* const found = findProgram(program);
+
+	return found ? found->log : std::string{};
 }
 
 
@@ -669,7 +1003,8 @@ GpuContext::waiting() const noexcept {
 	}
 	for (auto const& request : _requests) {
 		if (request.state == Request::State::Waiting) {
-			result.requestSince = std::min(result.requestSince, request.sentAt);
+			auto& since = request.isBuild ? result.buildSince : result.requestSince;
+			since		= std::min(since, request.sentAt);
 		}
 	}
 

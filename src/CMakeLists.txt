@@ -1,5 +1,6 @@
 # Worker processes, who looks after them, and their files. Apart from the rest, so that ThreadSanitizer can have it alone
 add_library(${PROJECT_NAME}_workers STATIC
+        buildFile.cpp
         command.cpp
         context.cpp
         contextWaits.cpp

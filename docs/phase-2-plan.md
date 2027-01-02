@@ -16,7 +16,7 @@ Each is a commit or more, with its tests, and CI stays green.
 
 | | Step | Phase | Result |
 | --- | --- | --- | --- |
-| 1 | Programs with the mock | 2 | `prog/<pid>/{source,build,log}`, `prog` and `free-prog`. The whole walkthrough runs |
+| 1 | Programs with the mock *(done)* | 2 | `prog/<pid>/{source,build,log}`, `prog` and `free-prog`. The whole walkthrough runs |
 | 2 | TLS | 2 | `listen: tls:…`, client certificates, pinned keys, `SIGHUP`, `send-threads`, the memory guard. The walkthrough runs with `mount.9ps` |
 | 3 | `OpenCLBackend` | 3 | Devices, `info`, buffers, builds, kernels. The same tests as for the mock, where there is an OpenCL |
 | 4 | Confinement | 3 | `no_new_privs`, limits, and Landlock in the worker, and a daemon that can not be read by it |

@@ -134,7 +134,7 @@ Supervisor::makeContext(GpuContext::Settings const& settings, ShareQuota::Charge
 	if (settings.sharedBytes < worker::PlaceSize || settings.sharedBytes % worker::PlaceSize != 0) {
 		return makeError(GenericError::INVAL, "context:sharedBytes");
 	}
-	auto memory = SharedMemory::make(settings.sharedBytes);
+	auto memory = SharedMemory::make(settings.sharedBytes + worker::PlaceSize);
 	if (!memory) {
 		return memory.moveError();
 	}
@@ -586,6 +586,12 @@ Supervisor::lookAtAll(Clock::time_point now) noexcept {
 			_hasLimits = true;
 			if (now - waiting.commandSince >= _limits.command) {
 				context->end(EndReason::KernelTimeout);
+			}
+		}
+		if (waiting.buildSince != Waiting::Never) {
+			_hasLimits = true;
+			if (now - waiting.buildSince >= _limits.build) {
+				context->end(EndReason::BuildTimeout);
 			}
 		}
 		if (waiting.requestSince != Waiting::Never) {

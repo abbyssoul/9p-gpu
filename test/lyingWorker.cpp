@@ -28,6 +28,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -157,6 +158,48 @@ finishWith(std::string_view fault) noexcept {
 		if (!isLate) {
 			send(answer);
 		}
+	}
+	return 0;
+}
+
+/// Answer builds with a report that has the fault.
+int
+buildWith(std::string_view fault) noexcept {
+	struct stat status{};
+	::fstat(MemoryDescriptor, &status);
+	auto* const shared = static_cast<char*>(
+		::mmap(nullptr, static_cast<size_t>(status.st_size), PROT_READ | PROT_WRITE, MAP_SHARED, MemoryDescriptor, 0));
+	auto request = Message{};
+	while (::recv(SocketDescriptor, &request, sizeof(request), 0) > 0) {
+		auto answer	   = Message{};
+		answer.kind	   = MessageKind::Done;
+		answer.request = request.request;
+		if (request.kind == MessageKind::Build) {
+			auto	   report = BuildReport{.isBuilt = 1};
+			auto const text	  = std::string_view{"a\0ba\0b\n\x7F"
+												 "c",
+												 9};
+			if (fault == "other-flag") {
+				report.isBuilt = 2;
+			} else if (fault == "long-log") {
+				report.logSize = BuildReport::MaxLog + 1;
+			} else if (fault == "long-kernels") {
+				report.kernelsSize = ~0U;
+			} else if (fault == "reserved") {
+				report.reserved = 1;
+			} else if (fault == "odd-names") {
+				report.logSize	   = 3;
+				report.kernelsSize = 6;
+			} else if (fault == "refuses") {
+				answer.status = ENOMEM;
+			} else {
+				return 9;
+			}
+			auto* const place = shared + request.values[3];
+			std::memcpy(place, &report, sizeof(report));
+			std::memcpy(place + sizeof(report), text.data(), text.size());
+		}
+		send(answer);
 	}
 	return 0;
 }
@@ -319,6 +362,9 @@ main(int argc, char const* argv[]) {
 	} else if (fault.starts_with("finishes-")) {
 		send(ready);
 		return finishWith(fault.substr(9));
+	} else if (fault.starts_with("builds-")) {
+		send(ready);
+		return buildWith(fault.substr(7));
 	} else if (fault == "ready-twice") {
 		send(ready);
 		send(ready);

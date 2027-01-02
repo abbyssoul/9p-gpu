@@ -307,9 +307,22 @@ gpud::parseCommand(StringView text) noexcept {
 		}
 		return Ok(Command{.kind = Command::Kind::Destroy});
 	}
-	for (auto const planned : {"prog", "free-prog", "queue", "free-queue"}) {
+	if (name.equals("prog")) {
+		if (!words.next().empty()) {
+			return refuse("it has to be: prog");
+		}
+		return Ok(Command{.kind = Command::Kind::MakeProgram});
+	}
+	if (name.equals("free-prog")) {
+		auto const program = parseNumber<uint64>(words.next());
+		if (!program || !words.next().empty()) {
+			return refuse("it has to be: free-prog <program>");
+		}
+		return Ok(Command{.kind = Command::Kind::FreeProgram, .number = *program});
+	}
+	for (auto const planned : {"queue", "free-queue"}) {
 		if (name.equals(planned)) {
-			return makeError(SystemErrors::OPNOTSUPP, "programs and more queues are not supported yet");
+			return makeError(SystemErrors::OPNOTSUPP, "more queues are not supported yet");
 		}
 	}
 
@@ -350,4 +363,40 @@ gpud::parseQueueCommand(StringView text) noexcept {
 	}
 
 	return refuse("there is no such command");
+}
+
+
+gpud::Result<BuildCommand>
+gpud::parseBuildCommand(StringView text) noexcept {
+	constexpr auto Usage   = StringLiteral{"it has to be: format=<opencl-c|spirv> [options=<the rest of the line>]"};
+	constexpr auto Options = StringLiteral{"options="};
+
+	auto line = takeLine(text, BuildCommand::MaxSize);
+	if (!line) {
+		return line.moveError();
+	}
+	if ((*line).contains('\0')) {  // OpenCL would take the options to end there
+		return refuse(Usage);
+	}
+
+	auto	   words  = Words{*line};
+	auto const format = words.next();
+	auto	   result = BuildCommand{};
+	if (format.equals("format=spirv")) {
+		result.format = BuildFormat::SpirV;
+	} else if (!format.equals("format=opencl-c")) {
+		return refuse(Usage);
+	}
+
+	auto const options = words.next();
+	if (options.empty()) {
+		return Ok(mv(result));
+	}
+	if (!options.startsWith(Options)) {
+		return refuse(Usage);
+	}
+	auto const begin = static_cast<StringView::size_type>(options.data() - (*line).data() + Options.size());
+	result.options	 = (*line).substring(begin);
+
+	return Ok(mv(result));
 }

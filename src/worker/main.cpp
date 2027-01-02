@@ -17,13 +17,19 @@
 #include "../workerProtocol.hpp"
 #include "mockBackend.hpp"
 
+#include <solace/posixErrorDomain.hpp>
+
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <new>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <utility>
@@ -103,6 +109,17 @@ struct Command {
 	std::unique_ptr<GpuCommand> command;
 };
 
+/// A program to build.
+struct BuildJob {
+	std::uint64_t			  number{0};  //!< Of the request
+	std::uint64_t			  program{0};
+	BuildFormat				  format{};
+	std::string				  source{};
+	std::string				  options{};
+	Solace::MutableMemoryView report{};  //!< A whole place of the shared memory
+};
+
+using Builds   = WaitingLine<BuildJob, MaxRequests>;
 using Requests = WaitingLine<Message, MaxRequests>;
 using Commands = WaitingLine<Command, MaxCommands>;
 
@@ -118,17 +135,78 @@ placeOf(Message const& request, gpud::SharedMemory const& shared) noexcept {
 	return Solace::wrapMemory(shared.data() + offset, count);
 }
 
+/// Source of programs. The daemon knows their sizes, and so only asks for what they may have.
+class Sources final {
+public:
+	GpuBackend::Result write(Message const& request, Solace::MemoryView data) {
+		auto const offset = request.values[1];
+		if (offset > MaxSize || data.size() > MaxSize - offset) {
+			return Solace::makeError(Solace::GenericError::INVAL, "source");
+		}
+		auto& source = current(request);
+		if (request.values[4] < source.emptied) {  // It was emptied after this was sent
+			return Solace::Ok();
+		}
+		try {
+			source.text.resize(std::max(source.text.size(), static_cast<size_t>(offset + data.size())));
+		} catch (std::bad_alloc const&) { return Solace::makeError(Solace::GenericError::NOMEM, "source"); }
+		std::memcpy(source.text.data() + offset, data.dataAddress(), data.size());
+
+		return Solace::Ok();
+	}
+
+	void read(Message const& request, Solace::MutableMemoryView dest) {
+		auto const& text   = current(request).text;
+		auto const	offset = std::min(static_cast<size_t>(request.values[1]), text.size());
+		auto const	count  = std::min(text.size() - offset, static_cast<size_t>(dest.size()));
+		auto* const to	   = static_cast<Solace::byte*>(dest.dataAddress());
+		std::memcpy(to, text.data() + offset, count);
+		std::memset(to + count, 0, dest.size() - count);
+	}
+
+	std::string const& get(Message const& request) { return current(request).text; }
+
+	void free(std::uint64_t program) { _sources.erase(program); }
+
+private:
+	static constexpr std::uint64_t MaxSize = 1ULL << 30;
+
+	struct Source {
+		std::string	  text{};
+		std::uint64_t emptied{0};
+	};
+
+	Source& current(Message const& request) {
+		auto& source = _sources[request.values[0]];
+		if (request.values[4] > source.emptied) {
+			source.text	   = {};
+			source.emptied = request.values[4];
+		}
+		return source;
+	}
+
+	std::map<std::uint64_t, Source> _sources{};
+};
+
+
 GpuBackend::Result
-perform(GpuBackend& backend, Message const& request, gpud::SharedMemory const& shared) {
+perform(GpuBackend& backend, Sources& sources, Message const& request, gpud::SharedMemory const& shared) {
 	auto const& values = request.values;
 	switch (request.kind) {
 	case MessageKind::Allocate: return backend.allocate(values[0], values[1], static_cast<BufferAccess>(values[2]));
 	case MessageKind::Free: return backend.free(values[0]);
 	case MessageKind::Write: return backend.write(values[0], values[1], placeOf(request, shared));
 	case MessageKind::Read: return backend.read(values[0], values[1], placeOf(request, shared));
+	case MessageKind::WriteSource: return sources.write(request, placeOf(request, shared));
+	case MessageKind::ReadSource: sources.read(request, placeOf(request, shared)); return Solace::Ok();
+	case MessageKind::FreeProgram:
+		sources.free(values[0]);
+		backend.freeProgram(values[0]);
+		return Solace::Ok();
 	case MessageKind::Ready:
 	case MessageKind::Done:
 	case MessageKind::Finished:
+	case MessageKind::Build:
 	case MessageKind::Run: break;  // That has an answer and a command
 	}
 
@@ -149,6 +227,61 @@ prepare(GpuBackend& backend, Message const& request, gpud::SharedMemory const& s
 
 	return backend.prepare(run);
 }
+
+BuildJob
+makeJob(Sources& sources, Message const& request, gpud::SharedMemory const& shared) {
+	auto const place = placeOf(request, shared);
+	auto	   build = BuildRequest{};
+	if (place.size() != sizeof(build) || request.values[3] % PlaceSize != 0) {
+		leave(BadMessage);
+	}
+	std::memcpy(&build, place.dataAddress(), sizeof(build));
+	if (build.optionsSize > build.options.size()) {
+		leave(BadMessage);
+	}
+
+	return {
+		.number	 = request.request,
+		.program = request.values[0],
+		.format	 = build.format,
+		.source	 = sources.get(request),
+		.options = std::string{build.options.data(), build.optionsSize},
+		.report	 = Solace::wrapMemory(shared.data() + request.values[3], PlaceSize),
+	};
+}
+
+/// A log that is too long loses its end: what comes first is mostly the reason of the rest.
+void
+writeReport(Solace::MutableMemoryView dest, BuildResult const& result) noexcept {
+	auto report		   = BuildReport{};
+	report.isBuilt	   = result.isBuilt ? 1 : 0;
+	report.logSize	   = static_cast<std::uint32_t>(std::min(result.log.size(), BuildReport::MaxLog));
+	report.kernelsSize = static_cast<std::uint32_t>(std::min(result.kernels.size(), BuildReport::MaxKernels));
+	auto* to		   = static_cast<Solace::byte*>(dest.dataAddress());
+	std::memcpy(to, &report, sizeof(report));
+	to += sizeof(report);
+	std::memcpy(to, result.log.data(), report.logSize);
+	std::memcpy(to + report.logSize, result.kernels.data(), report.kernelsSize);
+}
+
+/// Build programs, one after the other. That can take a minute, and so has a thread of its own.
+[[noreturn]] void
+buildPrograms(GpuBackend& backend, Builds& builds) {
+	while (true) {
+		auto const job	  = builds.pop();
+		auto const result = backend.build(job.program, job.format, job.source, job.options);
+		auto	   answer = Message{};
+		answer.kind		  = MessageKind::Done;
+		answer.request	  = job.number;
+		if (result) {
+			writeReport(job.report, *result);
+		} else {
+			answer.status = result.getError().value();
+		}
+		send(answer);
+	}
+}
+
 
 std::uint64_t
 nowNs() noexcept {
@@ -189,6 +322,9 @@ serve(std::string_view backendName, Requests& requests, Commands& commands) {
 	ready.values[1]	 = info.largestBuffer;
 	send(ready);
 
+	auto	   sources = Sources{};
+	auto	   builds  = Builds{};
+	auto const builder = std::jthread{[&]() { buildPrograms(*backend, builds); }};
 	while (true) {
 		auto const request = requests.pop();
 		auto	   answer  = Message{};
@@ -204,7 +340,14 @@ serve(std::string_view backendName, Requests& requests, Commands& commands) {
 			continue;
 		}
 
-		auto const result = perform(*backend, request, *shared);
+		if (request.kind == MessageKind::Build) {
+			if (!builds.push(makeJob(sources, request, *shared))) {
+				leave(BadMessage);
+			}
+			continue;  // The builder answers
+		}
+
+		auto const result = perform(*backend, sources, request, *shared);
 		answer.status	  = result ? 0 : result.getError().value();
 		send(answer);
 	}

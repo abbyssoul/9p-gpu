@@ -53,11 +53,19 @@ enum class MessageKind : std::uint16_t {
 	Write	 = 18,  //!< Buffer, offset in it, bytes, offset in the shared memory
 	Read	 = 19,  //!< The same. The data is in the shared memory when it is done
 	Run = 20,  //!< Zeros, size of a KernelRun, and its offset in the shared memory. It is done when it was accepted
+
+	// Of a program. The last value says how often its source was emptied: one that is higher than before empties it
+	WriteSource = 21,  //!< Program, offset in its source, bytes, offset in the shared memory
+	ReadSource	= 22,  //!< The same. What is behind the end of the source is zeros
+	/// Program, zero, size of a BuildRequest, and its offset in the shared memory. When it is done, a BuildReport is
+	/// there. Others are answered meanwhile.
+	Build		= 23,
+	FreeProgram = 24,  //!< Program. Commands keep what they need of it
 };
 
 struct Message {
 	static constexpr std::uint32_t Magic   = 0x57475039;  //!< "9PGW"
-	static constexpr std::uint16_t Version = 1;
+	static constexpr std::uint16_t Version = 2;
 
 	std::uint32_t				 magic{Magic};
 	std::uint16_t				 version{Version};
@@ -115,6 +123,34 @@ struct KernelRun {
 };
 
 static_assert(sizeof(KernelRun) <= 4096 && std::is_trivially_copyable_v<KernelRun>);
+
+enum class BuildFormat : std::uint32_t {
+	OpenClC = 1,
+	SpirV	= 2,
+};
+
+struct BuildRequest {
+	static constexpr std::size_t MaxOptions = 2048;
+
+	BuildFormat					 format{BuildFormat::OpenClC};
+	std::uint32_t				 optionsSize{0};
+	std::array<char, MaxOptions> options{};
+};
+
+static_assert(std::is_trivially_copyable_v<BuildRequest>);
+
+/// What came of a build. Its log and then the names of its kernels, with spaces between them, come after it.
+struct BuildReport {
+	static constexpr std::size_t MaxLog		= 64 * 1024;
+	static constexpr std::size_t MaxKernels = 16 * 1024;
+
+	std::uint32_t isBuilt{0};  //!< 1, or 0 if the compiler has refused the source
+	std::uint32_t logSize{0};
+	std::uint32_t kernelsSize{0};
+	std::uint32_t reserved{0};
+};
+
+static_assert(sizeof(BuildReport) + BuildReport::MaxLog + BuildReport::MaxKernels <= PlaceSize);
 
 /// Whether its counts are possible, so that it is safe to look at the rest.
 constexpr bool
